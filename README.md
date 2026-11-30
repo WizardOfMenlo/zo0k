@@ -1,4 +1,5 @@
 # zo0k
+*This implementation is an academic prototype, and has not been carefully audited. Please use at your own risk*
 
 A reference implementation of the zero-knowledge IOPP of the paper
 *Zero-Knowledge IOPPs for Constrained Interleaved Codes*, compiled into a
