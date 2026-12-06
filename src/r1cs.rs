@@ -1,0 +1,1184 @@
+use std::any::TypeId;
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::hash::Domain;
+use crate::parallel;
+use crate::parameters::MAX_NUM_VARIABLES;
+use crate::polynomial::{eq_table, fold};
+use crate::transcript::{Challenges, ProverTranscript, VerifierTranscript};
+use crate::{
+    Blake3, Commitment, Digest, Error, Field, Hasher, Keccak256, Proof, Protocol, Result, Rng, RsField,
+};
+
+const DEGREE: usize = 6;
+const OUTER_POWERS: usize = DEGREE - 1;
+const MATRIX_COUNT: usize = 3;
+const PROTOCOL_LABEL: &[u8] = b"zo0k/r1cs/degree-6/v2";
+const DIRECT_EQ_BITS_MAX: usize = 10;
+const PARALLEL_ROUND_THRESHOLD: usize = 1 << 12;
+const PARALLEL_ROUND_PIECE_MIN: usize = 1 << 10;
+const PARALLEL_ENTRIES_THRESHOLD: usize = 1 << 12;
+const PARALLEL_ENTRIES_PIECE_MIN: usize = 1 << 11;
+const PARALLEL_FOLD_MAX: usize = 1 << 15;
+
+type Round<F> = [F; DEGREE];
+type OuterMask<F> = [F; OUTER_POWERS];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparseEntry<F> {
+    pub row: usize,
+    pub column: usize,
+    pub value: F,
+}
+
+pub struct SparseMatrix<F> {
+    rows: usize,
+    columns: usize,
+    entries: Vec<SparseEntry<F>>,
+}
+
+impl<F: Field> SparseMatrix<F> {
+    pub fn new(rows: usize, columns: usize, mut entries: Vec<SparseEntry<F>>) -> Result<Self> {
+        if entries.iter().any(|entry| entry.row >= rows || entry.column >= columns) {
+            return Err(Error::InvalidInput("sparse matrix entry out of bounds"));
+        }
+        let original_len = entries.len();
+        entries.sort_unstable_by_key(|entry| (entry.row, entry.column));
+        let mut distinct = 0;
+        for i in 0..entries.len() {
+            let entry = entries[i];
+            if distinct > 0 {
+                let previous = &mut entries[distinct - 1];
+                if (previous.row, previous.column) == (entry.row, entry.column) {
+                    previous.value += entry.value;
+                    continue;
+                }
+            }
+            entries[distinct] = entry;
+            distinct += 1;
+        }
+        assert!(distinct <= original_len);
+        entries.truncate(distinct);
+        entries.retain(|entry| entry.value != F::ZERO);
+        assert!(entries.len() <= distinct);
+        assert!(entries.windows(2).all(|pair| (pair[0].row, pair[0].column) < (pair[1].row, pair[1].column)));
+        Ok(Self { rows, columns, entries })
+    }
+}
+
+#[inline(always)]
+fn scale_by_entry<F: Field>(entry_value: F, value: F) -> F {
+    if entry_value == F::ONE { value } else { entry_value * value }
+}
+
+enum EqEvaluator<'a, F> {
+    Direct(&'a [F]),
+    Table(Vec<F>),
+    Split { hi: Vec<F>, lo: Vec<F>, lo_bits: usize, lo_mask: usize },
+}
+
+impl<'a, F: Field> EqEvaluator<'a, F> {
+    fn new(point: &'a [F], queries: usize) -> Self {
+        let bits = point.len();
+        assert!(bits < usize::BITS as usize);
+        if bits <= DIRECT_EQ_BITS_MAX {
+            let table_len = 1usize << bits;
+            if queries.saturating_mul(bits) > 2 * table_len {
+                let table = eq_table(point);
+                assert_eq!(table.len(), table_len);
+                return Self::Table(table);
+            }
+            return Self::Direct(point);
+        }
+        let lo_bits = bits / 2;
+        let hi_bits = bits - lo_bits;
+        let setup_cost = (1usize << lo_bits) + (1usize << hi_bits);
+        if queries.saturating_mul(bits - 1) > 2 * setup_cost {
+            let (hi_point, lo_point) = point.split_at(hi_bits);
+            let hi = eq_table(hi_point);
+            let lo = eq_table(lo_point);
+            assert_eq!(hi.len(), 1usize << hi_bits);
+            assert_eq!(lo.len(), 1usize << lo_bits);
+            return Self::Split { hi, lo, lo_bits, lo_mask: (1usize << lo_bits) - 1 };
+        }
+        Self::Direct(point)
+    }
+
+    #[inline(always)]
+    fn eval(&self, index: usize) -> F {
+        match self {
+            Self::Direct(point) => eq_at_index(point, index),
+            Self::Table(table) => table[index],
+            Self::Split { hi, lo, lo_bits, lo_mask } => hi[index >> lo_bits] * lo[index & lo_mask],
+        }
+    }
+}
+
+fn split_matrix_entries<F: Field>(
+    matrix: SparseMatrix<F>,
+    public_len: usize,
+) -> (Vec<SparseEntry<F>>, Vec<SparseEntry<F>>) {
+    let total = matrix.entries.len();
+    let mut public_entries = Vec::new();
+    let mut witness_entries = Vec::new();
+    for entry in matrix.entries {
+        if entry.column < public_len {
+            public_entries.push(entry);
+        } else {
+            witness_entries.push(SparseEntry {
+                row: entry.row,
+                column: entry.column - public_len,
+                value: entry.value,
+            });
+        }
+    }
+    assert_eq!(public_entries.len() + witness_entries.len(), total);
+    assert!(witness_entries.iter().all(|entry| entry.column < matrix.columns - public_len));
+    (public_entries, witness_entries)
+}
+
+fn precompute_digests<F: Field>(
+    rows: usize,
+    public_input: &[F],
+    witness_len: usize,
+    public_entries: &[Vec<SparseEntry<F>>; MATRIX_COUNT],
+    witness_entries: &[Vec<SparseEntry<F>>; MATRIX_COUNT],
+) -> (Digest, Digest) {
+    let total_entries: usize = public_entries.iter().chain(witness_entries).map(Vec::len).sum();
+    assert!(F::BYTES <= 32);
+    assert!(total_entries <= usize::MAX / 2);
+    let b3 = || {
+        compute_instance_digest::<F, Blake3>(rows, public_input, witness_len, public_entries, witness_entries)
+    };
+    let k256 = || {
+        compute_instance_digest::<F, Keccak256>(
+            rows,
+            public_input,
+            witness_len,
+            public_entries,
+            witness_entries,
+        )
+    };
+    if total_entries >= PARALLEL_ENTRIES_THRESHOLD { parallel::join(b3, k256) } else { (b3(), k256()) }
+}
+
+pub struct R1cs<F> {
+    rows: usize,
+    public_input: Vec<F>,
+    witness_len: usize,
+    public_entries: [Vec<SparseEntry<F>>; MATRIX_COUNT],
+    witness_entries: [Vec<SparseEntry<F>>; MATRIX_COUNT],
+    half_len: usize,
+    rounds: usize,
+    commitment_len: usize,
+    blake3_digest: Digest,
+    keccak256_digest: Digest,
+}
+
+impl<F: Field> R1cs<F> {
+    pub fn new(
+        public_input: Vec<F>,
+        witness_len: usize,
+        a: SparseMatrix<F>,
+        b: SparseMatrix<F>,
+        c: SparseMatrix<F>,
+    ) -> Result<Self> {
+        let columns = public_input
+            .len()
+            .checked_add(witness_len)
+            .ok_or(Error::InvalidInput("R1CS column count overflows"))?;
+        let rows = a.rows;
+        let matrices = [a, b, c];
+        if matrices.iter().any(|matrix| matrix.rows != rows || matrix.columns != columns) {
+            return Err(Error::InvalidInput(
+                "R1CS matrices must have the same dimensions and match the input",
+            ));
+        }
+        let size_error = Error::InvalidInput("R1CS dimensions overflow");
+        let half_len = rows
+            .div_ceil(2)
+            .max(public_input.len())
+            .max(witness_len)
+            .max(1)
+            .checked_next_power_of_two()
+            .ok_or_else(|| size_error.clone())?;
+        let rounds = half_len.ilog2() as usize + 1;
+        let mask_len = MATRIX_COUNT + (rounds + 1) * OUTER_POWERS;
+        let commitment_len =
+            half_len.checked_add(mask_len).and_then(usize::checked_next_power_of_two).ok_or(size_error)?;
+        if commitment_len.ilog2() as usize > MAX_NUM_VARIABLES {
+            return Err(Error::InvalidInput("R1CS dimensions exceed the maximum committed variables"));
+        }
+        if commitment_len > (isize::MAX as usize) / std::mem::size_of::<F>() {
+            return Err(Error::InvalidInput("R1CS dimensions exceed the field table limit"));
+        }
+        let [a, b, c] = matrices;
+        let (pa, wa) = split_matrix_entries(a, public_input.len());
+        let (pb, wb) = split_matrix_entries(b, public_input.len());
+        let (pc, wc) = split_matrix_entries(c, public_input.len());
+        let public_entries = [pa, pb, pc];
+        let witness_entries = [wa, wb, wc];
+        let (blake3_digest, keccak256_digest) =
+            precompute_digests(rows, &public_input, witness_len, &public_entries, &witness_entries);
+        assert_eq!(1usize << rounds, half_len * 2);
+        assert!(commitment_len >= half_len + mask_len);
+        Ok(Self {
+            rows,
+            public_input,
+            witness_len,
+            public_entries,
+            witness_entries,
+            half_len,
+            rounds,
+            commitment_len,
+            blake3_digest,
+            keccak256_digest,
+        })
+    }
+
+    pub fn num_variables(&self) -> usize {
+        self.commitment_len.ilog2() as usize
+    }
+
+    pub fn rounds(&self) -> usize {
+        self.rounds
+    }
+
+    pub fn digest<H: Hasher>(&self) -> Digest {
+        if TypeId::of::<H>() == TypeId::of::<Blake3>() {
+            return self.blake3_digest;
+        }
+        if TypeId::of::<H>() == TypeId::of::<Keccak256>() {
+            return self.keccak256_digest;
+        }
+        compute_instance_digest::<F, H>(
+            self.rows,
+            &self.public_input,
+            self.witness_len,
+            &self.public_entries,
+            &self.witness_entries,
+        )
+    }
+
+    pub fn evaluate_public_inputs(&self, alpha: &[F]) -> Result<PublicInputEvaluations<'_, F>> {
+        if alpha.len() != self.rounds {
+            return Err(Error::InvalidInput("public input evaluation point has the wrong dimension"));
+        }
+        let total_entries: usize = self.public_entries.iter().map(Vec::len).sum();
+        let row_eq = EqEvaluator::new(alpha, total_entries);
+        let products = std::array::from_fn(|index| {
+            eval_public_entries(&self.public_entries[index], &self.public_input, &row_eq)
+        });
+        assert_eq!(alpha.len(), self.rounds);
+        assert!(self.public_input.len() <= self.half_len);
+        Ok(PublicInputEvaluations { instance: self, alpha: alpha.to_vec(), products })
+    }
+
+    pub fn evaluate_witness_matrices(
+        &self,
+        query: &PendingMatrixCheck<'_, F>,
+    ) -> Result<WitnessMatrixEvaluation<F>> {
+        if !std::ptr::eq(self, query.instance) {
+            return Err(Error::InvalidInput(
+                "the deferred matrix query belongs to a different R1CS instance",
+            ));
+        }
+        assert_eq!(query.reduced.alpha.len(), self.rounds);
+        assert!(self.witness_len <= self.half_len);
+        let total_entries: usize = self.witness_entries.iter().map(Vec::len).sum();
+        let row_eq = EqEvaluator::new(&query.reduced.alpha, total_entries);
+        let fold_eq = EqEvaluator::new(&query.folding_challenges, total_entries);
+        let disclosed = &query.disclosed_main;
+        assert!(disclosed.len().is_power_of_two());
+        let suffix_bits = disclosed.len().ilog2() as usize;
+        let suffix_mask = disclosed.len() - 1;
+        let mut value = F::ZERO;
+        for (entries, &batching) in self.witness_entries.iter().zip(&query.reduced.batching) {
+            if batching == F::ZERO || entries.is_empty() {
+                continue;
+            }
+            let sum = eval_witness_entries(entries, &row_eq, &fold_eq, disclosed, suffix_bits, suffix_mask);
+            value += batching * sum;
+        }
+        Ok(WitnessMatrixEvaluation { identity: Arc::clone(&query.identity), value })
+    }
+
+    fn build_linear_claim(&self, reduced: &ReducedClaim<F>) -> (Vec<F>, F) {
+        assert_eq!(reduced.alpha.len(), self.rounds);
+        assert!(self.witness_len <= self.half_len);
+        let weights = eq_table(&reduced.alpha);
+        assert_eq!(weights.len(), 2 * self.half_len);
+        let compute_public = || {
+            std::array::from_fn(|index| {
+                eval_public_entries_table(&self.public_entries[index], &self.public_input, &weights)
+            })
+        };
+        let compute_coeffs = || {
+            let mut coefficients = vec![F::ZERO; self.commitment_len];
+            for (index, entries) in self.witness_entries.iter().enumerate() {
+                let batch = reduced.batching[index];
+                if batch == F::ZERO || entries.is_empty() {
+                    continue;
+                }
+                accumulate_witness_coefficients(entries, &weights, batch, &mut coefficients);
+            }
+            reduced.with_mask_coefficients(self.half_len, |index, value| coefficients[index] = value);
+            coefficients
+        };
+        let public_total: usize = self.public_entries.iter().map(Vec::len).sum();
+        let (public_products, coefficients) = if public_total >= PARALLEL_ENTRIES_THRESHOLD {
+            parallel::join(compute_public, compute_coeffs)
+        } else {
+            (compute_public(), compute_coeffs())
+        };
+        (coefficients, reduced.target(&public_products))
+    }
+
+    fn products(&self, witness: &[F]) -> Result<[Vec<F>; MATRIX_COUNT]> {
+        if witness.len() != self.witness_len {
+            return Err(Error::InvalidInput("the R1CS witness has the wrong length"));
+        }
+        let table_len = 2 * self.half_len;
+        let total_entries: usize =
+            self.public_entries.iter().chain(&self.witness_entries).map(Vec::len).sum();
+        let product_of = |index: usize| {
+            matrix_vector_product(
+                table_len,
+                &self.public_entries[index],
+                &self.witness_entries[index],
+                &self.public_input,
+                witness,
+            )
+        };
+        let products = if total_entries >= PARALLEL_ENTRIES_THRESHOLD {
+            let ((a, b), c) =
+                parallel::join(|| parallel::join(|| product_of(0), || product_of(1)), || product_of(2));
+            [a, b, c]
+        } else {
+            [product_of(0), product_of(1), product_of(2)]
+        };
+        let [a, b, c] = &products;
+        assert_eq!(a.len(), 1usize << self.rounds);
+        assert_eq!(a.len(), b.len());
+        let unsatisfied = if self.rows >= PARALLEL_ROUND_THRESHOLD {
+            parallel::find_first(0..self.rows, PARALLEL_ROUND_PIECE_MIN, |row| a[row] * b[row] != c[row])
+                .is_some()
+        } else {
+            (0..self.rows).any(|row| a[row] * b[row] != c[row])
+        };
+        if unsatisfied {
+            return Err(Error::InvalidInput("the witness does not satisfy the R1CS instance"));
+        }
+        Ok(products)
+    }
+}
+
+fn eval_public_slice<F: Field>(
+    entries: &[SparseEntry<F>],
+    public_input: &[F],
+    row_eq: &EqEvaluator<'_, F>,
+) -> F {
+    let mut total = F::ZERO;
+    let mut current_row = usize::MAX;
+    let mut row_acc = F::ZERO;
+    for entry in entries {
+        if entry.row != current_row {
+            if current_row != usize::MAX {
+                total += row_eq.eval(current_row) * row_acc;
+            }
+            current_row = entry.row;
+            row_acc = F::ZERO;
+        }
+        let input = public_input[entry.column];
+        row_acc += if input == F::ONE { entry.value } else { scale_by_entry(entry.value, input) };
+    }
+    if current_row != usize::MAX {
+        total += row_eq.eval(current_row) * row_acc;
+    }
+    total
+}
+
+fn eval_public_entries<F: Field>(
+    entries: &[SparseEntry<F>],
+    public_input: &[F],
+    row_eq: &EqEvaluator<'_, F>,
+) -> F {
+    if entries.is_empty() {
+        return F::ZERO;
+    }
+    if entries.len() < PARALLEL_ENTRIES_THRESHOLD {
+        return eval_public_slice(entries, public_input, row_eq);
+    }
+    parallel::fold_pieces(
+        entries.len(),
+        PARALLEL_ENTRIES_PIECE_MIN,
+        || F::ZERO,
+        |acc, range| *acc += eval_public_slice(&entries[range], public_input, row_eq),
+    )
+    .into_iter()
+    .fold(F::ZERO, |sum, part| sum + part)
+}
+
+fn eval_public_entries_table<F: Field>(entries: &[SparseEntry<F>], public_input: &[F], weights: &[F]) -> F {
+    let mut total = F::ZERO;
+    let mut current_row = usize::MAX;
+    let mut row_acc = F::ZERO;
+    for entry in entries {
+        if entry.row != current_row {
+            if current_row != usize::MAX {
+                total += weights[current_row] * row_acc;
+            }
+            current_row = entry.row;
+            row_acc = F::ZERO;
+        }
+        let input = public_input[entry.column];
+        row_acc += if input == F::ONE { entry.value } else { scale_by_entry(entry.value, input) };
+    }
+    if current_row != usize::MAX {
+        total += weights[current_row] * row_acc;
+    }
+    total
+}
+
+fn eval_witness_slice<F: Field>(
+    entries: &[SparseEntry<F>],
+    row_eq: &EqEvaluator<'_, F>,
+    fold_eq: &EqEvaluator<'_, F>,
+    disclosed: &[F],
+    suffix_bits: usize,
+    suffix_mask: usize,
+) -> F {
+    assert_eq!(disclosed.len(), suffix_mask + 1);
+    assert_eq!(1usize << suffix_bits, disclosed.len());
+    let mut total = F::ZERO;
+    let mut current_row = usize::MAX;
+    let mut row_acc = F::ZERO;
+    for entry in entries {
+        if entry.row != current_row {
+            if current_row != usize::MAX {
+                total += row_eq.eval(current_row) * row_acc;
+            }
+            current_row = entry.row;
+            row_acc = F::ZERO;
+        }
+        let prefix = entry.column >> suffix_bits;
+        let suffix = entry.column & suffix_mask;
+        let column_weight = fold_eq.eval(prefix) * disclosed[suffix];
+        row_acc += scale_by_entry(entry.value, column_weight);
+    }
+    if current_row != usize::MAX {
+        total += row_eq.eval(current_row) * row_acc;
+    }
+    total
+}
+
+fn eval_witness_entries<F: Field>(
+    entries: &[SparseEntry<F>],
+    row_eq: &EqEvaluator<'_, F>,
+    fold_eq: &EqEvaluator<'_, F>,
+    disclosed: &[F],
+    suffix_bits: usize,
+    suffix_mask: usize,
+) -> F {
+    if entries.is_empty() {
+        return F::ZERO;
+    }
+    if entries.len() < PARALLEL_ENTRIES_THRESHOLD {
+        return eval_witness_slice(entries, row_eq, fold_eq, disclosed, suffix_bits, suffix_mask);
+    }
+    parallel::fold_pieces(
+        entries.len(),
+        PARALLEL_ENTRIES_PIECE_MIN,
+        || F::ZERO,
+        |acc, range| {
+            *acc += eval_witness_slice(&entries[range], row_eq, fold_eq, disclosed, suffix_bits, suffix_mask);
+        },
+    )
+    .into_iter()
+    .fold(F::ZERO, |sum, part| sum + part)
+}
+
+fn accumulate_witness_coefficients<F: Field>(
+    entries: &[SparseEntry<F>],
+    weights: &[F],
+    batch: F,
+    coefficients: &mut [F],
+) {
+    assert!(!entries.is_empty());
+    assert!(batch != F::ZERO);
+    let mut current_row = usize::MAX;
+    let mut scaled_row = F::ZERO;
+    for entry in entries {
+        if entry.row != current_row {
+            current_row = entry.row;
+            scaled_row = if batch == F::ONE { weights[current_row] } else { batch * weights[current_row] };
+        }
+        coefficients[entry.column] += scale_by_entry(entry.value, scaled_row);
+    }
+}
+
+fn matrix_vector_product<F: Field>(
+    table_len: usize,
+    public_entries: &[SparseEntry<F>],
+    witness_entries: &[SparseEntry<F>],
+    public_input: &[F],
+    witness: &[F],
+) -> Vec<F> {
+    assert!(table_len.is_power_of_two());
+    let mut product = vec![F::ZERO; table_len];
+    for entry in public_entries {
+        let input = public_input[entry.column];
+        product[entry.row] += if input == F::ONE { entry.value } else { scale_by_entry(entry.value, input) };
+    }
+    for entry in witness_entries {
+        product[entry.row] += scale_by_entry(entry.value, witness[entry.column]);
+    }
+    assert_eq!(product.len(), table_len);
+    product
+}
+
+fn hash_split_matrix<F: Field, H: Hasher>(
+    hash: &mut H,
+    rows: usize,
+    public_len: usize,
+    public_entries: &[SparseEntry<F>],
+    witness_entries: &[SparseEntry<F>],
+    encoding: &mut [u8; 32],
+) {
+    let total = public_entries.len() + witness_entries.len();
+    assert!(F::BYTES <= encoding.len());
+    hash.update(&(rows as u64).to_le_bytes());
+    hash.update(&(total as u64).to_le_bytes());
+    let (mut p, mut w) = (0usize, 0usize);
+    for _ in 0..total {
+        let take_public = match (public_entries.get(p), witness_entries.get(w)) {
+            (Some(pe), Some(we)) => pe.row <= we.row,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => unreachable!("merged total entries"),
+        };
+        let (row, column, value) = if take_public {
+            let entry = public_entries[p];
+            p += 1;
+            (entry.row, entry.column, entry.value)
+        } else {
+            let entry = witness_entries[w];
+            w += 1;
+            (entry.row, public_len + entry.column, entry.value)
+        };
+        hash.update(&(row as u64).to_le_bytes());
+        hash.update(&(column as u64).to_le_bytes());
+        value.write_bytes(&mut encoding[..F::BYTES]);
+        hash.update(&encoding[..F::BYTES]);
+    }
+    assert_eq!(p, public_entries.len());
+    assert_eq!(w, witness_entries.len());
+}
+
+fn compute_instance_digest<F: Field, H: Hasher>(
+    rows: usize,
+    public_input: &[F],
+    witness_len: usize,
+    public_entries: &[Vec<SparseEntry<F>>; MATRIX_COUNT],
+    witness_entries: &[Vec<SparseEntry<F>>; MATRIX_COUNT],
+) -> Digest {
+    assert!(F::BYTES <= 32);
+    assert!(!H::NAME.is_empty());
+    let mut hash = H::new(Domain::Transcript);
+    hash.update(PROTOCOL_LABEL);
+    hash.update(b"/");
+    hash.update(F::NAME.as_bytes());
+    hash.update(b"/");
+    hash.update(H::NAME.as_bytes());
+    hash.update(b"/");
+    hash.update(&(public_input.len() as u64).to_le_bytes());
+    hash.update(&(witness_len as u64).to_le_bytes());
+    let mut encoding = [0u8; 32];
+    for &value in public_input {
+        value.write_bytes(&mut encoding[..F::BYTES]);
+        hash.update(&encoding[..F::BYTES]);
+    }
+    for index in 0..MATRIX_COUNT {
+        hash_split_matrix(
+            &mut hash,
+            rows,
+            public_input.len(),
+            &public_entries[index],
+            &witness_entries[index],
+            &mut encoding,
+        );
+    }
+    hash.finalize()
+}
+
+pub struct PublicInputEvaluations<'a, F> {
+    instance: &'a R1cs<F>,
+    alpha: Vec<F>,
+    products: [F; MATRIX_COUNT],
+}
+
+#[must_use = "the folded matrix evaluation and final equality are still pending"]
+pub struct PendingMatrixCheck<'a, F> {
+    instance: &'a R1cs<F>,
+    reduced: ReducedClaim<F>,
+    folding_challenges: Vec<F>,
+    disclosed_main: Vec<F>,
+    scale: F,
+    required: F,
+    identity: Arc<()>,
+}
+
+pub struct WitnessMatrixEvaluation<F> {
+    identity: Arc<()>,
+    value: F,
+}
+
+#[must_use = "the zo0k opening and public matrix evaluations are still pending"]
+pub struct PendingVerification<'a, F, H> {
+    instance: &'a R1cs<F>,
+    protocol: &'a Protocol<F, H>,
+    transcript: VerifierTranscript<'a, H>,
+    commitment: Commitment,
+    reduced: ReducedClaim<F>,
+}
+
+impl<F> PendingMatrixCheck<'_, F> {
+    pub fn alpha(&self) -> &[F] {
+        &self.reduced.alpha
+    }
+
+    pub fn batching_coefficients(&self) -> &[F] {
+        &self.reduced.batching[..MATRIX_COUNT]
+    }
+
+    pub fn folding_challenges(&self) -> &[F] {
+        &self.folding_challenges
+    }
+
+    pub fn disclosed_main(&self) -> &[F] {
+        &self.disclosed_main
+    }
+}
+
+impl<F, H> PendingVerification<'_, F, H> {
+    pub fn alpha(&self) -> &[F] {
+        &self.reduced.alpha
+    }
+}
+
+struct ReducedClaim<F> {
+    alpha: Vec<F>,
+    batching: [F; MATRIX_COUNT + 1],
+    values: [F; MATRIX_COUNT],
+    mask_value: F,
+}
+
+impl<F: Field> ReducedClaim<F> {
+    fn new(
+        transcript: &mut impl Challenges,
+        alpha: Vec<F>,
+        beta: &[F],
+        eta: F,
+        values: [F; MATRIX_COUNT],
+        target: F,
+    ) -> Self {
+        assert!(!alpha.is_empty());
+        assert_eq!(alpha.len(), beta.len());
+        let gamma: F = transcript.challenge_field();
+        let gamma_sq = gamma * gamma;
+        let batching = [F::ONE, gamma, gamma_sq, gamma_sq * gamma];
+        let [a, b, c] = values;
+        let equality =
+            alpha.iter().zip(beta).fold(F::ONE, |acc, (&x, &y)| acc * ((F::ONE - x) * (F::ONE - y) + x * y));
+        let mask_value = target - eta * (a * b - c) * equality;
+        Self { alpha, batching, values, mask_value }
+    }
+
+    fn target(&self, public_products: &[F; MATRIX_COUNT]) -> F {
+        assert_eq!(self.batching[0], F::ONE);
+        assert!(!self.alpha.is_empty());
+        self.values
+            .iter()
+            .zip(public_products)
+            .zip(&self.batching)
+            .fold(self.batching[MATRIX_COUNT] * self.mask_value, |target, ((&value, &public), &weight)| {
+                target + weight * (value - public)
+            })
+    }
+
+    fn with_mask_coefficients(&self, offset: usize, mut visit: impl FnMut(usize, F)) {
+        assert!(offset.is_power_of_two());
+        assert!(!self.alpha.is_empty());
+        let last = self.alpha[self.alpha.len() - 1];
+        let inner_factor = last * last - last;
+        for (index, &weight) in self.batching[..MATRIX_COUNT].iter().enumerate() {
+            visit(offset + index, weight * inner_factor);
+        }
+        let powers = power_sums(&self.alpha);
+        let mut suffix_product = self.batching[MATRIX_COUNT];
+        for index in (0..=self.alpha.len()).rev() {
+            let start = offset + MATRIX_COUNT + index * OUTER_POWERS;
+            for (degree, &power) in powers.iter().enumerate() {
+                visit(start + degree, suffix_product * power);
+            }
+            if index > 0 {
+                suffix_product *= self.alpha[index - 1];
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RoundSoundness {
+    pub opening_bits: f64,
+    pub reduction_bits: f64,
+    pub total_bits: f64,
+}
+
+pub fn round_soundness<F: RsField, H: Hasher>(
+    instance: &R1cs<F>,
+    protocol: &Protocol<F, H>,
+) -> Result<RoundSoundness> {
+    check_dimensions(instance, protocol)?;
+    let opening = crate::soundness::Soundness::new(protocol.layout(), protocol.parameters(), F::BITS)?;
+    let field_size = 2f64.powi(F::BITS as i32);
+    let list_size = opening.codes[0].list_size;
+    let rounds = instance.rounds;
+    assert!(rounds > 0);
+    assert!(F::BITS >= 128);
+    let zerocheck = (rounds + 1) as f64 / field_size;
+    let sumcheck =
+        ((rounds - 1) * (DEGREE - 1)) as f64 / field_size + (DEGREE - 1) as f64 / (field_size - 2.0);
+    let batching = MATRIX_COUNT as f64 / field_size;
+    let reduction_error = list_size * (zerocheck + sumcheck + batching) * (1.0 + 1e-12);
+    let total_error = (2f64.powf(-opening.total_bits) + reduction_error) * (1.0 + 1e-12);
+    Ok(RoundSoundness {
+        opening_bits: opening.total_bits,
+        reduction_bits: -reduction_error.log2(),
+        total_bits: -total_error.log2(),
+    })
+}
+
+fn check_dimensions<F: RsField, H: Hasher>(instance: &R1cs<F>, protocol: &Protocol<F, H>) -> Result<()> {
+    if protocol.parameters().num_variables != instance.num_variables() {
+        return Err(Error::InvalidInput("the zo0k parameters do not match the padded R1CS commitment"));
+    }
+    Ok(())
+}
+
+fn statement<F: RsField, H: Hasher>(instance: &R1cs<F>, protocol: &Protocol<F, H>) -> Result<Vec<u8>> {
+    let bits = round_soundness(instance, protocol)?.total_bits;
+    let target = protocol.parameters().security_bits;
+    if !bits.is_finite() || bits < f64::from(target) {
+        return Err(Error::InvalidParameters(format!(
+            "the R1CS round-by-round error is 2^-{bits:.2}, above the target 2^-{target}"
+        )));
+    }
+    assert!(!H::NAME.is_empty());
+    assert!(!F::NAME.is_empty());
+    let labels = [PROTOCOL_LABEL, b"/", F::NAME.as_bytes(), b"/", H::NAME.as_bytes(), b"/"].concat();
+    let digest = instance.digest::<H>();
+    Ok([labels.as_slice(), &digest, &protocol.parameters().to_bytes()].concat())
+}
+
+fn powers<F: Field>(value: F) -> OuterMask<F> {
+    let square = value * value;
+    [F::ONE, value, square, square * value, square * square]
+}
+
+fn power_sums<F: Field>(point: &[F]) -> OuterMask<F> {
+    let mut sums = [F::ZERO; OUTER_POWERS];
+    sums[0] = F::ONE;
+    for &value in point {
+        for (sum, power) in sums[1..].iter_mut().zip(powers(value).into_iter().skip(1)) {
+            *sum += power;
+        }
+    }
+    sums
+}
+
+fn mask_round<F: Field>(masks: &[OuterMask<F>], prefix: &[F]) -> Round<F> {
+    let index = prefix.len();
+    assert!(masks.len() >= index + 2);
+    let suffix_len = masks.len() - index - 2;
+    let prefix_sums = power_sums(prefix);
+    let mut result = [F::ZERO; DEGREE];
+    let mut prefix_product = F::ONE;
+    assert_eq!(prefix_sums[0], F::ONE);
+    for (start, mask) in masks.iter().enumerate().rev() {
+        let free = start.saturating_sub(index + 1);
+        let forced = suffix_len - free;
+        let shift = usize::from(start <= index);
+        if start < index {
+            prefix_product *= prefix[start];
+        }
+        let count = F::from_integer(1usize << free);
+        let weight_sum =
+            if free == 0 { F::ZERO } else { F::from_integer(free) * F::from_integer(1usize << (free - 1)) };
+        result[shift] += prefix_product * mask[0] * count;
+        for exponent in 1..OUTER_POWERS {
+            let constant = count * (prefix_sums[exponent] + F::from_integer(forced)) + weight_sum;
+            let scale = prefix_product * mask[exponent];
+            result[shift] += scale * constant;
+            result[shift + exponent] += scale * count;
+        }
+    }
+    result
+}
+
+fn round_evaluate<F: Field>(polynomial: &Round<F>, point: F) -> F {
+    polynomial.iter().rev().fold(F::ZERO, |value, &coefficient| value * point + coefficient)
+}
+
+fn round_boolean_sum<F: Field>(polynomial: &Round<F>) -> F {
+    polynomial[0] + polynomial.iter().copied().fold(F::ZERO, |sum, coefficient| sum + coefficient)
+}
+
+fn round_challenge<F: Field>(transcript: &mut impl Challenges, last: bool) -> Result<F> {
+    assert!(F::BITS >= 2);
+    if !last {
+        return Ok(transcript.challenge_field());
+    }
+    let mut stream = transcript.challenge_stream();
+    for _ in 0..128 {
+        let value = F::sample(|bytes| stream.fill(bytes));
+        if value != F::ZERO && value != F::ONE {
+            assert!(value != F::ZERO && value != F::ONE);
+            return Ok(value);
+        }
+    }
+    Err(Error::InvalidProof("could not sample a non-Boolean R1CS challenge"))
+}
+
+fn linear<F: Field>(table: &[F], index: usize, half: usize) -> [F; 2] {
+    [table[index], table[index + half] - table[index]]
+}
+
+fn folding_round_last<F: Field>(
+    products: &[Vec<F>; MATRIX_COUNT],
+    equality: &[F],
+    inner_masks: &[F; MATRIX_COUNT],
+) -> Round<F> {
+    assert_eq!(equality.len(), 2);
+    assert!(products.iter().all(|product| product.len() == 2));
+    let [a, b, c] = std::array::from_fn(|matrix| {
+        let [constant, slope] = linear(&products[matrix], 0, 1);
+        let mask = inner_masks[matrix];
+        [constant, slope - mask, mask]
+    });
+    let residual = [
+        a[0] * b[0] - c[0],
+        a[0] * b[1] + a[1] * b[0] - c[1],
+        a[0] * b[2] + a[1] * b[1] + a[2] * b[0] - c[2],
+        a[1] * b[2] + a[2] * b[1],
+        a[2] * b[2],
+    ];
+    let [constant, slope] = linear(equality, 0, 1);
+    let mut round = [F::ZERO; DEGREE];
+    for (degree, &coefficient) in residual.iter().enumerate() {
+        round[degree] += coefficient * constant;
+        round[degree + 1] += coefficient * slope;
+    }
+    round
+}
+
+fn folding_round_first_slice<F: Field>(
+    a: &[F],
+    b: &[F],
+    equality: &[F],
+    half: usize,
+    range: Range<usize>,
+) -> Round<F> {
+    assert!(range.end <= half);
+    assert_eq!(a.len(), 2 * half);
+    let mut sum_lo = F::ZERO;
+    let mut sum_slope = F::ZERO;
+    for index in range {
+        let r2 = (a[index + half] - a[index]) * (b[index + half] - b[index]);
+        let e_lo = equality[index];
+        let e_slope = equality[index + half] - e_lo;
+        sum_lo += r2 * e_lo;
+        sum_slope += r2 * e_slope;
+    }
+    [F::ZERO, -sum_lo, sum_lo - sum_slope, sum_slope, F::ZERO, F::ZERO]
+}
+
+fn folding_round_general_slice<F: Field>(
+    products: &[Vec<F>; MATRIX_COUNT],
+    equality: &[F],
+    half: usize,
+    range: Range<usize>,
+) -> Round<F> {
+    assert!(range.end <= half);
+    assert_eq!(equality.len(), 2 * half);
+    let [a, b, c] = products;
+    let mut round = [F::ZERO; DEGREE];
+    for index in range {
+        let (a_lo, a_hi) = (a[index], a[index + half]);
+        let (b_lo, b_hi) = (b[index], b[index + half]);
+        let (c_lo, c_hi) = (c[index], c[index + half]);
+        let (e_lo, e_hi) = (equality[index], equality[index + half]);
+        let e_slope = e_hi - e_lo;
+        let r0 = a_lo * b_lo - c_lo;
+        let r_at_1 = a_hi * b_hi - c_hi;
+        let r2 = (a_hi - a_lo) * (b_hi - b_lo);
+        let r1 = r_at_1 - r0 - r2;
+        let p0 = r0 * e_lo;
+        let p3 = r2 * e_slope;
+        let p_at_1 = r_at_1 * e_hi;
+        let p2 = r2 * e_lo + r1 * e_slope;
+        let p1 = p_at_1 - p0 - p2 - p3;
+        round[0] += p0;
+        round[1] += p1;
+        round[2] += p2;
+        round[3] += p3;
+    }
+    round
+}
+
+fn add_rounds<F: Field>(dst: &mut Round<F>, src: Round<F>) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d += s;
+    }
+}
+
+fn folding_round<F: Field>(
+    products: &[Vec<F>; MATRIX_COUNT],
+    equality: &[F],
+    inner_masks: &[F; MATRIX_COUNT],
+    first_round: bool,
+) -> Round<F> {
+    let half = equality.len() / 2;
+    assert!(half > 0 && half.is_power_of_two());
+    assert!(products.iter().all(|product| product.len() == equality.len()));
+    if half == 1 {
+        return folding_round_last(products, equality, inner_masks);
+    }
+    if half < PARALLEL_ROUND_THRESHOLD {
+        return if first_round {
+            folding_round_first_slice(&products[0], &products[1], equality, half, 0..half)
+        } else {
+            folding_round_general_slice(products, equality, half, 0..half)
+        };
+    }
+    let partials = parallel::fold_pieces(
+        half,
+        PARALLEL_ROUND_PIECE_MIN,
+        || [F::ZERO; DEGREE],
+        |acc, range| {
+            let chunk = if first_round {
+                folding_round_first_slice(&products[0], &products[1], equality, half, range)
+            } else {
+                folding_round_general_slice(products, equality, half, range)
+            };
+            add_rounds(acc, chunk);
+        },
+    );
+    let mut round = [F::ZERO; DEGREE];
+    for partial in partials {
+        add_rounds(&mut round, partial);
+    }
+    round
+}
+
+fn fold_reduction_tables<F: Field>(products: &mut [Vec<F>; MATRIX_COUNT], equality: &mut Vec<F>, point: F) {
+    let len = equality.len();
+    assert!(len.is_multiple_of(2));
+    assert!(products.iter().all(|product| product.len() == len));
+    let [a, b, c] = products;
+    if (2 * PARALLEL_ROUND_THRESHOLD..2 * PARALLEL_FOLD_MAX).contains(&len) {
+        parallel::join(
+            || parallel::join(|| fold(a, point), || fold(b, point)),
+            || parallel::join(|| fold(c, point), || fold(equality, point)),
+        );
+    } else {
+        fold(a, point);
+        fold(b, point);
+        fold(c, point);
+        fold(equality, point);
+    }
+}
+
+fn prove_reduction<F: Field, H: Hasher>(
+    transcript: &mut ProverTranscript<H>,
+    mut products: [Vec<F>; MATRIX_COUNT],
+    inner_masks: [F; MATRIX_COUNT],
+    outer_masks: &[OuterMask<F>],
+) -> Result<ReducedClaim<F>> {
+    let rounds = outer_masks.len() - 1;
+    let mut polynomial = mask_round(outer_masks, &[]);
+    transcript.send_field(round_boolean_sum(&polynomial));
+    let eta: F = transcript.challenge_field();
+    let beta: Vec<F> = transcript.challenge_fields(rounds);
+    let mut equality = eq_table(&beta);
+    let mut alpha = Vec::with_capacity(rounds);
+    let mut target = F::ZERO;
+    for index in 0..rounds {
+        if index != 0 {
+            polynomial = mask_round(outer_masks, &alpha);
+        }
+        let constraint_round = folding_round(&products, &equality, &inner_masks, index == 0);
+        for (coefficient, from_constraints) in polynomial.iter_mut().zip(constraint_round) {
+            *coefficient += eta * from_constraints;
+        }
+        transcript.send_fields(&polynomial);
+        let point = round_challenge(transcript, index + 1 == rounds)?;
+        alpha.push(point);
+        target = round_evaluate(&polynomial, point);
+        fold_reduction_tables(&mut products, &mut equality, point);
+    }
+    assert_eq!(equality.len(), 1);
+    assert!(products.iter().all(|product| product.len() == 1));
+    let last = alpha[rounds - 1];
+    let values = std::array::from_fn(|index| products[index][0] + inner_masks[index] * (last * last - last));
+    transcript.send_fields(&values);
+    Ok(ReducedClaim::new(transcript, alpha, &beta, eta, values, target))
+}
+
+pub fn prove<F: RsField, H: Hasher>(
+    instance: &R1cs<F>,
+    protocol: &Protocol<F, H>,
+    witness: &[F],
+    rng: &mut Rng,
+) -> Result<Proof> {
+    let statement = statement(instance, protocol)?;
+    let products = instance.products(witness)?;
+    let inner_masks: [F; MATRIX_COUNT] = std::array::from_fn(|_| rng.field());
+    let outer_masks: Vec<OuterMask<F>> =
+        (0..=instance.rounds).map(|_| std::array::from_fn(|_| rng.field())).collect();
+    let mut table = vec![F::ZERO; instance.commitment_len];
+    let offset = instance.half_len;
+    assert!(witness.len() <= offset);
+    assert_eq!(outer_masks.len(), instance.rounds + 1);
+    table[..witness.len()].copy_from_slice(witness);
+    table[offset..offset + MATRIX_COUNT].copy_from_slice(&inner_masks);
+    for (index, mask) in outer_masks.iter().enumerate() {
+        let start = offset + MATRIX_COUNT + index * OUTER_POWERS;
+        table[start..start + OUTER_POWERS].copy_from_slice(mask);
+    }
+    let (commitment, committed_witness) = protocol.commit(table, rng)?;
+    let mut transcript = ProverTranscript::new(&statement);
+    transcript.send_digest(&commitment.0);
+    let reduced = prove_reduction(&mut transcript, products, inner_masks, &outer_masks)?;
+    let (coefficients, target) = instance.build_linear_claim(&reduced);
+    protocol.prove_linear_in_transcript(transcript, committed_witness, coefficients, target, rng)
+}
+
+fn read_field_array<F: Field, H: Hasher, const N: usize>(
+    transcript: &mut VerifierTranscript<H>,
+) -> Result<[F; N]> {
+    assert!(F::BYTES <= 32);
+    let bytes = transcript.read_bytes(N * F::BYTES)?;
+    assert_eq!(bytes.len(), N * F::BYTES);
+    let mut values = [F::ZERO; N];
+    for (slot, chunk) in values.iter_mut().zip(bytes.chunks_exact(F::BYTES)) {
+        *slot =
+            F::from_bytes(chunk).ok_or(Error::InvalidProof("a field element is not encoded canonically"))?;
+    }
+    Ok(values)
+}
+
+pub fn start_verify<'a, F: RsField, H: Hasher>(
+    instance: &'a R1cs<F>,
+    protocol: &'a Protocol<F, H>,
+    proof: &'a Proof,
+) -> Result<PendingVerification<'a, F, H>> {
+    let mut transcript = VerifierTranscript::new(&statement(instance, protocol)?, &proof.0);
+    let commitment = Commitment(transcript.read_digest()?);
+    let mut target = transcript.read_field()?;
+    let eta = transcript.challenge_field();
+    let beta = transcript.challenge_fields(instance.rounds);
+    let mut alpha = Vec::with_capacity(instance.rounds);
+    for index in 0..instance.rounds {
+        let polynomial: Round<F> = read_field_array(&mut transcript)?;
+        if round_boolean_sum(&polynomial) != target {
+            return Err(Error::InvalidProof("the R1CS sumcheck round does not match the claimed sum"));
+        }
+        let point = round_challenge(&mut transcript, index + 1 == instance.rounds)?;
+        alpha.push(point);
+        target = round_evaluate(&polynomial, point);
+    }
+    assert_eq!(alpha.len(), beta.len());
+    assert_eq!(alpha.len(), instance.rounds);
+    let values: [F; MATRIX_COUNT] = read_field_array(&mut transcript)?;
+    let reduced = ReducedClaim::new(&mut transcript, alpha, &beta, eta, values, target);
+    Ok(PendingVerification { instance, protocol, transcript, commitment, reduced })
+}
+
+pub fn prepare_opening<'a, F: RsField, H: Hasher>(
+    pending: PendingVerification<'a, F, H>,
+    evaluations: PublicInputEvaluations<'_, F>,
+) -> Result<PendingMatrixCheck<'a, F>> {
+    if !std::ptr::eq(pending.instance, evaluations.instance) || pending.alpha() != evaluations.alpha {
+        return Err(Error::InvalidInput("the public input evaluations do not match the pending R1CS query"));
+    }
+    let target = pending.reduced.target(&evaluations.products);
+    let deferred =
+        pending.protocol.verify_deferred_in_transcript(pending.transcript, &pending.commitment, target)?;
+    assert!(deferred.disclosed_main.len().is_power_of_two());
+    let suffix_bits = deferred.disclosed_main.len().ilog2() as usize;
+    let suffix_mask = deferred.disclosed_main.len() - 1;
+    assert_eq!(deferred.folding_challenges.len() + suffix_bits, pending.instance.num_variables());
+    let mut mask_value = F::ZERO;
+    let mut cached_prefix = usize::MAX;
+    let mut cached_weight = F::ZERO;
+    pending.reduced.with_mask_coefficients(pending.instance.half_len, |index, coefficient| {
+        let prefix = index >> suffix_bits;
+        let suffix = index & suffix_mask;
+        if prefix != cached_prefix {
+            cached_prefix = prefix;
+            cached_weight = eq_at_index(&deferred.folding_challenges, prefix);
+        }
+        mask_value += coefficient * cached_weight * deferred.disclosed_main[suffix];
+    });
+    Ok(PendingMatrixCheck {
+        instance: pending.instance,
+        reduced: pending.reduced,
+        folding_challenges: deferred.folding_challenges,
+        disclosed_main: deferred.disclosed_main,
+        scale: deferred.scale,
+        required: deferred.required - deferred.scale * mask_value,
+        identity: Arc::new(()),
+    })
+}
+
+pub fn finish_verify<F: Field>(
+    pending: PendingMatrixCheck<'_, F>,
+    evaluation: WitnessMatrixEvaluation<F>,
+) -> Result<()> {
+    assert!(!pending.disclosed_main.is_empty());
+    assert!(!pending.reduced.alpha.is_empty());
+    if !Arc::ptr_eq(&pending.identity, &evaluation.identity) {
+        return Err(Error::InvalidInput(
+            "the witness matrix evaluation belongs to a different deferred query",
+        ));
+    }
+    if pending.scale * evaluation.value != pending.required {
+        return Err(Error::InvalidProof(
+            "the deferred witness matrix evaluation does not match the zo0k opening",
+        ));
+    }
+    Ok(())
+}
+
+pub fn verify<F: RsField, H: Hasher>(
+    instance: &R1cs<F>,
+    protocol: &Protocol<F, H>,
+    proof: &Proof,
+) -> Result<()> {
+    let pending = start_verify(instance, protocol, proof)?;
+    let public = instance.evaluate_public_inputs(pending.alpha())?;
+    let query = prepare_opening(pending, public)?;
+    let folded = instance.evaluate_witness_matrices(&query)?;
+    finish_verify(query, folded)
+}
+
+fn eq_at_index<F: Field>(point: &[F], index: usize) -> F {
+    assert!(point.len() < usize::BITS as usize);
+    assert!(index < 1usize << point.len());
+    point.iter().rev().enumerate().fold(F::ONE, |product, (bit, &value)| {
+        let factor = if index >> bit & 1 == 0 { F::ONE - value } else { value };
+        product * factor
+    })
+}

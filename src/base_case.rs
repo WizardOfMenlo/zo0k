@@ -49,6 +49,31 @@ pub fn verify<F: RsField, H: Hasher>(
     root: &Digest,
     fold_challenges: &[F],
 ) -> Result<()> {
+    verify_inner(transcript, parameters, stage, claim, root, fold_challenges, false)?;
+    Ok(())
+}
+
+pub(crate) fn verify_deferred<F: RsField, H: Hasher>(
+    transcript: &mut VerifierTranscript<H>,
+    parameters: &Parameters,
+    stage: &Stage,
+    claim: VerifierFoldedClaim<F>,
+    root: &Digest,
+    fold_challenges: &[F],
+) -> Result<(Vec<F>, F)> {
+    verify_inner(transcript, parameters, stage, claim, root, fold_challenges, true)
+}
+
+fn verify_inner<F: RsField, H: Hasher>(
+    transcript: &mut VerifierTranscript<H>,
+    parameters: &Parameters,
+    stage: &Stage,
+    claim: VerifierFoldedClaim<F>,
+    root: &Digest,
+    fold_challenges: &[F],
+    defer_initial_form: bool,
+) -> Result<(Vec<F>, F)> {
+    assert_eq!(fold_challenges.len(), stage.folding);
     let mask_target: F = transcript.read_field()?;
     transcript.check_work(parameters.base_case_pow_bits)?;
     let combination = transcript.challenge_field();
@@ -58,7 +83,8 @@ pub fn verify<F: RsField, H: Hasher>(
     let evaluated = main.evaluate_rs(&disclosed.main)
         + inner_product(&aux, &disclosed.aux)
         + inner_product(&mask, &disclosed.mask);
-    if evaluated != mask_target + target * combination {
+    let expected = mask_target + target * combination;
+    if !defer_initial_form && evaluated != expected {
         return Err(Error::InvalidProof("the disclosed row does not satisfy the claim"));
     }
 
@@ -71,5 +97,7 @@ pub fn verify<F: RsField, H: Hasher>(
         vec![F::evaluate_at(&polynomial, position) - folded * combination]
     };
     Opening::read(transcript, root, stage.domain_size, &positions, stage.rows(), mask_symbol)?;
-    Ok(())
+    assert_eq!(disclosed.main.len(), stage.main_len);
+    let required = if defer_initial_form { expected - evaluated } else { F::ZERO };
+    Ok((disclosed.main, required))
 }

@@ -289,3 +289,144 @@ pub fn paper_reproduction() -> Result<(), String> {
     }
     Ok(())
 }
+
+pub fn sparse_r1cs() -> Result<(), String> {
+    let scratch = Scratch::new("sparse-r1cs");
+    fs::create_dir(&scratch.0).map_err(|error| error.to_string())?;
+    let proof = scratch.0.join("r1cs.bin");
+    let proof = proof.to_str().ok_or("non-UTF-8 proof path")?;
+    let data = Path::new(ROOT).join("examples/r1cs");
+    let instance = data.join("instance.json");
+    let instance = instance.to_str().ok_or("non-UTF-8 instance path")?;
+    let witness = data.join("witness.json");
+    let witness = witness.to_str().ok_or("non-UTF-8 witness path")?;
+    let bench = succeeds(&[
+        "r1cs-bench",
+        "--instance",
+        instance,
+        "--witness",
+        witness,
+        "--security",
+        "24",
+        "--repeats",
+        "1",
+        "--out",
+        proof,
+    ])?;
+    let report = document(&bench)?;
+    ensure(report.number(&["argument_bytes"])? > 32.0, || "R1CS argument is empty".into())?;
+    ensure(report.number(&["composed_round_soundness_bits"])? >= 24.0, || {
+        "the reported composition must satisfy the requested round-by-round bound".into()
+    })?;
+    ensure(report.number(&["public_matrix_evaluation_seconds"])? >= 0.0, || {
+        "matrix evaluation is not measured separately".into()
+    })?;
+    succeeds(&["r1cs-verify", "--instance", instance, "--proof", proof, "--security", "24"])?;
+    let wrong_witness = scratch.0.join("wrong-witness.json");
+    fs::write(&wrong_witness, b"[1,0]").map_err(|error| error.to_string())?;
+    let wrong_witness = wrong_witness.to_str().ok_or("non-UTF-8 witness path")?;
+    fails(&["r1cs-bench", "--instance", instance, "--witness", wrong_witness, "--security", "24"])?;
+    let wrong_instance = scratch.0.join("wrong-instance.json");
+    let source = fs::read_to_string(instance).map_err(|error| error.to_string())?;
+    fs::write(&wrong_instance, source.replace("\"public\": [1]", "\"public\": [0]"))
+        .map_err(|error| error.to_string())?;
+    let wrong_instance = wrong_instance.to_str().ok_or("non-UTF-8 instance path")?;
+    fails(&["r1cs-verify", "--instance", wrong_instance, "--proof", proof, "--security", "24"])?;
+    fails(&[
+        "r1cs-bench",
+        "--instance",
+        instance,
+        "--witness",
+        witness,
+        "--security",
+        "24",
+        "--repeats",
+        "1",
+        "--out",
+        proof,
+    ])?;
+    sparse_r1cs_variants(&scratch, instance, witness)
+}
+
+fn sparse_r1cs_variants(scratch: &Scratch, instance: &str, witness: &str) -> Result<(), String> {
+    let bad_field = scratch.0.join("bad-field.json");
+    fs::write(&bad_field, b"[2, 1]").map_err(|error| error.to_string())?;
+    let bad_field = bad_field.to_str().ok_or("non-UTF-8 witness path")?;
+    fails(&["r1cs-bench", "--instance", instance, "--witness", bad_field, "--security", "24"])?;
+    let proof_k = scratch.0.join("r1cs-keccak.bin");
+    let proof_k = proof_k.to_str().ok_or("non-UTF-8 proof path")?;
+    let hex_witness = scratch.0.join("hex-witness.json");
+    fs::write(&hex_witness, b"[\"01000000000000000000000000000000\", \"01000000000000000000000000000000\"]")
+        .map_err(|error| error.to_string())?;
+    let hex_witness = hex_witness.to_str().ok_or("non-UTF-8 witness path")?;
+    succeeds(&[
+        "--field",
+        "gf2_128",
+        "--hash",
+        "keccak256",
+        "r1cs-bench",
+        "--instance",
+        instance,
+        "--witness",
+        hex_witness,
+        "--security",
+        "24",
+        "--repeats",
+        "1",
+        "--out",
+        proof_k,
+    ])?;
+    let verified = document(&succeeds(&[
+        "--field",
+        "gf2_128",
+        "--hash",
+        "keccak256",
+        "r1cs-verify",
+        "--instance",
+        instance,
+        "--proof",
+        proof_k,
+        "--security",
+        "24",
+    ])?)?;
+    ensure(verified.number(&["composed_round_soundness_bits"])? >= 24.0, || {
+        "r1cs-verify report misses composed bound".into()
+    })?;
+    fails(&["r1cs-verify", "--instance", instance, "--proof", proof_k, "--security", "24"])?;
+    let params_file = scratch.0.join("r1cs-params.json");
+    let params_text = params_file.to_str().ok_or("non-UTF-8 params path")?;
+    fs::write(
+        &params_file,
+        b"{\"num_variables\":5,\"stages\":[{\"folding\":2,\"domain_size\":1024,\"queries\":100}],\
+          \"security_bits\":24,\"pow_bits\":0,\"johnson_slack\":0.0002}",
+    )
+    .map_err(|error| error.to_string())?;
+    let proof_p = scratch.0.join("r1cs-params.bin");
+    let proof_p = proof_p.to_str().ok_or("non-UTF-8 proof path")?;
+    succeeds(&[
+        "r1cs-bench",
+        "--instance",
+        instance,
+        "--witness",
+        witness,
+        "--params",
+        params_text,
+        "--repeats",
+        "1",
+        "--out",
+        proof_p,
+    ])?;
+    succeeds(&["r1cs-verify", "--instance", instance, "--proof", proof_p, "--params", params_text])?;
+    fails(&[
+        "r1cs-verify",
+        "--instance",
+        instance,
+        "--proof",
+        proof_p,
+        "--params",
+        params_text,
+        "--security",
+        "24",
+    ])?;
+    Ok(())
+}

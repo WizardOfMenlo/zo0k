@@ -570,6 +570,12 @@ impl<F: Field> LinearForm<F> {
         Self::evaluation_with_min_vars(point, 0)
     }
 
+    pub(crate) fn zero_with_min_vars(num_variables: usize, min_variables: usize) -> Self {
+        assert!(min_variables <= num_variables);
+        assert!(num_variables <= 60);
+        Self { num_variables, min_variables, terms: Vec::new(), power_terms: Vec::new(), squares: Vec::new() }
+    }
+
     pub(crate) fn evaluation_with_min_vars(point: &[F], min_variables: usize) -> Self {
         assert!(min_variables <= point.len());
         let factors = point.iter().map(|&z| [F::ONE - z, z]).collect();
