@@ -118,7 +118,13 @@ const BENCH: &[Spec] = &[
 const R1CS_INSTANCE: &[Spec] = &[
     Spec::new("instance", "FILE", Kind::Path, "Sparse public R1CS instance as JSON").required(),
     Spec::new("params", "FILE", Kind::Path, "Trusted parameters for the zo0k opening"),
-    Spec::new("security", "BITS", Kind::Bits { max: 256 }, "Target for the zo0k opening").with_default("100"),
+    Spec::new(
+        "security",
+        "BITS",
+        Kind::Bits { max: 256 },
+        "Composed round-by-round security target, in bits",
+    )
+    .with_default("100"),
 ];
 
 const R1CS_BENCH: &[Spec] = &[

@@ -64,6 +64,8 @@ fn one_off_checks() -> Vec<OneOff> {
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),
         ("cli_sparse_r1cs", cli::sparse_r1cs),
+        ("r1cs_zero_knowledge_masks", r1cs_protocol::zero_knowledge_masks),
+        ("r1cs_edge_cases_and_invalid_inputs", r1cs_protocol::edge_cases_and_invalid_inputs),
         ("multi_stage_sparse_r1cs", r1cs_protocol::multi_stage_sparse_r1cs),
         ("canonical_sparse_r1cs", r1cs_protocol::canonical_sparse_r1cs),
         ("cli_bench_with_keccak", cli::bench_with_keccak),
@@ -114,7 +116,7 @@ fn entropy_seed() -> u64 {
 
 pub fn run_scenario(seed: u64, verbose: bool) -> Result<usize, Failure> {
     type Module = fn(&mut Ctx) -> Result<(), Failure>;
-    let modules: [(u64, Module); 9] = [
+    let modules: [(u64, Module); 10] = [
         (1, fields::scenario),
         (2, primitives::scenario),
         (3, algebra::scenario),
@@ -124,6 +126,7 @@ pub fn run_scenario(seed: u64, verbose: bool) -> Result<usize, Failure> {
         (7, protocol::scenario),
         (8, threads::scenario),
         (9, hashes::scenario),
+        (10, r1cs_protocol::scenario),
     ];
     let mut checks = 0;
     for (stream, module) in modules {

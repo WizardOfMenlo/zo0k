@@ -10,18 +10,22 @@ use zo0k::{Hasher, Parameters, Proof, Protocol, Rng, RsField};
 const INSTANCE_FIELDS: [&str; 6] = ["rows", "witness_len", "public", "A", "B", "C"];
 
 fn field<F: RsField>(value: &Value) -> Result<F> {
+    assert!(F::BYTES <= 32);
     if let Value::Unsigned(digit @ 0..=1) = value {
         return Ok(F::from_integer(*digit as usize));
     }
-    let text = String::from_json(value)?;
+    let Value::String(text) = value else {
+        return Err(format!("expected 0, 1, or {} hexadecimal digits", 2 * F::BYTES).into());
+    };
     if text.len() != 2 * F::BYTES || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("expected 0, 1, or {} hexadecimal digits", 2 * F::BYTES).into());
     }
-    let bytes = (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(F::from_bytes(&bytes).ok_or("a field element is not encoded canonically")?)
+    let mut bytes = [0u8; 32];
+    for i in 0..F::BYTES {
+        bytes[i] = u8::from_str_radix(&text[2 * i..2 * i + 2], 16)?;
+    }
+    assert_eq!(text.len(), 2 * F::BYTES);
+    Ok(F::from_bytes(&bytes[..F::BYTES]).ok_or("a field element is not encoded canonically")?)
 }
 
 fn elements<F: RsField>(value: &Value) -> Result<Vec<F>> {
@@ -31,18 +35,19 @@ fn elements<F: RsField>(value: &Value) -> Result<Vec<F>> {
 
 fn matrix<F: RsField>(value: &Value, rows: usize, columns: usize) -> Result<SparseMatrix<F>> {
     let entries = value.as_array().ok_or("expected an array of [row, column, value] entries")?;
-    let entries = entries
-        .iter()
-        .map(|entry| match entry.as_array().map(Vec::as_slice) {
-            Some([row, column, value]) => Ok(SparseEntry {
+    let mut parsed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry.as_array().map(Vec::as_slice) {
+            Some([row, column, value]) => parsed.push(SparseEntry {
                 row: usize::from_json(row)?,
                 column: usize::from_json(column)?,
                 value: field::<F>(value)?,
             }),
-            _ => Err("expected a sparse entry [row, column, value]".into()),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(SparseMatrix::new(rows, columns, entries)?)
+            _ => return Err("expected a sparse entry [row, column, value]".into()),
+        }
+    }
+    assert_eq!(parsed.len(), entries.len());
+    Ok(SparseMatrix::new(rows, columns, parsed)?)
 }
 
 fn instance<F: RsField>(path: &Path) -> Result<R1cs<F>> {
@@ -60,9 +65,16 @@ fn instance<F: RsField>(path: &Path) -> Result<R1cs<F>> {
 }
 
 fn hex<F: RsField>(value: F) -> String {
-    let mut bytes = vec![0; F::BYTES];
-    value.write_bytes(&mut bytes);
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    assert!(F::BYTES <= 32);
+    let mut bytes = [0u8; 32];
+    value.write_bytes(&mut bytes[..F::BYTES]);
+    let mut out = String::with_capacity(2 * F::BYTES);
+    for &byte in &bytes[..F::BYTES] {
+        use std::fmt::Write;
+        write!(&mut out, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    assert_eq!(out.len(), 2 * F::BYTES);
+    out
 }
 
 fn protocol<F: RsField, H: Hasher>(r1cs: &R1cs<F>, matches: &Matches) -> Result<Protocol<F, H>> {
@@ -132,6 +144,10 @@ fn median(mut values: Vec<f64>) -> f64 {
 }
 
 pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
+    let out = matches.path("out");
+    if let Some(path) = out.as_ref().filter(|path| path.exists()) {
+        return Err(format!("{} exists already", path.display()).into());
+    }
     let system = instance::<F>(&matches.path("instance").ok_or("missing instance")?)?;
     let protocol = protocol::<F, H>(&system, matches)?;
     let witness =
@@ -166,12 +182,13 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
         }
     }
     let (proof, alpha, folding_challenges) = last.ok_or("zero repetitions")?;
-    if let Some(path) = matches.path("out") {
+    if let Some(path) = out {
         OpenOptions::new().create_new(true).write(true).open(path)?.write_all(&proof.0)?;
     }
     let report = object([
         ("field", F::NAME.to_json()),
         ("hash", H::NAME.to_json()),
+        ("threads", zo0k::parallel::threads().to_json()),
         ("committed_variables", system.num_variables().to_json()),
         ("opening_round_soundness_bits", soundness.opening_bits.to_json()),
         ("r1cs_reduction_round_soundness_bits", soundness.reduction_bits.to_json()),

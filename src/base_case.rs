@@ -73,6 +73,7 @@ fn verify_inner<F: RsField, H: Hasher>(
     fold_challenges: &[F],
     defer_initial_form: bool,
 ) -> Result<(Vec<F>, F)> {
+    assert_eq!(fold_challenges.len(), stage.folding);
     let mask_target: F = transcript.read_field()?;
     transcript.check_work(parameters.base_case_pow_bits)?;
     let combination = transcript.challenge_field();
