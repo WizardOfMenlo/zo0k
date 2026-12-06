@@ -365,6 +365,16 @@ pub fn verify<F: Field, H: Hasher>(
     folding: usize,
     pow_bits: u32,
 ) -> Result<(VerifierFoldedClaim<F>, Vec<F>)> {
+    let (folded, challenges, _) = verify_with_batching(transcript, claim, folding, pow_bits)?;
+    Ok((folded, challenges))
+}
+
+pub(crate) fn verify_with_batching<F: Field, H: Hasher>(
+    transcript: &mut VerifierTranscript<H>,
+    claim: VerifierClaim<F>,
+    folding: usize,
+    pow_bits: u32,
+) -> Result<(VerifierFoldedClaim<F>, Vec<F>, F)> {
     let Claim { mut main, aux, target } = claim;
     let mask_sum: F = transcript.read_field()?;
     let batching = transcript.challenge_field();
@@ -387,5 +397,6 @@ pub fn verify<F: Field, H: Hasher>(
         }
         fold_rows(&aux, &weights)
     };
-    Ok((FoldedClaim { main, aux, mask: mask::linear_form(&challenges), target }, challenges))
+    assert_eq!(challenges.len(), folding);
+    Ok((FoldedClaim { main, aux, mask: mask::linear_form(&challenges), target }, challenges, batching))
 }

@@ -45,6 +45,70 @@ itself, with `RUSTFLAGS="-C target-feature=+pclmulqdq"` on x86-64 and
 `RUSTFLAGS="-C target-feature=+aes"` on AArch64, or with
 `RUSTFLAGS="-C target-cpu=native"`.
 
+## Experimental R1CS reduction
+
+The two commands below implement the binary-field specialization of the
+paper's section “Zero-knowledge reduction from R1CS” and apply zo0k to its
+output claim. The input is three sparse matrices over the selected field,
+public inputs, and the prover's witness. The same fresh commitment holds
+the witness and the reduction's masks and is used for the zo0k opening.
+
+```sh
+cargo run --release -- r1cs-bench --instance examples/r1cs/instance.json \
+    --witness examples/r1cs/witness.json --repeats 3 --out r1cs-proof.bin
+cargo run --release -- r1cs-verify --instance examples/r1cs/instance.json \
+    --proof r1cs-proof.bin
+```
+
+The instance JSON fields are `rows`, `witness_len`, `public`, `A`, `B`,
+and `C`. A matrix is a list of zero-based `[row, column, value]` triples.
+The input columns are the public input followed by the witness; the code
+pads the row and column domains to the sizes used by the paper. Repeated
+entries are added; sparse ordering, explicit zeros, and repeated entries that
+cancel do not affect the instance digest. Each field element is either the JSON integer 0 or 1 or the
+fixed-width hexadecimal encoding used by `bench --out` (64 digits over
+GF(2^256), least significant byte first). The witness file is an array of
+field elements and is not required for verification.
+
+The verifier accepts the instance and opening parameters from the caller,
+not from the proof. When using explicit opening parameters, give the same
+trusted `--params` file to both commands. Otherwise the commands derive
+standard parameters for the padded commitment, reserving one additional
+opening bit for composition. The selected `--security` (or the trusted
+parameter file's target) is checked against the composed round-by-round
+bound.
+
+Use `r1cs::verify` for complete local verification. For benchmarks or a
+separate trusted evaluator, the library exposes these three steps:
+
+1. `r1cs::start_verify` verifies the R1CS sumcheck and returns its point
+   `alpha()`. `R1cs::evaluate_public_inputs` computes the contributions of
+   the public-input columns at that point.
+2. `r1cs::prepare_opening` verifies the zo0k opening up to the final
+   linear equality. It returns a request that includes the folding
+   challenges and the authenticated disclosed row from the base case.
+3. `R1cs::evaluate_witness_matrices` computes the scalar contribution from
+   the witness columns by scanning the sparse entries. `r1cs::finish_verify`
+   checks the final equality after checking that the evaluations answer
+   that request.
+
+The verifier does not materialize or fold a witness-length coefficient
+vector. The cost of the two public matrix scans is reported separately as
+`public_matrix_evaluation_seconds`. With the paper's polylogarithmic
+zo0k schedule, the other steps are polylogarithmic in the instance size.
+The sublinear-verifier schedule still has its usual larger base case.
+Instance parsing, hashing the public instance, and constructing the
+protocol parameters happen before the timing runs.
+
+The CLI reports separate opening, reduction, and composed round-by-round
+bounds. The reduction uses the initial code's list-size bound and adds the
+errors for zerocheck, the degree-five sumcheck (with the last challenge
+outside `{0, 1}`), and the degree-three batching polynomial. Do not
+interpret these numbers as end-to-end Fiat–Shamir security. This is research
+code, not an audited production SNARK. Fresh commitment and random-oracle
+caveats from the base implementation still apply. An incomplete deferred
+check is not successful verification.
+
 ## Library
 
 ```rust

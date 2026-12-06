@@ -18,6 +18,7 @@ pub mod oracle;
 pub mod parallel;
 pub mod parameters;
 pub mod polynomial;
+pub mod r1cs;
 pub mod reed_solomon;
 pub mod rng;
 pub mod soundness;
@@ -34,7 +35,7 @@ pub use reed_solomon::RsField;
 pub use rng::Rng;
 pub use witness::Witness;
 
-use claim::{EqFactor, ProverClaim, VerifierClaim};
+use claim::{EqFactor, LinearForm, ProverClaim, VerifierClaim};
 use code_switch::CodeSwitch;
 use std::marker::PhantomData;
 use transcript::{ProverTranscript, VerifierTranscript};
@@ -45,6 +46,13 @@ pub struct Commitment(pub Digest);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proof(pub Vec<u8>);
+
+pub(crate) struct DeferredLinearCheck<F> {
+    pub(crate) folding_challenges: Vec<F>,
+    pub(crate) scale: F,
+    pub(crate) disclosed_main: Vec<F>,
+    pub(crate) required: F,
+}
 
 pub struct Protocol<F, H> {
     parameters: Parameters,
@@ -184,6 +192,28 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         Ok((value, proof))
     }
 
+    pub(crate) fn prove_linear_in_transcript(
+        &self,
+        transcript: ProverTranscript<H>,
+        witness: Witness<F>,
+        coeffs: Vec<F>,
+        target: F,
+        rng: &mut Rng,
+    ) -> Result<Proof> {
+        let stages = &self.layout.stages;
+        if coeffs.len() != 1 << self.parameters.num_variables {
+            return Err(Error::InvalidInput("the linear form must have 2^num_variables entries"));
+        }
+        if !witness.fits(&stages[0], stages.len() == 1) {
+            return Err(Error::InvalidInput("the witness does not belong to this protocol"));
+        }
+        assert_eq!(coeffs.len(), witness.message.main.len());
+        assert!(witness.message.aux.is_empty());
+        let round0 = polynomial::round_coefficients(&coeffs, &witness.message.main);
+        let claim = ProverClaim { main: coeffs, aux: Vec::new(), target };
+        Ok(self.prove_remaining(transcript, claim, round0, witness, 0, rng))
+    }
+
     fn prove_remaining(
         &self,
         mut transcript: ProverTranscript<H>,
@@ -248,30 +278,84 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         if point.len() != self.parameters.num_variables {
             return Err(Error::InvalidInput("the point must have num_variables coordinates"));
         }
-        let parameters = &self.parameters;
         let stages = &self.layout.stages;
         let columns: usize = stages.iter().map(|stage| stage.rows()).sum();
         if proof.0.len() < F::BYTES * (self.layout.message_len() + columns) {
             return Err(Error::InvalidProof("the proof is too short"));
         }
         let statement = self.statement(commitment, point, value);
-        let mut transcript = VerifierTranscript::<H>::new(&statement, &proof.0);
+        let transcript = VerifierTranscript::<H>::new(&statement, &proof.0);
         let min_vars = self.layout.last().main_len.trailing_zeros() as usize;
-        let mut claim = VerifierClaim::evaluation_with_min_vars(point, value, min_vars);
+        let claim = VerifierClaim::evaluation_with_min_vars(point, value, min_vars);
+        self.verify_in_transcript(transcript, commitment, claim, false)?;
+        Ok(())
+    }
+
+    pub(crate) fn verify_deferred_in_transcript(
+        &self,
+        transcript: VerifierTranscript<H>,
+        commitment: &Commitment,
+        target: F,
+    ) -> Result<DeferredLinearCheck<F>> {
+        let min_vars = self.layout.last().main_len.trailing_zeros() as usize;
+        let main = LinearForm::zero_with_min_vars(self.parameters.num_variables, min_vars);
+        let claim = VerifierClaim { main, aux: Vec::new(), target };
+        self.verify_in_transcript(transcript, commitment, claim, true)?
+            .ok_or(Error::InvalidProof("missing the deferred linear check"))
+    }
+
+    fn verify_in_transcript(
+        &self,
+        mut transcript: VerifierTranscript<H>,
+        commitment: &Commitment,
+        mut claim: VerifierClaim<F>,
+        defer_initial_form: bool,
+    ) -> Result<Option<DeferredLinearCheck<F>>> {
+        let parameters = &self.parameters;
+        let stages = &self.layout.stages;
+        assert_eq!(stages.len(), parameters.stages.len());
         let mut root = commitment.0;
+        let mut folding_challenges = Vec::new();
+        let mut scale = F::ONE;
         for (index, stage) in stages.iter().enumerate() {
             let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = parameters.stages[index];
-            let (folded_claim, challenges) =
-                sumcheck::verify(&mut transcript, claim, stage.folding, sumcheck_pow_bits)?;
+            let (folded_claim, challenges, batching) =
+                sumcheck::verify_with_batching(&mut transcript, claim, stage.folding, sumcheck_pow_bits)?;
+            if defer_initial_form {
+                folding_challenges.extend_from_slice(&challenges);
+                scale *= batching;
+            }
             let Some(next) = stages.get(index + 1) else {
+                if defer_initial_form {
+                    let (disclosed_main, required) = base_case::verify_deferred(
+                        &mut transcript,
+                        parameters,
+                        stage,
+                        folded_claim,
+                        &root,
+                        &challenges,
+                    )?;
+                    transcript.finish()?;
+                    assert_eq!(
+                        folding_challenges.len() + disclosed_main.len().ilog2() as usize,
+                        parameters.num_variables
+                    );
+                    return Ok(Some(DeferredLinearCheck {
+                        folding_challenges,
+                        scale,
+                        disclosed_main,
+                        required,
+                    }));
+                }
                 base_case::verify(&mut transcript, parameters, stage, folded_claim, &root, &challenges)?;
-                break;
+                transcript.finish()?;
+                return Ok(None);
             };
             let next_is_last = index + 2 == stages.len();
             let query_pow_bits = parameters.pow_bits;
             let switch = CodeSwitch { source: stage, next, next_is_last, ood_pow_bits, query_pow_bits };
             (claim, root) = switch.verify(&mut transcript, folded_claim, &root, &challenges)?;
         }
-        transcript.finish()
+        Err(Error::InvalidProof("missing the final zo0k stage"))
     }
 }

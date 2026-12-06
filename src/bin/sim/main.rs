@@ -10,6 +10,7 @@ mod json;
 mod primitives;
 mod prng;
 mod protocol;
+mod r1cs_protocol;
 mod report;
 mod rounds;
 mod threads;
@@ -62,6 +63,9 @@ fn one_off_checks() -> Vec<OneOff> {
         ("protocol_proofs_independent_of_threads", fixed_protocol::threads_agree),
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),
+        ("cli_sparse_r1cs", cli::sparse_r1cs),
+        ("multi_stage_sparse_r1cs", r1cs_protocol::multi_stage_sparse_r1cs),
+        ("canonical_sparse_r1cs", r1cs_protocol::canonical_sparse_r1cs),
         ("cli_bench_with_keccak", cli::bench_with_keccak),
         ("cli_search_is_admissible", cli::search_is_admissible),
         ("cli_paper_rows", cli::paper_rows),

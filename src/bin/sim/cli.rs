@@ -289,3 +289,48 @@ pub fn paper_reproduction() -> Result<(), String> {
     }
     Ok(())
 }
+
+pub fn sparse_r1cs() -> Result<(), String> {
+    let scratch = Scratch::new("sparse-r1cs");
+    fs::create_dir(&scratch.0).map_err(|error| error.to_string())?;
+    let proof = scratch.0.join("r1cs.bin");
+    let proof = proof.to_str().ok_or("non-UTF-8 proof path")?;
+    let data = Path::new(ROOT).join("examples/r1cs");
+    let instance = data.join("instance.json");
+    let instance = instance.to_str().ok_or("non-UTF-8 instance path")?;
+    let witness = data.join("witness.json");
+    let witness = witness.to_str().ok_or("non-UTF-8 witness path")?;
+    let bench = succeeds(&[
+        "r1cs-bench",
+        "--instance",
+        instance,
+        "--witness",
+        witness,
+        "--security",
+        "24",
+        "--repeats",
+        "1",
+        "--out",
+        proof,
+    ])?;
+    let report = document(&bench)?;
+    ensure(report.number(&["argument_bytes"])? > 32.0, || "R1CS argument is empty".into())?;
+    ensure(report.number(&["composed_round_soundness_bits"])? >= 24.0, || {
+        "the reported composition must satisfy the requested round-by-round bound".into()
+    })?;
+    ensure(report.number(&["public_matrix_evaluation_seconds"])? >= 0.0, || {
+        "matrix evaluation is not measured separately".into()
+    })?;
+    succeeds(&["r1cs-verify", "--instance", instance, "--proof", proof, "--security", "24"])?;
+    let wrong_witness = scratch.0.join("wrong-witness.json");
+    fs::write(&wrong_witness, b"[1,0]").map_err(|error| error.to_string())?;
+    let wrong_witness = wrong_witness.to_str().ok_or("non-UTF-8 witness path")?;
+    fails(&["r1cs-bench", "--instance", instance, "--witness", wrong_witness, "--security", "24"])?;
+    let wrong_instance = scratch.0.join("wrong-instance.json");
+    let source = fs::read_to_string(instance).map_err(|error| error.to_string())?;
+    fs::write(&wrong_instance, source.replace("\"public\": [1]", "\"public\": [0]"))
+        .map_err(|error| error.to_string())?;
+    let wrong_instance = wrong_instance.to_str().ok_or("non-UTF-8 instance path")?;
+    fails(&["r1cs-verify", "--instance", wrong_instance, "--proof", proof, "--security", "24"])?;
+    Ok(())
+}
