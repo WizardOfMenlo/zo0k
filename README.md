@@ -78,8 +78,10 @@ opening bit for composition. The selected `--security` (or the trusted
 parameter file's target) is checked against the composed round-by-round
 bound.
 
-Use `r1cs::verify` for complete local verification. For benchmarks or a
-separate trusted evaluator, the library exposes these three steps:
+Use `r1cs::verify` for complete local verification. For benchmarks or
+separate in-process verification steps, the library exposes the workflow
+below. The evaluation objects are tied to their originating request; they
+are not serialized claims for an external evaluator:
 
 1. `r1cs::start_verify` verifies the R1CS sumcheck and returns its point
    `alpha()`. `R1cs::evaluate_public_inputs` computes the contributions of
