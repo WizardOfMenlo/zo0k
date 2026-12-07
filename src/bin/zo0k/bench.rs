@@ -108,7 +108,6 @@ fn write_statement<F: RsField, H: Hasher>(
     value: F,
     proof: &Proof,
 ) -> Result<()> {
-    assert!(!directory.exists());
     assert_eq!(point.len(), parameters.num_variables);
     let statement = Statement {
         field: F::NAME.into(),
