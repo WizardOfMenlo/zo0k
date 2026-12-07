@@ -168,7 +168,9 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
         let start = Instant::now();
         let proof = r1cs::prove(&system, &protocol, &witness, &mut rng)?;
         prover_times.push(start.elapsed().as_secs_f64());
-        let verified = verify_timed(&system, &protocol, &proof)?;
+        let verified = crate::with_verifier(matches.flag("serial-verifier"), || {
+            verify_timed(&system, &protocol, &proof)
+        })?;
         verifier_times.push(verified.prepare_seconds + verified.finish_seconds);
         matrix_times
             .push(verified.public_input_evaluation_seconds + verified.witness_matrix_evaluation_seconds);
@@ -189,6 +191,10 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
         ("field", F::NAME.to_json()),
         ("hash", H::NAME.to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
+        (
+            "verifier_threads",
+            crate::with_verifier(matches.flag("serial-verifier"), zo0k::parallel::threads).to_json(),
+        ),
         ("committed_variables", system.num_variables().to_json()),
         ("opening_round_soundness_bits", soundness.opening_bits.to_json()),
         ("r1cs_reduction_round_soundness_bits", soundness.reduction_bits.to_json()),
@@ -214,7 +220,8 @@ pub fn verify<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
     let protocol = protocol::<F, H>(&system, matches)?;
     let proof = Proof(fs::read(matches.path("proof").ok_or("missing proof")?)?);
     let soundness = r1cs::round_soundness(&system, &protocol)?;
-    let verified = verify_timed(&system, &protocol, &proof)?;
+    let verified =
+        crate::with_verifier(matches.flag("serial-verifier"), || verify_timed(&system, &protocol, &proof))?;
     let report = object([
         ("verified", Value::Bool(true)),
         ("opening_round_soundness_bits", soundness.opening_bits.to_json()),

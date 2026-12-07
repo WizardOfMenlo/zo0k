@@ -60,6 +60,8 @@ fn one_off_checks() -> Vec<OneOff> {
         ("protocol_schedules_gf2_256_keccak256", fixed_protocol::schedules_gf2_256_keccak256),
         ("protocol_schedules_gf2_128_keccak256", fixed_protocol::schedules_gf2_128_keccak256),
         ("protocol_fields_and_hashes_bind", fixed_protocol::fields_and_hashes_bind),
+        ("single_thread_scope", threads::single_thread_scope),
+        ("cli_serial_verifier", cli::serial_verifier),
         ("protocol_proofs_independent_of_threads", fixed_protocol::threads_agree),
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),

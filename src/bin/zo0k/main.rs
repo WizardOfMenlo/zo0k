@@ -152,6 +152,10 @@ fn main() {
     }
 }
 
+fn with_verifier<T>(serial: bool, f: impl FnOnce() -> T) -> T {
+    if serial { zo0k::parallel::with_single_thread(f) } else { f() }
+}
+
 fn run(invocation: &Invocation) -> Result<()> {
     if let Some(threads) = invocation.threads {
         if threads > zo0k::parallel::THREADS_MAX {
@@ -168,7 +172,9 @@ fn run(invocation: &Invocation) -> Result<()> {
             let arguments = bench::Bench::new(matches);
             with_types!(invocation.field, invocation.hash, bench::bench, &arguments)
         }
-        Command::Verify => bench::verify(matches.positional.as_ref().expect("a directory")),
+        Command::Verify => with_verifier(matches.flag("serial-verifier"), || {
+            bench::verify(matches.positional.as_ref().expect("a directory"))
+        }),
         Command::R1csBench => with_types!(invocation.field, invocation.hash, r1cs::bench, matches),
         Command::R1csVerify => with_types!(invocation.field, invocation.hash, r1cs::verify, matches),
         Command::Analyze => {

@@ -128,6 +128,38 @@ pub fn bench_and_verify() -> Result<(), String> {
     Ok(())
 }
 
+pub fn serial_verifier() -> Result<(), String> {
+    let scratch = Scratch::new("serial-verifier");
+    let out = scratch.text();
+    let report = document(&succeeds(&[
+        "--threads",
+        "3",
+        "bench",
+        "--num-variables",
+        "8",
+        "--security",
+        "30",
+        "--repeats",
+        "2",
+        "--serial-verifier",
+        "--out",
+        out,
+    ])?)?;
+    ensure(report.number(&["threads"])? == 3.0, || "serial verifier changes the prover thread count".into())?;
+    ensure(report.number(&["verifier_threads"])? == 1.0, || {
+        "serial verifier ignores its thread limit".into()
+    })?;
+    succeeds(&["--threads", "3", "verify", out, "--serial-verifier"])?;
+    succeeds(&["--threads", "3", "verify", out])?;
+    let path = scratch.0.join("proof.bin");
+    let mut proof = fs::read(&path).map_err(|e| e.to_string())?;
+    ensure(!proof.is_empty(), || "the saved proof is empty".into())?;
+    proof.pop();
+    fs::write(path, &proof).map_err(|e| e.to_string())?;
+    fails(&["--threads", "3", "verify", out, "--serial-verifier"])?;
+    Ok(())
+}
+
 pub fn bench_with_keccak() -> Result<(), String> {
     let scratch = Scratch::new("keccak");
     let out = scratch.text();
@@ -321,7 +353,16 @@ pub fn sparse_r1cs() -> Result<(), String> {
     ensure(report.number(&["public_matrix_evaluation_seconds"])? >= 0.0, || {
         "matrix evaluation is not measured separately".into()
     })?;
-    succeeds(&["r1cs-verify", "--instance", instance, "--proof", proof, "--security", "24"])?;
+    succeeds(&[
+        "r1cs-verify",
+        "--instance",
+        instance,
+        "--proof",
+        proof,
+        "--security",
+        "24",
+        "--serial-verifier",
+    ])?;
     let wrong_witness = scratch.0.join("wrong-witness.json");
     fs::write(&wrong_witness, b"[1,0]").map_err(|error| error.to_string())?;
     let wrong_witness = wrong_witness.to_str().ok_or("non-UTF-8 witness path")?;

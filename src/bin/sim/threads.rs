@@ -25,6 +25,25 @@ impl Drop for ThreadsGuard {
     }
 }
 
+pub fn single_thread_scope() -> Result<(), String> {
+    let _guard = ThreadsGuard::set(3);
+    let caller = std::thread::current().id();
+    let guarded_result = parallel::with_single_thread(|| {
+        ensure(parallel::threads() == 1, || "serial scope uses multiple threads".into())?;
+        let nested = parallel::with_single_thread(parallel::threads);
+        ensure(nested == 1 && parallel::threads() == 1, || "nested serial scopes leak".into())?;
+        let others = std::thread::spawn(parallel::threads).join().map_err(|_| "observer panicked")?;
+        ensure(others == 3, || "serial scope changes another thread's budget".into())?;
+        let same_thread = parallel::map_range(128, 1, |_| std::thread::current().id() == caller);
+        ensure(same_thread.iter().all(|&same| same), || "serial scope dispatches a worker".into())
+    });
+    guarded_result?;
+    ensure(parallel::threads() == 3, || "serial scope changes the caller's budget after exit".into())?;
+    let panicked: Result<(), String> =
+        guarded(|| parallel::with_single_thread(|| panic!("sim-injected panic")));
+    ensure(panicked.is_err() && parallel::threads() == 3, || "serial scope leaks after a panic".into())
+}
+
 fn values(prng: &mut Prng, len: usize) -> Vec<u64> {
     let values: Vec<u64> = (0..len).map(|_| prng.next_u64()).collect();
     assert_eq!(values.len(), len);

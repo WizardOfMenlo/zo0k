@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
@@ -25,6 +25,28 @@ const GEN_UNIT: u64 = 1u64 << 32;
 
 static THREADS_CHOSEN: AtomicUsize = AtomicUsize::new(0);
 static POOL: OnceLock<Box<Pool>> = OnceLock::new();
+
+thread_local! {
+    static SINGLE_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+struct SingleThreadGuard(bool);
+
+impl Drop for SingleThreadGuard {
+    fn drop(&mut self) {
+        SINGLE_THREAD.with(|state| state.set(self.0));
+    }
+}
+
+pub fn with_single_thread<T>(f: impl FnOnce() -> T) -> T {
+    let previous = SINGLE_THREAD.with(|state| state.replace(true));
+    let guard = SingleThreadGuard(previous);
+    assert_eq!(threads(), 1);
+    let result = f();
+    assert_eq!(threads(), 1);
+    drop(guard);
+    result
+}
 
 #[repr(align(128))]
 struct CachePadded<T>(T);
@@ -140,6 +162,9 @@ pub fn set_threads(threads: usize) {
 }
 
 pub fn threads() -> usize {
+    if SINGLE_THREAD.with(Cell::get) {
+        return 1;
+    }
     let chosen = THREADS_CHOSEN.load(Ordering::Relaxed);
     let threads = if chosen == 0 { threads_default() } else { chosen };
     assert!((1..=THREADS_MAX).contains(&threads));

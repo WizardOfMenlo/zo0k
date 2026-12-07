@@ -11,6 +11,7 @@ pub struct Bench {
     source: Source,
     repeats: usize,
     out: Option<PathBuf>,
+    serial_verifier: bool,
 }
 
 impl Bench {
@@ -19,6 +20,7 @@ impl Bench {
             source: Source::new(matches),
             repeats: matches.count("repeats").expect("a default number of repeats"),
             out: matches.path("out"),
+            serial_verifier: matches.flag("serial-verifier"),
         };
         assert!(bench.out.as_ref().is_none_or(|out| !out.as_os_str().is_empty()));
         bench
@@ -124,9 +126,11 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
         let start = Instant::now();
         let (value, proof) = protocol.prove(&commitment, witness, &point, &mut rng)?;
         prove_times.push(start.elapsed().as_secs_f64());
-        let start = Instant::now();
-        protocol.verify(&commitment, &point, value, &proof)?;
-        verify_times.push(start.elapsed().as_secs_f64());
+        verify_times.push(crate::with_verifier(arguments.serial_verifier, || {
+            let start = Instant::now();
+            protocol.verify(&commitment, &point, value, &proof)?;
+            Ok::<_, zo0k::Error>(start.elapsed().as_secs_f64())
+        })?);
         sizes.push((proof.0.len() + commitment.0.len()) as f64);
         last = Some((commitment, value, proof));
     }
@@ -151,6 +155,10 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
         ("hash", H::NAME.to_json()),
         ("parameters", parameters.to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
+        (
+            "verifier_threads",
+            crate::with_verifier(arguments.serial_verifier, zo0k::parallel::threads).to_json(),
+        ),
         ("repeats", arguments.repeats.to_json()),
         ("commit_seconds", median(commit_times).to_json()),
         ("prove_seconds", median(prove_times).to_json()),
