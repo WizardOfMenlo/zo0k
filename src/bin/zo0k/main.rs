@@ -176,7 +176,9 @@ fn run(invocation: &Invocation) -> Result<()> {
             bench::verify(matches.positional.as_ref().expect("a directory"))
         }),
         Command::R1csBench => with_types!(invocation.field, invocation.hash, r1cs::bench, matches),
-        Command::R1csVerify => with_types!(invocation.field, invocation.hash, r1cs::verify, matches),
+        Command::R1csVerify => with_verifier(matches.flag("serial-verifier"), || {
+            with_types!(invocation.field, invocation.hash, r1cs::verify, matches)
+        }),
         Command::Analyze => {
             let source = Source::new(matches);
             let variant = if matches.flag("baseline") { Variant::Baseline } else { Variant::ZeroKnowledge };

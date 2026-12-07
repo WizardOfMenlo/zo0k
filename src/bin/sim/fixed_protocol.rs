@@ -339,5 +339,23 @@ pub fn threads_agree() -> Result<(), String> {
             })?;
         }
     }
-    Ok(())
+    serial_wide_opening()
+}
+
+fn serial_wide_opening() -> Result<(), String> {
+    let _guard = ThreadsGuard::set(3);
+    let mut parameters = parameters::<Gf2_256>(12, &[(8, 512)], 0)?;
+    parameters.stages[0].queries = parameters.stages[0].queries.max(20);
+    assert!(parameters.stages[0].queries * (1usize << parameters.stages[0].folding) >= 4096);
+    let protocol = Protocol::<Gf2_256, Blake3>::new(parameters).map_err(|e| e.to_string())?;
+    let mut prng = Prng::new(0x5eed_0107);
+    let instance = instance(&protocol, &mut prng)?;
+    verify(&protocol, &instance).map_err(|e| e.to_string())?;
+    zo0k::parallel::with_single_thread(|| verify(&protocol, &instance))
+        .map_err(|e| format!("serial wide opening failed: {e}"))?;
+    let mut tampered = instance.clone();
+    tampered.proof.0[0] ^= 1;
+    zo0k::parallel::with_single_thread(|| rejected(&protocol, &tampered))
+        .map_err(|e| format!("serial wide opening accepted tampered proof: {e}"))?;
+    ensure(zo0k::parallel::threads() == 3, || "serial wide opening changed threads".into())
 }

@@ -45,6 +45,7 @@ pub fn with_single_thread<T>(f: impl FnOnce() -> T) -> T {
     let result = f();
     assert_eq!(threads(), 1);
     drop(guard);
+    assert_eq!(SINGLE_THREAD.with(Cell::get), previous);
     result
 }
 

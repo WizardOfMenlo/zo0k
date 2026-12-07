@@ -100,6 +100,30 @@ fn median(mut values: Vec<f64>) -> f64 {
     if values.len() % 2 == 1 { values[middle] } else { (values[middle - 1] + values[middle]) / 2.0 }
 }
 
+fn write_statement<F: RsField, H: Hasher>(
+    directory: &Path,
+    parameters: &Parameters,
+    commitment: &Commitment,
+    point: &[F],
+    value: F,
+    proof: &Proof,
+) -> Result<()> {
+    assert!(!directory.exists());
+    assert_eq!(point.len(), parameters.num_variables);
+    let statement = Statement {
+        field: F::NAME.into(),
+        hash: H::NAME.into(),
+        parameters: parameters.clone(),
+        commitment: to_hex(&commitment.0),
+        point: point.iter().map(|&coordinate| field_to_hex(coordinate)).collect(),
+        value: field_to_hex(value),
+    };
+    fs::create_dir(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    fs::write(directory.join("statement.json"), statement.to_json().to_string_pretty())?;
+    fs::write(directory.join("proof.bin"), &proof.0)?;
+    Ok(())
+}
+
 pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let parameters = arguments.source.parameters(Variant::ZeroKnowledge, F::SIZE)?;
     let analysis = Analysis::new(&parameters, Variant::ZeroKnowledge, F::SIZE)?;
@@ -137,28 +161,18 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
 
     let (commitment, value, proof) = last.expect("at least one repeat");
     if let Some(directory) = &arguments.out {
-        let statement = Statement {
-            field: F::NAME.into(),
-            hash: H::NAME.into(),
-            parameters: parameters.clone(),
-            commitment: to_hex(&commitment.0),
-            point: point.iter().map(|&coordinate| field_to_hex(coordinate)).collect(),
-            value: field_to_hex(value),
-        };
-        fs::create_dir(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
-        fs::write(directory.join("statement.json"), statement.to_json().to_string_pretty())?;
-        fs::write(directory.join("proof.bin"), &proof.0)?;
+        write_statement::<F, H>(directory, &parameters, &commitment, &point, value, &proof)?;
     }
+    let verifier_threads = crate::with_verifier(arguments.serial_verifier, zo0k::parallel::threads);
+    assert!(!arguments.serial_verifier || verifier_threads == 1);
+    assert!(zo0k::parallel::threads() >= verifier_threads);
     let costs = &analysis.costs;
     let report = object([
         ("field", F::NAME.to_json()),
         ("hash", H::NAME.to_json()),
         ("parameters", parameters.to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
-        (
-            "verifier_threads",
-            crate::with_verifier(arguments.serial_verifier, zo0k::parallel::threads).to_json(),
-        ),
+        ("verifier_threads", verifier_threads.to_json()),
         ("repeats", arguments.repeats.to_json()),
         ("commit_seconds", median(commit_times).to_json()),
         ("prove_seconds", median(prove_times).to_json()),
