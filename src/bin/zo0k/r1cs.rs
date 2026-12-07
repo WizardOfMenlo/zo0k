@@ -143,6 +143,46 @@ fn median(mut values: Vec<f64>) -> f64 {
     (values[(values.len() - 1) / 2] + values[values.len() / 2]) / 2.0
 }
 
+struct BenchSamples {
+    prover: Vec<f64>,
+    verifier: Vec<f64>,
+    matrix: Vec<f64>,
+    public_input: Vec<f64>,
+    witness_matrix: Vec<f64>,
+    reduction: Vec<f64>,
+    opening: Vec<f64>,
+    sizes: Vec<f64>,
+}
+
+impl BenchSamples {
+    fn with_capacity(repeats: usize) -> Self {
+        Self {
+            prover: Vec::with_capacity(repeats),
+            verifier: Vec::with_capacity(repeats),
+            matrix: Vec::with_capacity(repeats),
+            public_input: Vec::with_capacity(repeats),
+            witness_matrix: Vec::with_capacity(repeats),
+            reduction: Vec::with_capacity(repeats),
+            opening: Vec::with_capacity(repeats),
+            sizes: Vec::with_capacity(repeats),
+        }
+    }
+
+    fn push<F>(&mut self, prover_seconds: f64, verified: &Verified<F>, proof_len_bytes: usize) {
+        assert!(prover_seconds.is_finite() && prover_seconds >= 0.0);
+        assert!(verified.prepare_seconds.is_finite() && verified.finish_seconds.is_finite());
+        self.prover.push(prover_seconds);
+        self.verifier.push(verified.prepare_seconds + verified.finish_seconds);
+        self.matrix
+            .push(verified.public_input_evaluation_seconds + verified.witness_matrix_evaluation_seconds);
+        self.public_input.push(verified.public_input_evaluation_seconds);
+        self.witness_matrix.push(verified.witness_matrix_evaluation_seconds);
+        self.reduction.push(verified.prepare_seconds);
+        self.opening.push(verified.finish_seconds);
+        self.sizes.push(proof_len_bytes as f64);
+    }
+}
+
 pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
     let out = matches.path("out");
     if let Some(path) = out.as_ref().filter(|path| path.exists()) {
@@ -153,30 +193,17 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
     let witness =
         elements::<F>(&json::parse(&fs::read(matches.path("witness").ok_or("missing witness")?)?)?)?;
     let repeats = matches.count("repeats").ok_or("missing repeats")?;
+    let serial_verifier = matches.flag("serial-verifier");
     let soundness = r1cs::round_soundness(&system, &protocol)?;
     let mut rng = Rng::from_entropy();
-    let mut prover_times = Vec::with_capacity(repeats);
-    let mut verifier_times = Vec::with_capacity(repeats);
-    let mut matrix_times = Vec::with_capacity(repeats);
-    let mut public_input_times = Vec::with_capacity(repeats);
-    let mut witness_matrix_times = Vec::with_capacity(repeats);
-    let mut reduction_times = Vec::with_capacity(repeats);
-    let mut opening_times = Vec::with_capacity(repeats);
-    let mut sizes = Vec::with_capacity(repeats);
+    let mut samples = BenchSamples::with_capacity(repeats);
     let mut last = None;
     for i in 0..repeats {
         let start = Instant::now();
         let proof = r1cs::prove(&system, &protocol, &witness, &mut rng)?;
-        prover_times.push(start.elapsed().as_secs_f64());
-        let verified = verify_timed(&system, &protocol, &proof)?;
-        verifier_times.push(verified.prepare_seconds + verified.finish_seconds);
-        matrix_times
-            .push(verified.public_input_evaluation_seconds + verified.witness_matrix_evaluation_seconds);
-        public_input_times.push(verified.public_input_evaluation_seconds);
-        witness_matrix_times.push(verified.witness_matrix_evaluation_seconds);
-        reduction_times.push(verified.prepare_seconds);
-        opening_times.push(verified.finish_seconds);
-        sizes.push(proof.0.len() as f64);
+        let prover_seconds = start.elapsed().as_secs_f64();
+        let verified = crate::with_verifier(serial_verifier, || verify_timed(&system, &protocol, &proof))?;
+        samples.push(prover_seconds, &verified, proof.0.len());
         if i + 1 == repeats {
             last = Some((proof, verified.alpha, verified.folding_challenges));
         }
@@ -185,24 +212,28 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
     if let Some(path) = out {
         OpenOptions::new().create_new(true).write(true).open(path)?.write_all(&proof.0)?;
     }
+    let verifier_threads = crate::with_verifier(serial_verifier, zo0k::parallel::threads);
+    assert!(!serial_verifier || verifier_threads == 1);
+    assert!(zo0k::parallel::threads() >= verifier_threads);
     let report = object([
         ("field", F::NAME.to_json()),
         ("hash", H::NAME.to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
+        ("verifier_threads", verifier_threads.to_json()),
         ("committed_variables", system.num_variables().to_json()),
         ("opening_round_soundness_bits", soundness.opening_bits.to_json()),
         ("r1cs_reduction_round_soundness_bits", soundness.reduction_bits.to_json()),
         ("composed_round_soundness_bits", soundness.total_bits.to_json()),
         ("repeats", repeats.to_json()),
-        ("prover_seconds", median(prover_times).to_json()),
-        ("verifier_without_matrix_seconds", median(verifier_times).to_json()),
-        ("public_matrix_evaluation_seconds", median(matrix_times).to_json()),
-        ("public_input_evaluation_seconds", median(public_input_times).to_json()),
-        ("folded_witness_matrix_evaluation_seconds", median(witness_matrix_times).to_json()),
+        ("prover_seconds", median(samples.prover).to_json()),
+        ("verifier_without_matrix_seconds", median(samples.verifier).to_json()),
+        ("public_matrix_evaluation_seconds", median(samples.matrix).to_json()),
+        ("public_input_evaluation_seconds", median(samples.public_input).to_json()),
+        ("folded_witness_matrix_evaluation_seconds", median(samples.witness_matrix).to_json()),
         ("folding_challenges", folding_challenges.to_json()),
-        ("verifier_reduction_seconds", median(reduction_times).to_json()),
-        ("verifier_opening_seconds", median(opening_times).to_json()),
-        ("argument_bytes", median(sizes).to_json()),
+        ("verifier_reduction_seconds", median(samples.reduction).to_json()),
+        ("verifier_opening_seconds", median(samples.opening).to_json()),
+        ("argument_bytes", median(samples.sizes).to_json()),
         ("matrix_evaluation_point", alpha.into_iter().map(hex).collect::<Vec<_>>().to_json()),
     ]);
     println!("{}", report.to_string_pretty());
@@ -210,13 +241,18 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
 }
 
 pub fn verify<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
+    let serial_verifier = matches.flag("serial-verifier");
+    assert!(!serial_verifier || zo0k::parallel::threads() == 1);
     let system = instance::<F>(&matches.path("instance").ok_or("missing instance")?)?;
     let protocol = protocol::<F, H>(&system, matches)?;
     let proof = Proof(fs::read(matches.path("proof").ok_or("missing proof")?)?);
     let soundness = r1cs::round_soundness(&system, &protocol)?;
     let verified = verify_timed(&system, &protocol, &proof)?;
+    let verifier_threads = zo0k::parallel::threads();
+    assert!(!serial_verifier || verifier_threads == 1);
     let report = object([
         ("verified", Value::Bool(true)),
+        ("verifier_threads", verifier_threads.to_json()),
         ("opening_round_soundness_bits", soundness.opening_bits.to_json()),
         ("r1cs_reduction_round_soundness_bits", soundness.reduction_bits.to_json()),
         ("composed_round_soundness_bits", soundness.total_bits.to_json()),

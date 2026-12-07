@@ -115,6 +115,9 @@ const BENCH: &[Spec] = &[
     Spec::new("out", "OUT", Kind::Path, "Save the statement and the last proof to this new directory"),
 ];
 
+const VERIFIER: &[Spec] =
+    &[Spec::new("serial-verifier", "", Kind::Flag, "Use one thread for verification, keeping SIMD enabled")];
+
 const R1CS_INSTANCE: &[Spec] = &[
     Spec::new("instance", "FILE", Kind::Path, "Sparse public R1CS instance as JSON").required(),
     Spec::new("params", "FILE", Kind::Path, "Trusted parameters for the zo0k opening"),
@@ -230,7 +233,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::Bench,
         name: "bench",
         about: "Commit to a random table, prove an evaluation, verify it, and report times and sizes",
-        options: &[SOURCE, BENCH],
+        options: &[SOURCE, BENCH, VERIFIER],
         positional: None,
         conflicts: SOURCE_CONFLICTS,
     },
@@ -238,7 +241,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::Verify,
         name: "verify",
         about: "Verify a proof saved by `bench --out`",
-        options: &[],
+        options: &[VERIFIER],
         positional: Some(("DIRECTORY", "The directory that holds `statement.json` and `proof.bin`")),
         conflicts: &[],
     },
@@ -246,7 +249,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::R1csBench,
         name: "r1cs-bench",
         about: "Prove a sparse R1CS witness and report public-matrix evaluation separately",
-        options: &[R1CS_INSTANCE, R1CS_BENCH],
+        options: &[R1CS_INSTANCE, R1CS_BENCH, VERIFIER],
         positional: None,
         conflicts: R1CS_CONFLICTS,
     },
@@ -254,7 +257,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::R1csVerify,
         name: "r1cs-verify",
         about: "Verify a proof against an independently supplied R1CS instance",
-        options: &[R1CS_INSTANCE, R1CS_VERIFY],
+        options: &[R1CS_INSTANCE, R1CS_VERIFY, VERIFIER],
         positional: None,
         conflicts: R1CS_CONFLICTS,
     },

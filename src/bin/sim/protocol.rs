@@ -258,7 +258,12 @@ fn reproducible_across_threads<F: RsField, H: Hasher>(
     let again = prove(protocol, input.table.clone(), &input.point, seed).map_err(|e| e.to_string())?;
     ensure(again.commitment == instance.commitment, || format!("{threads} threads give another commitment"))?;
     ensure(again.proof == instance.proof, || format!("{threads} threads give another proof"))?;
-    verify(protocol, instance).map_err(|e| format!("verifying with {threads} threads: {e}"))
+    verify(protocol, instance).map_err(|e| format!("verifying with {threads} threads: {e}"))?;
+    zo0k::parallel::with_single_thread(|| verify(protocol, instance))
+        .map_err(|e| format!("serial verifying under {threads} threads: {e}"))?;
+    ensure(threads == 0 || zo0k::parallel::threads() == threads, || {
+        format!("serial verify changed threads from {threads}")
+    })
 }
 
 fn new_agrees_with_analysis<F: RsField, H: Hasher>(prng: &mut Prng, base: &Parameters) -> Result<(), String> {

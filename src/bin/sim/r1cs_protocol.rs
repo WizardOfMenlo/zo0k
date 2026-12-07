@@ -942,6 +942,14 @@ fn check_large_instance_and_threads() -> Result<(), String> {
         ensure(again == proof, || format!("R1CS proof differs with {threads} threads"))?;
         r1cs::verify(&instance, &protocol, &proof)
             .map_err(|e| format!("verify with {threads} threads: {e}"))?;
+        zo0k::parallel::with_single_thread(|| {
+            r1cs::verify(&instance, &protocol, &proof)?;
+            verify_split(&instance, &protocol, &proof)
+        })
+        .map_err(|e| format!("serial verify under {threads} threads: {e}"))?;
+        ensure(threads == 0 || zo0k::parallel::threads() == threads, || {
+            format!("serial R1CS verify changed threads from {threads}")
+        })?;
     }
     Ok(())
 }

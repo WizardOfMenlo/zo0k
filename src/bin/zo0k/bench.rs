@@ -11,6 +11,7 @@ pub struct Bench {
     source: Source,
     repeats: usize,
     out: Option<PathBuf>,
+    serial_verifier: bool,
 }
 
 impl Bench {
@@ -19,6 +20,7 @@ impl Bench {
             source: Source::new(matches),
             repeats: matches.count("repeats").expect("a default number of repeats"),
             out: matches.path("out"),
+            serial_verifier: matches.flag("serial-verifier"),
         };
         assert!(bench.out.as_ref().is_none_or(|out| !out.as_os_str().is_empty()));
         bench
@@ -98,6 +100,29 @@ fn median(mut values: Vec<f64>) -> f64 {
     if values.len() % 2 == 1 { values[middle] } else { (values[middle - 1] + values[middle]) / 2.0 }
 }
 
+fn write_statement<F: RsField, H: Hasher>(
+    directory: &Path,
+    parameters: &Parameters,
+    commitment: &Commitment,
+    point: &[F],
+    value: F,
+    proof: &Proof,
+) -> Result<()> {
+    assert_eq!(point.len(), parameters.num_variables);
+    let statement = Statement {
+        field: F::NAME.into(),
+        hash: H::NAME.into(),
+        parameters: parameters.clone(),
+        commitment: to_hex(&commitment.0),
+        point: point.iter().map(|&coordinate| field_to_hex(coordinate)).collect(),
+        value: field_to_hex(value),
+    };
+    fs::create_dir(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    fs::write(directory.join("statement.json"), statement.to_json().to_string_pretty())?;
+    fs::write(directory.join("proof.bin"), &proof.0)?;
+    Ok(())
+}
+
 pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let parameters = arguments.source.parameters(Variant::ZeroKnowledge, F::SIZE)?;
     let analysis = Analysis::new(&parameters, Variant::ZeroKnowledge, F::SIZE)?;
@@ -124,33 +149,29 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
         let start = Instant::now();
         let (value, proof) = protocol.prove(&commitment, witness, &point, &mut rng)?;
         prove_times.push(start.elapsed().as_secs_f64());
-        let start = Instant::now();
-        protocol.verify(&commitment, &point, value, &proof)?;
-        verify_times.push(start.elapsed().as_secs_f64());
+        verify_times.push(crate::with_verifier(arguments.serial_verifier, || {
+            let start = Instant::now();
+            protocol.verify(&commitment, &point, value, &proof)?;
+            Ok::<_, zo0k::Error>(start.elapsed().as_secs_f64())
+        })?);
         sizes.push((proof.0.len() + commitment.0.len()) as f64);
         last = Some((commitment, value, proof));
     }
 
     let (commitment, value, proof) = last.expect("at least one repeat");
     if let Some(directory) = &arguments.out {
-        let statement = Statement {
-            field: F::NAME.into(),
-            hash: H::NAME.into(),
-            parameters: parameters.clone(),
-            commitment: to_hex(&commitment.0),
-            point: point.iter().map(|&coordinate| field_to_hex(coordinate)).collect(),
-            value: field_to_hex(value),
-        };
-        fs::create_dir(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
-        fs::write(directory.join("statement.json"), statement.to_json().to_string_pretty())?;
-        fs::write(directory.join("proof.bin"), &proof.0)?;
+        write_statement::<F, H>(directory, &parameters, &commitment, &point, value, &proof)?;
     }
+    let verifier_threads = crate::with_verifier(arguments.serial_verifier, zo0k::parallel::threads);
+    assert!(!arguments.serial_verifier || verifier_threads == 1);
+    assert!(zo0k::parallel::threads() >= verifier_threads);
     let costs = &analysis.costs;
     let report = object([
         ("field", F::NAME.to_json()),
         ("hash", H::NAME.to_json()),
         ("parameters", parameters.to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
+        ("verifier_threads", verifier_threads.to_json()),
         ("repeats", arguments.repeats.to_json()),
         ("commit_seconds", median(commit_times).to_json()),
         ("prove_seconds", median(prove_times).to_json()),

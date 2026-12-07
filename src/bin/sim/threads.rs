@@ -25,6 +25,67 @@ impl Drop for ThreadsGuard {
     }
 }
 
+fn check_serial_primitives(caller: std::thread::ThreadId) -> Result<(), String> {
+    let same_range = parallel::map_range(128, 1, |_| std::thread::current().id() == caller);
+    ensure(same_range.iter().all(|&same| same), || "serial map_range dispatches a worker".into())?;
+    let pieces = parallel::map_pieces(128, 1, |range| (range, std::thread::current().id() == caller));
+    ensure(pieces.len() == 1 && pieces[0] == (0..128, true), || {
+        "serial map_pieces splits or dispatches work".into()
+    })?;
+    let mut flags = vec![false; 128];
+    parallel::for_each_piece_mut(&mut flags, 1, |_, piece| {
+        piece.fill(std::thread::current().id() == caller);
+    });
+    ensure(flags.iter().all(|&same| same), || "serial for_each_piece_mut dispatches a worker".into())?;
+    flags.fill(false);
+    parallel::for_each_chunk_mut(&mut flags, 4, 1, |_, chunk| {
+        chunk.fill(std::thread::current().id() == caller);
+    });
+    ensure(flags.iter().all(|&same| same), || "serial for_each_chunk_mut dispatches a worker".into())?;
+    let (left, right) = parallel::join(|| std::thread::current().id(), || std::thread::current().id());
+    ensure(left == caller && right == caller, || "serial join dispatches a worker".into())?;
+    let foreign = AtomicUsize::new(0);
+    let found = parallel::find_first(0..128, 1, |index| {
+        if std::thread::current().id() != caller {
+            foreign.fetch_add(1, Ordering::Relaxed);
+        }
+        index == 127
+    });
+    ensure(found == Some(127) && foreign.load(Ordering::Relaxed) == 0, || {
+        "serial find_first dispatches a worker".into()
+    })
+}
+
+pub fn single_thread_scope() -> Result<(), String> {
+    let _guard = ThreadsGuard::set(3);
+    let caller = std::thread::current().id();
+    let guarded_result = parallel::with_single_thread(|| {
+        ensure(parallel::threads() == 1, || "serial scope uses multiple threads".into())?;
+        let nested = parallel::with_single_thread(parallel::threads);
+        ensure(nested == 1 && parallel::threads() == 1, || "nested serial scopes leak".into())?;
+        let others = std::thread::spawn(parallel::threads).join().map_err(|_| "observer panicked")?;
+        ensure(others == 3, || "serial scope changes another thread's budget".into())?;
+        check_serial_primitives(caller)?;
+        parallel::set_threads(4);
+        ensure(parallel::threads() == 1, || "set_threads overrides active serial scope".into())
+    });
+    guarded_result?;
+    ensure(parallel::threads() == 4, || "serial scope hides global budget after exit".into())?;
+    let worker_results = parallel::map_range(16, 1, |_| {
+        parallel::with_single_thread(|| {
+            let worker = std::thread::current().id();
+            let (a, b) = parallel::join(|| std::thread::current().id(), || std::thread::current().id());
+            a == worker && b == worker && parallel::threads() == 1
+        })
+    });
+    ensure(worker_results.iter().all(|&ok| ok) && parallel::threads() == 4, || {
+        "serial scope inside pool workers fails or leaks".into()
+    })?;
+    let panicked: Result<(), String> =
+        guarded(|| parallel::with_single_thread(|| panic!("sim-injected panic")));
+    ensure(panicked.is_err() && parallel::threads() == 4, || "serial scope leaks after a panic".into())
+}
+
 fn values(prng: &mut Prng, len: usize) -> Vec<u64> {
     let values: Vec<u64> = (0..len).map(|_| prng.next_u64()).collect();
     assert_eq!(values.len(), len);

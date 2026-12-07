@@ -34,7 +34,13 @@ cargo run --release --example evaluation               # a short program on the 
 verifies the proof, and reports median times and sizes. With `--out DIR` it
 saves the statement and the proof, which `zo0k verify DIR` checks. Every
 command takes `--field gf2_256|gf2_128` and `--hash blake3|keccak256`, and
-`--threads N` limits the worker threads. Run `zo0k help` for all options.
+`--threads N` limits the worker threads. Pass `--serial-verifier` to
+`bench`, `verify`, `r1cs-bench`, or `r1cs-verify` to run verification on the
+calling thread, without changing SIMD, prover threading, or the proof format.
+For example, `zo0k --threads 8 bench --paper polylog-20 --serial-verifier`
+reports `threads: 8` and `verifier_threads: 1`. Library users can wrap a
+synchronous verification in `zo0k::parallel::with_single_thread`; the limit
+applies only to that call on the current thread. Run `zo0k help` for all options.
 
 Building needs Rust 1.88 or later and a 64-bit target. The field arithmetic
 uses carry-less multiplication instructions (PCLMULQDQ on x86-64, PMULL on
