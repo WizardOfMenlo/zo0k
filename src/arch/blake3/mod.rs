@@ -1,8 +1,6 @@
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) mod aarch64;
 pub(crate) mod portable;
-#[cfg(target_arch = "x86_64")]
-pub(crate) mod x86_64;
 
 use crate::arch::Isa;
 use crate::field::Field;
@@ -95,11 +93,6 @@ pub fn keyed_hash_parent_8x(
         unsafe { aarch64::keyed_hash_parent_8x(key, children, out) };
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    if isa != Isa::Portable {
-        x86_64::keyed_hash_parent_8x(isa, key, children, out);
-        return;
-    }
     portable::keyed_hash_parent_8x(key, children, out);
 }
 
@@ -116,11 +109,6 @@ pub fn keyed_hash_parent_4x(
         unsafe { aarch64::keyed_hash_parent_4x(key, children, out) };
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    if isa != Isa::Portable {
-        x86_64::keyed_hash_parent_4x(isa, key, children, out);
-        return;
-    }
     portable::keyed_hash_parent_4x(key, children, out);
 }
 
@@ -132,11 +120,6 @@ pub fn keyed_hash_8x(isa: Isa, key: &[u32; 8], inputs: [&[u8]; 8], out: &mut [[u
         unsafe { aarch64::keyed_hash_8x(key, inputs, out) };
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    if isa != Isa::Portable {
-        x86_64::keyed_hash_8x(isa, key, inputs, out);
-        return;
-    }
     portable::keyed_hash_8x(key, inputs, out);
 }
 
@@ -146,11 +129,6 @@ pub fn keyed_hash_4x(isa: Isa, key: &[u32; 8], inputs: [&[u8]; 4], out: &mut [[u
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if matches!(isa, Isa::Neon | Isa::NeonAes | Isa::NeonAesSha3) {
         unsafe { aarch64::keyed_hash_4x(key, inputs, out) };
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if isa != Isa::Portable {
-        x86_64::keyed_hash_4x(isa, key, inputs, out);
         return;
     }
     portable::keyed_hash_4x(key, inputs, out);
@@ -192,10 +170,6 @@ pub fn find_pow_nonce(
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if matches!(isa, Isa::Neon | Isa::NeonAes | Isa::NeonAesSha3) {
         return unsafe { aarch64::find_pow_nonce_16x(key, seed, bits, start, count) };
-    }
-    #[cfg(target_arch = "x86_64")]
-    if isa != Isa::Portable {
-        return x86_64::find_pow_nonce(isa, key, seed, bits, start, count);
     }
     portable::find_pow_nonce(key, seed, bits, start, count)
 }

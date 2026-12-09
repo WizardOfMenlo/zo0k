@@ -253,11 +253,67 @@ fn windows() -> Result<(), String> {
     ensure(POW_THREAD_NONCES_FROM <= POW_DISPATCH_NONCES_MAX, || "no dispatch has wide threads".into())
 }
 
+fn invalid_inputs(gpu: &Gpu) -> Result<(), String> {
+    let seed = [0x42u8; 32];
+    let bad = [
+        gpu.find_pow_nonce::<Blake3>(&seed, 65, 0, 1),
+        gpu.find_pow_nonce::<Keccak256>(&seed, u32::MAX, 0, 1),
+        gpu.find_pow_nonce::<Blake3>(&seed, 8, u64::MAX, 2),
+        gpu.find_pow_nonce::<Keccak256>(&seed, 8, u64::MAX - 4, 6),
+    ];
+    for (index, outcome) in bad.into_iter().enumerate() {
+        ensure(matches!(outcome, Err(Error::InvalidInput(_))), || {
+            format!("invalid gpu search {index} gives {outcome:?}")
+        })?;
+    }
+    let edge = agrees::<Blake3>(gpu, &seed, 1, u64::MAX, 1)?;
+    let _ = edge;
+    Ok(())
+}
+
+fn concurrent_searches(gpu: &Gpu) -> Result<(), String> {
+    let mut prng = Prng::new(0x5eed_6709);
+    let cases: Vec<(Digest, u32, u64, u64)> = (0..4)
+        .map(|i| {
+            let seed = prng.seed_bytes();
+            let bits = 5 + i as u32;
+            let count = 2048 + 33 * i as u64;
+            let start = prng.next_u64().min(u64::MAX - (count - 1));
+            (seed, bits, start, count)
+        })
+        .collect();
+    let before = gpu.dispatches();
+    let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .iter()
+            .map(|&(seed, bits, start, count)| {
+                let shared = gpu.clone();
+                scope.spawn(move || {
+                    agrees::<Blake3>(&shared, &seed, bits, start, count)?;
+                    agrees::<Keccak256>(&shared, &seed, bits, start, count)?;
+                    Ok(())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("a concurrent gpu thread panics".into())))
+            .collect()
+    });
+    for result in results {
+        result?;
+    }
+    let dispatches = gpu.dispatches() - before;
+    ensure(dispatches >= 8, || format!("concurrent gpu searches recorded only {dispatches} dispatches"))
+}
+
 pub fn searches() -> Result<(), String> {
     windows()?;
     let Some(gpu) = device() else {
         return Ok(());
     };
+    invalid_inputs(gpu)?;
+    concurrent_searches(gpu)?;
     grid::<Blake3>(gpu, 0x5eed_6701)?;
     grid::<Keccak256>(gpu, 0x5eed_6702)?;
     small_ranges::<Blake3>(gpu, 0x5eed_6703)?;

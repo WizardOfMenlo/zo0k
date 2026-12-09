@@ -77,6 +77,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),
         ("cli_serial_verifier", cli::serial_verifier),
+        ("cli_isa_flag", cli::isa_flag),
         ("cli_gpu_flag", cli::gpu_flag),
         ("cli_sparse_r1cs", cli::sparse_r1cs),
         ("cli_no_zk", cli::no_zk),

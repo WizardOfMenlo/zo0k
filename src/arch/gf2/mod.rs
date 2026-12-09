@@ -24,204 +24,56 @@ pub(crate) const fn has_compiled_carryless_mul() -> bool {
     ))
 }
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    target_feature = "aes",
+    target_feature = "sha3"
+))]
+type ScalarLane = aarch64::NeonAesSha3Lane;
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    target_feature = "aes",
+    not(target_feature = "sha3")
+))]
+type ScalarLane = aarch64::NeonAesLane;
+
+#[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
+type ScalarLane = x86_64::SsePclmulLane;
+
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "aes"),
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+)))]
+type ScalarLane = portable::PortableLane;
+
 #[inline(always)]
 pub(crate) fn mul_128_scalar(a: u128, b: u128) -> u128 {
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon",
-        target_feature = "aes",
-        target_feature = "sha3"
-    ))]
-    {
-        unsafe { lane128::mul_128::<aarch64::NeonAesSha3Lane>(a, b) }
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon",
-        target_feature = "aes",
-        not(target_feature = "sha3")
-    ))]
-    {
-        unsafe { lane128::mul_128::<aarch64::NeonAesLane>(a, b) }
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
-    {
-        unsafe { lane128::mul_128::<x86_64::SsePclmulLane>(a, b) }
-    }
-    #[cfg(not(any(
-        all(
-            target_arch = "aarch64",
-            target_endian = "little",
-            target_feature = "neon",
-            target_feature = "aes"
-        ),
-        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-    )))]
-    {
-        unsafe { lane128::mul_128::<portable::PortableLane>(a, b) }
-    }
+    unsafe { lane128::mul_128::<ScalarLane>(a, b) }
 }
 
 #[inline(always)]
 pub(crate) fn square_128_scalar(a: u128) -> u128 {
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon",
-        target_feature = "aes",
-        target_feature = "sha3"
-    ))]
-    {
-        unsafe { lane128::square_128::<aarch64::NeonAesSha3Lane>(a) }
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon",
-        target_feature = "aes",
-        not(target_feature = "sha3")
-    ))]
-    {
-        unsafe { lane128::square_128::<aarch64::NeonAesLane>(a) }
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
-    {
-        unsafe { lane128::square_128::<x86_64::SsePclmulLane>(a) }
-    }
-    #[cfg(not(any(
-        all(
-            target_arch = "aarch64",
-            target_endian = "little",
-            target_feature = "neon",
-            target_feature = "aes"
-        ),
-        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-    )))]
-    {
-        unsafe { lane128::square_128::<portable::PortableLane>(a) }
-    }
+    unsafe { lane128::square_128::<ScalarLane>(a) }
 }
 
 #[inline(always)]
 pub(crate) fn mul_256_scalar(lhs: Gf2_256, rhs: Gf2_256) -> Gf2_256 {
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon",
-        target_feature = "aes",
-        target_feature = "sha3"
-    ))]
-    {
-        unsafe { lane128::mul_256::<aarch64::NeonAesSha3Lane>(lhs, rhs) }
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon",
-        target_feature = "aes",
-        not(target_feature = "sha3")
-    ))]
-    {
-        unsafe { lane128::mul_256::<aarch64::NeonAesLane>(lhs, rhs) }
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
-    {
-        unsafe { lane128::mul_256::<x86_64::SsePclmulLane>(lhs, rhs) }
-    }
-    #[cfg(not(any(
-        all(
-            target_arch = "aarch64",
-            target_endian = "little",
-            target_feature = "neon",
-            target_feature = "aes"
-        ),
-        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-    )))]
-    {
-        unsafe { lane128::mul_256::<portable::PortableLane>(lhs, rhs) }
-    }
+    unsafe { lane128::mul_256::<ScalarLane>(lhs, rhs) }
 }
 
 #[inline(always)]
 pub(crate) fn square_256_scalar(x: Gf2_256) -> Gf2_256 {
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon",
-        target_feature = "aes",
-        target_feature = "sha3"
-    ))]
-    {
-        unsafe { lane128::square_256::<aarch64::NeonAesSha3Lane>(x) }
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon",
-        target_feature = "aes",
-        not(target_feature = "sha3")
-    ))]
-    {
-        unsafe { lane128::square_256::<aarch64::NeonAesLane>(x) }
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
-    {
-        unsafe { lane128::square_256::<x86_64::SsePclmulLane>(x) }
-    }
-    #[cfg(not(any(
-        all(
-            target_arch = "aarch64",
-            target_endian = "little",
-            target_feature = "neon",
-            target_feature = "aes"
-        ),
-        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-    )))]
-    {
-        unsafe { lane128::square_256::<portable::PortableLane>(x) }
-    }
+    unsafe { lane128::square_256::<ScalarLane>(x) }
 }
 
 #[inline(always)]
 pub(crate) fn mul_base_256_scalar(x: Gf2_256, w: u128) -> Gf2_256 {
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon",
-        target_feature = "aes",
-        target_feature = "sha3"
-    ))]
-    {
-        unsafe { lane128::mul_base_256::<aarch64::NeonAesSha3Lane>(x, w) }
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon",
-        target_feature = "aes",
-        not(target_feature = "sha3")
-    ))]
-    {
-        unsafe { lane128::mul_base_256::<aarch64::NeonAesLane>(x, w) }
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
-    {
-        unsafe { lane128::mul_base_256::<x86_64::SsePclmulLane>(x, w) }
-    }
-    #[cfg(not(any(
-        all(
-            target_arch = "aarch64",
-            target_endian = "little",
-            target_feature = "neon",
-            target_feature = "aes"
-        ),
-        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
-    )))]
-    {
-        unsafe { lane128::mul_base_256::<portable::PortableLane>(x, w) }
-    }
+    unsafe { lane128::mul_base_256::<ScalarLane>(x, w) }
 }
 
 macro_rules! dispatch_gf2 {
@@ -234,9 +86,7 @@ macro_rules! dispatch_gf2 {
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Isa::NeonAes => unsafe { aarch64::aes::$fn_name($($arg),*) },
             #[cfg(target_arch = "x86_64")]
-            Isa::SsePclmul | Isa::Avx2Pclmul | Isa::Avx2Vpclmul | Isa::Avx512Vpclmul => unsafe {
-                x86_64::sse::$fn_name($($arg),*)
-            },
+            Isa::SsePclmul => unsafe { x86_64::sse::$fn_name($($arg),*) },
             _ => unsafe { portable::$fn_name($($arg),*) },
         }
     }};

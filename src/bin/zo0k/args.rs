@@ -1,6 +1,7 @@
 use crate::{FieldChoice, HashChoice};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use zo0k::arch::Isa;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -13,6 +14,7 @@ pub enum Kind {
     Float,
     Field,
     Hash,
+    Isa,
 }
 
 pub struct Spec {
@@ -58,6 +60,7 @@ pub enum Typed {
     Float(f64),
     Field(FieldChoice),
     Hash(HashChoice),
+    Isa(Isa),
 }
 
 pub const GLOBAL: &[Spec] = &[
@@ -115,6 +118,9 @@ const BENCH: &[Spec] = &[
     Spec::new("out", "OUT", Kind::Path, "Save the statement and the last proof to this new directory"),
     Spec::new("no-zk", "", Kind::Flag, "Run the protocol without zero knowledge"),
 ];
+
+const CPU: &[Spec] =
+    &[Spec::new("isa", "ISA", Kind::Isa, "Instruction-set tier for bulk kernels (default: best supported)")];
 
 const PROVER: &[Spec] =
     &[Spec::new("gpu", "", Kind::Flag, "Grind the proofs of work on the GPU of this machine")];
@@ -252,7 +258,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::Bench,
         name: "bench",
         about: "Commit to a random table, prove an evaluation, verify it, and report times and sizes",
-        options: &[SOURCE, BENCH, PROVER, VERIFIER],
+        options: &[SOURCE, BENCH, CPU, PROVER, VERIFIER],
         positional: None,
         conflicts: SOURCE_CONFLICTS,
     },
@@ -260,7 +266,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::Verify,
         name: "verify",
         about: "Verify a proof saved by `bench --out`",
-        options: &[VERIFIER],
+        options: &[CPU, VERIFIER],
         positional: Some(("DIRECTORY", "The directory that holds `statement.json` and `proof.bin`")),
         conflicts: &[],
     },
@@ -268,7 +274,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::R1csBench,
         name: "r1cs-bench",
         about: "Prove a sparse R1CS witness and report public-matrix evaluation separately",
-        options: &[R1CS_INSTANCE, R1CS_BENCH, PROVER, VERIFIER],
+        options: &[R1CS_INSTANCE, R1CS_BENCH, CPU, PROVER, VERIFIER],
         positional: None,
         conflicts: R1CS_CONFLICTS,
     },
@@ -276,7 +282,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::R1csVerify,
         name: "r1cs-verify",
         about: "Verify a proof against an independently supplied R1CS instance",
-        options: &[R1CS_INSTANCE, R1CS_VERIFY, VERIFIER],
+        options: &[R1CS_INSTANCE, R1CS_VERIFY, CPU, VERIFIER],
         positional: None,
         conflicts: R1CS_CONFLICTS,
     },
@@ -410,6 +416,14 @@ impl Matches {
         }
     }
 
+    pub fn isa(&self, name: &str) -> Option<Isa> {
+        match self.value(name) {
+            Some(Typed::Isa(isa)) => Some(isa),
+            None => None,
+            Some(other) => unreachable!("{other:?} is not an instruction set"),
+        }
+    }
+
     fn take_option(&mut self, arguments: &[String], index: usize) -> Result<usize, Exit> {
         let token = arguments[index].as_str();
         assert!(token.starts_with('-'));
@@ -491,6 +505,13 @@ fn parse_value(spec: &Spec, text: &str) -> Result<Typed, Exit> {
         Kind::Hash => match HashChoice::from_name(text) {
             Some(hash) => Typed::Hash(hash),
             None => return Err(invalid_choice(spec, text, &HashChoice::NAMES)),
+        },
+        Kind::Isa => match Isa::from_name(text) {
+            Some(isa) => Typed::Isa(isa),
+            None => {
+                let names: Vec<&str> = Isa::ALL.into_iter().map(Isa::name).collect();
+                return Err(invalid_choice(spec, text, &names));
+            }
         },
     };
     Ok(typed)
@@ -643,6 +664,10 @@ fn option_rows(specs: &[&Spec]) -> Vec<(String, String)> {
         match spec.kind {
             Kind::Field => help += &format!(" [possible values: {}]", FieldChoice::NAMES.join(", ")),
             Kind::Hash => help += &format!(" [possible values: {}]", HashChoice::NAMES.join(", ")),
+            Kind::Isa => {
+                let names: Vec<&str> = Isa::ALL.into_iter().map(Isa::name).collect();
+                help += &format!(" [possible values: {}]", names.join(", "));
+            }
             _ => {}
         }
         rows.push((format!("    {}", spec.display()), help));

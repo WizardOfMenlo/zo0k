@@ -93,7 +93,8 @@ fn protocol<F: RsField, H: Hasher>(r1cs: &R1cs<F>, matches: &Matches) -> Result<
     if n != parameters.num_variables {
         return Err(format!("the R1CS commitment needs 2^{n} committed entries").into());
     }
-    Ok(Protocol::with_variant(parameters, variant)?)
+    let cpu = crate::cpu(matches.isa("isa"))?;
+    Ok(Protocol::with_variant(parameters, variant)?.with_cpu(cpu))
 }
 
 struct Verified<F> {
@@ -191,7 +192,9 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
     }
     let system = instance::<F>(&matches.path("instance").ok_or("missing instance")?)?;
     let gpu = crate::gpu(matches.flag("gpu"))?;
-    let protocol = crate::on_gpu(protocol::<F, H>(&system, matches)?, gpu.as_ref());
+    let protocol = protocol::<F, H>(&system, matches)?;
+    let cpu = *protocol.cpu();
+    let protocol = crate::on_backend(protocol, cpu, gpu.as_ref());
     let witness =
         elements::<F>(&json::parse(&fs::read(matches.path("witness").ok_or("missing witness")?)?)?)?;
     let repeats = matches.count("repeats").ok_or("missing repeats")?;
@@ -223,6 +226,7 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
         ("variant", protocol.variant().to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
         ("verifier_threads", verifier_threads.to_json()),
+        ("isa", protocol.cpu().isa().name().to_json()),
         ("gpu", gpu.as_ref().map_or("none", Gpu::name).to_json()),
         ("gpu_dispatches", gpu.as_ref().map_or(0, Gpu::dispatches).to_json()),
         ("committed_variables", system.num_variables_for(protocol.variant()).to_json()),
@@ -259,6 +263,7 @@ pub fn verify<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
         ("verified", Value::Bool(true)),
         ("variant", protocol.variant().to_json()),
         ("verifier_threads", verifier_threads.to_json()),
+        ("isa", protocol.cpu().isa().name().to_json()),
         ("opening_round_soundness_bits", soundness.opening_bits.to_json()),
         ("r1cs_reduction_round_soundness_bits", soundness.reduction_bits.to_json()),
         ("composed_round_soundness_bits", soundness.total_bits.to_json()),

@@ -380,20 +380,43 @@ fn cpu_values() -> Result<(), String> {
     ensure(detected.isa() == Isa::detect() && detected.profile() == CacheProfile::detect(), || {
         "the detected cpu is not the detected tier and profile".into()
     })?;
+    ensure(format!("{detected}") == format!("{} ({})", detected.isa(), detected.profile()), || {
+        "cpu display does not match isa and profile".into()
+    })?;
     ensure(Cpu::portable().isa() == Isa::Portable, || "the portable cpu is not portable".into())?;
     let tiers: Vec<Isa> = Cpu::available().iter().map(Cpu::isa).collect();
     ensure(tiers == Isa::available(), || format!("the available cpus are {tiers:?}"))?;
     for isa in Isa::ALL {
+        ensure(Isa::from_name(isa.name()) == Some(isa) && format!("{isa}") == isa.name(), || {
+            format!("isa {} does not round-trip its name", isa.name())
+        })?;
         let made = Cpu::new(isa, CacheProfile::detect()).is_ok();
         let switched = detected.with_isa(isa).is_ok_and(|cpu| cpu.isa() == isa);
         ensure(made == isa.is_supported() && switched == isa.is_supported(), || {
             format!("a cpu on {} is made {made} and switched {switched}", isa.name())
         })?;
     }
+    for unknown in ["", "PORTABLE", "x86_64-avx99"] {
+        ensure(Isa::from_name(unknown).is_none() && CacheProfile::from_name(unknown).is_none(), || {
+            format!("unknown name {unknown:?} was parsed")
+        })?;
+    }
+    for preset in CacheProfile::PRESETS {
+        ensure(
+            CacheProfile::from_name(preset.name) == Some(preset) && format!("{preset}") == preset.name,
+            || format!("cache profile {} does not round-trip its name", preset.name),
+        )?;
+    }
     let base = CacheProfile::detect();
+    let too_big = CacheProfile::PROFILE_BYTES_MAX * 2;
     let invalid = [
         CacheProfile { fft_l1_bytes: 1000, ..base },
+        CacheProfile { fft_l1_bytes: too_big, ..base },
         CacheProfile { fft_fused64_tile_bytes: 128, ..base },
+        CacheProfile { fft_fused64_tile_bytes: too_big, ..base },
+        CacheProfile { fft_pow2_fused64_slice_bytes: 0, ..base },
+        CacheProfile { fft_pow2_fused64_slice_bytes: 300, ..base },
+        CacheProfile { fft_slice_elems: 8, ..base },
         CacheProfile { fft_slice_elems: 1000, ..base },
         CacheProfile { claim_tile_bytes: 512, ..base },
         CacheProfile { sumcheck_fused_tile_bytes: 0, ..base },

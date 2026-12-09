@@ -50,13 +50,17 @@ protocol with `Protocol::with_variant(parameters, Variant::Baseline)` and
 synchronous verification in `zo0k::parallel::with_single_thread`; the limit
 applies only to that call on the current thread. Run `zo0k help` for all options.
 
-Building needs Rust 1.88 or later and a 64-bit target. The field arithmetic
-uses carry-less multiplication instructions (PCLMULQDQ on x86-64, PMULL on
-AArch64) when the build enables them, and a slow portable implementation
-otherwise. `.cargo/config.toml` enables them. That file applies to builds in
-this repository only: a crate that depends on this one has to enable them
-itself, with `RUSTFLAGS="-C target-feature=+pclmulqdq"` on x86-64 and
-`RUSTFLAGS="-C target-feature=+aes"` on AArch64, or with
+Building needs Rust 1.88 or later and a 64-bit target. Bulk kernels dispatch at
+run time to the best instruction-set tier supported by the machine (`portable`,
+`aarch64-neon`, `aarch64-neon-aes`, `aarch64-neon-aes-sha3`,
+`x86_64-sse-pclmul`), and `bench`, `verify`, `r1cs-bench`, and `r1cs-verify`
+accept `--isa <ISA>` (and library users can pass `Protocol::with_cpu`) to pin a
+tier. Scalar field arithmetic uses carry-less multiplication instructions
+(PCLMULQDQ on x86-64, PMULL on AArch64) when the build enables them, and a slow
+portable implementation otherwise. `.cargo/config.toml` enables them. That file
+applies to builds in this repository only: a crate that depends on this one has
+to enable them itself, with `RUSTFLAGS="-C target-feature=+pclmulqdq"` on x86-64
+and `RUSTFLAGS="-C target-feature=+aes"` on AArch64, or with
 `RUSTFLAGS="-C target-cpu=native"`.
 
 On macOS the prover can grind its proofs of work on the GPU, through Metal:

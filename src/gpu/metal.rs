@@ -55,31 +55,32 @@ struct Runtime {
 
 static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
 
-fn symbol(library: &CStr, name: &CStr) -> Option<*mut c_void> {
-    assert!(FRAMEWORKS.contains(&library));
+fn symbol(handle: *mut c_void, name: &CStr) -> Option<*mut c_void> {
+    assert!(!handle.is_null());
     assert!(!name.is_empty());
-    let handle = unsafe { dlopen(library.as_ptr(), RTLD_NOW) };
-    if handle.is_null() {
-        return None;
-    }
     let address = unsafe { dlsym(handle, name.as_ptr()) };
     (!address.is_null()).then_some(address)
 }
 
 impl Runtime {
     fn load() -> Option<Self> {
-        assert!(FRAMEWORKS.contains(&OBJC) && FRAMEWORKS.contains(&METAL));
-        for framework in FRAMEWORKS {
-            if unsafe { dlopen(framework.as_ptr(), RTLD_NOW) }.is_null() {
+        assert!(FRAMEWORKS[0] == OBJC && FRAMEWORKS[FRAMEWORKS.len() - 1] == METAL);
+        let mut handles = [ptr::null_mut(); FRAMEWORKS.len()];
+        for (slot, framework) in handles.iter_mut().zip(FRAMEWORKS) {
+            let handle = unsafe { dlopen(framework.as_ptr(), RTLD_NOW) };
+            if handle.is_null() {
                 return None;
             }
+            *slot = handle;
         }
-        let class = symbol(OBJC, c"objc_getClass")?;
-        let selector = symbol(OBJC, c"sel_registerName")?;
-        let send = symbol(OBJC, c"objc_msgSend")?;
-        let pool_push = symbol(OBJC, c"objc_autoreleasePoolPush")?;
-        let pool_pop = symbol(OBJC, c"objc_autoreleasePoolPop")?;
-        let default_device = symbol(METAL, c"MTLCreateSystemDefaultDevice")?;
+        let objc = handles[0];
+        let metal = handles[handles.len() - 1];
+        let class = symbol(objc, c"objc_getClass")?;
+        let selector = symbol(objc, c"sel_registerName")?;
+        let send = symbol(objc, c"objc_msgSend")?;
+        let pool_push = symbol(objc, c"objc_autoreleasePoolPush")?;
+        let pool_pop = symbol(objc, c"objc_autoreleasePoolPop")?;
+        let default_device = symbol(metal, c"MTLCreateSystemDefaultDevice")?;
         unsafe {
             Some(Self {
                 class: transmute::<*mut c_void, unsafe extern "C" fn(*const c_char) -> Id>(class),
@@ -101,7 +102,10 @@ impl Runtime {
     }
 
     fn owned(&'static self, object: Id) -> Option<Owned> {
-        (!object.is_null()).then_some(Owned { runtime: self, object })
+        if object.is_null() {
+            return None;
+        }
+        Some(Owned { runtime: self, object })
     }
 }
 
@@ -148,6 +152,9 @@ unsafe fn text(runtime: &Runtime, string: Id) -> String {
 }
 
 unsafe fn describe(runtime: &Runtime, error: Id) -> String {
+    if error.is_null() {
+        return String::new();
+    }
     unsafe { text(runtime, msg!(runtime, Id, error, c"localizedDescription")) }
 }
 
@@ -155,7 +162,13 @@ fn ns_string(runtime: &'static Runtime, value: &str) -> Option<Owned> {
     assert!(!value.is_empty());
     let string = unsafe {
         let class = (runtime.class)(c"NSString".as_ptr());
+        if class.is_null() {
+            return None;
+        }
         let empty = msg!(runtime, Id, class, c"alloc");
+        if empty.is_null() {
+            return None;
+        }
         msg!(
             runtime,
             Id,
@@ -193,6 +206,7 @@ impl Device {
     pub(super) fn detect() -> Option<Self> {
         const { assert!(BEST_BYTES == size_of::<u32>()) };
         let runtime = Runtime::get()?;
+        assert!(runtime.owned(ptr::null_mut()).is_none());
         let _pool = runtime.pool();
         let device = runtime.owned(unsafe { (runtime.default_device)() })?;
         let queue = runtime.owned(unsafe { msg!(runtime, Id, device.object, c"newCommandQueue") })?;
@@ -311,17 +325,21 @@ impl Device {
         assert!((1..=THREADS_MAX).contains(&threads));
         let runtime = self.runtime;
         let pipeline = self.pipeline(kernel)?;
-        let groups = MtlSize { width: threads.div_ceil(pipeline.group_threads), height: 1, depth: 1 };
-        let group = MtlSize { width: pipeline.group_threads, height: 1, depth: 1 };
+        let group_threads = threads.min(pipeline.group_threads);
+        let groups = MtlSize { width: threads.div_ceil(group_threads), height: 1, depth: 1 };
+        let group = MtlSize { width: group_threads, height: 1, depth: 1 };
         let _dispatch = self.dispatch.lock().unwrap_or_else(PoisonError::into_inner);
         let _pool = runtime.pool();
         let command = unsafe { msg!(runtime, Id, self.queue.object, c"commandBuffer") };
+        if command.is_null() {
+            return Err(Error::Device("metal gave no command buffer".into()));
+        }
         let encoder = unsafe { msg!(runtime, Id, command, c"computeCommandEncoder") };
-        if command.is_null() || encoder.is_null() {
-            return Err(Error::Device("metal gave no command encoder".into()));
+        if encoder.is_null() {
+            return Err(Error::Device("metal gave no compute command encoder".into()));
         }
         let status = unsafe {
-            self.best_contents.write(NOT_FOUND);
+            self.best_contents.write_volatile(NOT_FOUND);
             msg!(runtime, (), encoder, c"setComputePipelineState:", pipeline.state.object => Id);
             msg!(
                 runtime,
@@ -358,7 +376,7 @@ impl Device {
             let reason = unsafe { describe(runtime, msg!(runtime, Id, command, c"error")) };
             return Err(Error::Device(format!("the metal command ended with status {status}: {reason}")));
         }
-        let best = unsafe { self.best_contents.read() };
+        let best = unsafe { self.best_contents.read_volatile() };
         self.dispatches.fetch_add(1, Ordering::Relaxed);
         Ok((best != NOT_FOUND).then_some(best))
     }

@@ -4,6 +4,7 @@ pub(crate) mod keccak;
 pub mod kernels;
 
 use crate::field::Field;
+use std::fmt;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -13,22 +14,11 @@ pub enum Isa {
     NeonAes,
     NeonAesSha3,
     SsePclmul,
-    Avx2Pclmul,
-    Avx2Vpclmul,
-    Avx512Vpclmul,
 }
 
 impl Isa {
-    pub const ALL: [Self; 8] = [
-        Self::Portable,
-        Self::Neon,
-        Self::NeonAes,
-        Self::NeonAesSha3,
-        Self::SsePclmul,
-        Self::Avx2Pclmul,
-        Self::Avx2Vpclmul,
-        Self::Avx512Vpclmul,
-    ];
+    pub const ALL: [Self; 5] =
+        [Self::Portable, Self::Neon, Self::NeonAes, Self::NeonAesSha3, Self::SsePclmul];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -37,22 +27,17 @@ impl Isa {
             Self::NeonAes => "aarch64-neon-aes",
             Self::NeonAesSha3 => "aarch64-neon-aes-sha3",
             Self::SsePclmul => "x86_64-sse-pclmul",
-            Self::Avx2Pclmul => "x86_64-avx2-pclmul",
-            Self::Avx2Vpclmul => "x86_64-avx2-vpclmul",
-            Self::Avx512Vpclmul => "x86_64-avx512-vpclmul",
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        let found = Self::ALL.into_iter().find(|isa| isa.name() == name);
+        assert!(found.is_none_or(|isa| isa.name() == name));
+        found
+    }
+
     pub const fn has_carryless_mul(self) -> bool {
-        matches!(
-            self,
-            Self::NeonAes
-                | Self::NeonAesSha3
-                | Self::SsePclmul
-                | Self::Avx2Pclmul
-                | Self::Avx2Vpclmul
-                | Self::Avx512Vpclmul
-        )
+        matches!(self, Self::NeonAes | Self::NeonAesSha3 | Self::SsePclmul)
     }
 
     #[inline(always)]
@@ -67,12 +52,19 @@ impl Isa {
         {
             Self::NeonAesSha3
         }
-        #[cfg(not(all(
-            target_arch = "aarch64",
-            target_endian = "little",
-            target_feature = "neon",
-            target_feature = "aes",
-            target_feature = "sha3"
+        #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
+        {
+            Self::SsePclmul
+        }
+        #[cfg(not(any(
+            all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon",
+                target_feature = "aes",
+                target_feature = "sha3"
+            ),
+            all(target_arch = "x86_64", target_feature = "pclmulqdq")
         )))]
         {
             static DETECTED: OnceLock<Isa> = OnceLock::new();
@@ -98,24 +90,6 @@ impl Isa {
             }
             #[cfg(target_arch = "x86_64")]
             Self::SsePclmul => std::arch::is_x86_feature_detected!("pclmulqdq"),
-            #[cfg(target_arch = "x86_64")]
-            Self::Avx2Pclmul => {
-                std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("pclmulqdq")
-            }
-            #[cfg(target_arch = "x86_64")]
-            Self::Avx2Vpclmul => {
-                std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("vpclmulqdq")
-            }
-            #[cfg(target_arch = "x86_64")]
-            Self::Avx512Vpclmul => {
-                std::arch::is_x86_feature_detected!("avx512f")
-                    && std::arch::is_x86_feature_detected!("avx512vl")
-                    && std::arch::is_x86_feature_detected!("avx512bw")
-                    && std::arch::is_x86_feature_detected!("avx512dq")
-                    && std::arch::is_x86_feature_detected!("vpclmulqdq")
-            }
             _ => false,
         }
     }
@@ -135,12 +109,21 @@ impl Isa {
     }
 }
 
-#[cfg(not(all(
-    target_arch = "aarch64",
-    target_endian = "little",
-    target_feature = "neon",
-    target_feature = "aes",
-    target_feature = "sha3"
+impl fmt::Display for Isa {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[cfg(not(any(
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        target_feature = "aes",
+        target_feature = "sha3"
+    ),
+    all(target_arch = "x86_64", target_feature = "pclmulqdq")
 )))]
 fn detect_runtime() -> Isa {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -157,15 +140,6 @@ fn detect_runtime() -> Isa {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if Isa::Avx512Vpclmul.is_supported() {
-            return Isa::Avx512Vpclmul;
-        }
-        if Isa::Avx2Vpclmul.is_supported() {
-            return Isa::Avx2Vpclmul;
-        }
-        if Isa::Avx2Pclmul.is_supported() {
-            return Isa::Avx2Pclmul;
-        }
         if Isa::SsePclmul.is_supported() {
             return Isa::SsePclmul;
         }
@@ -247,20 +221,43 @@ impl CacheProfile {
 
     pub const PRESETS: [Self; 3] = [Self::APPLE_SILICON, Self::ARM64_GENERIC, Self::X86_64];
 
+    pub const PROFILE_BYTES_MAX: usize = 64 << 20;
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let found = Self::PRESETS.into_iter().find(|profile| profile.name == name);
+        assert!(found.is_none_or(|profile| profile.name == name && profile.is_valid()));
+        found
+    }
+
     pub const fn is_valid(&self) -> bool {
+        let max = Self::PROFILE_BYTES_MAX;
         let fft_blocks = self.fft_l1_bytes >= 1024
+            && self.fft_l1_bytes <= max
             && self.fft_l1_bytes.is_power_of_two()
             && self.fft_fused64_tile_bytes >= 256
-            && self.fft_fused64_tile_bytes.is_power_of_two();
+            && self.fft_fused64_tile_bytes <= max
+            && self.fft_fused64_tile_bytes.is_power_of_two()
+            && self.fft_pow2_fused64_slice_bytes >= 256
+            && self.fft_pow2_fused64_slice_bytes <= max
+            && self.fft_pow2_fused64_slice_bytes.is_power_of_two();
         let fft_slices = self.fft_fused64_split_elems >= self.fft_fused64_tile_bytes
+            && self.fft_fused64_split_elems <= max
             && self.fft_fused64_split_elems.is_power_of_two()
+            && self.fft_novel_tile >= 1
+            && self.fft_novel_tile <= max
             && self.fft_novel_tile.is_power_of_two()
+            && self.fft_slice_elems >= 16
+            && self.fft_slice_elems <= max
             && self.fft_slice_elems.is_power_of_two();
         let tiles = self.claim_tile_bytes >= 1024
+            && self.claim_tile_bytes <= max
             && self.claim_tile_bytes.is_power_of_two()
             && self.sumcheck_fused_tile_bytes >= 1024
+            && self.sumcheck_fused_tile_bytes <= max
             && self.fold_rows_tile_bytes >= 1024
-            && self.merkle_leaf_tile_bytes_max >= 1024;
+            && self.fold_rows_tile_bytes <= max
+            && self.merkle_leaf_tile_bytes_max >= 1024
+            && self.merkle_leaf_tile_bytes_max <= max;
         fft_blocks && fft_slices && tiles
     }
 
@@ -348,5 +345,11 @@ impl CacheProfile {
         assert!(leaf_len_bytes >= 8);
         assert!(self.merkle_leaf_tile_bytes_max >= 1024);
         if 8 * leaf_len_bytes <= self.merkle_leaf_tile_bytes_max { 8 } else { 4 }
+    }
+}
+
+impl fmt::Display for CacheProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name)
     }
 }

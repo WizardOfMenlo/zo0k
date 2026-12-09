@@ -129,8 +129,12 @@ impl Gpu {
         start: u64,
         count: u64,
     ) -> Result<Option<u64>> {
-        assert!(bits <= 64);
-        assert!(count == 0 || start <= u64::MAX - (count - 1));
+        if bits > 64 {
+            return Err(Error::InvalidInput("proof-of-work difficulty exceeds 64 bits"));
+        }
+        if count > 0 && start > u64::MAX - (count - 1) {
+            return Err(Error::InvalidInput("proof-of-work nonce range overflows u64"));
+        }
         let Some(kernel) = PowKernel::of::<H>() else {
             return Err(Error::InvalidInput("the gpu has no proof-of-work kernel for this hash"));
         };
@@ -140,6 +144,7 @@ impl Gpu {
         if bits == 0 {
             return Ok(Some(start));
         }
+        assert!((1..=64).contains(&bits) && count >= 1);
         let window = pow_dispatch_nonces(bits);
         let mut done = 0u64;
         for _ in 0..count.div_ceil(window) {

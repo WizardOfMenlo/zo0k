@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::SystemTime;
+use zo0k::arch::Isa;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -155,6 +156,90 @@ pub fn gpu_flag() -> Result<(), String> {
     ensure(report.number(&["gpu_dispatches"])? > 0.0, || "bench --gpu does not use the gpu".into())?;
     let report = document(&succeeds(&r1cs_on_gpu)?)?;
     ensure(report.text(&["gpu"])? == gpu.name(), || "r1cs-bench --gpu names another gpu".into())
+}
+
+pub fn isa_flag() -> Result<(), String> {
+    let scratch = Scratch::new("isa");
+    fs::create_dir(&scratch.0).map_err(|e| e.to_string())?;
+    let detected_dir = scratch.0.join("detected");
+    let portable_dir = scratch.0.join("portable");
+    let detected_out = detected_dir.to_str().ok_or("non-UTF-8 path")?;
+    let portable_out = portable_dir.to_str().ok_or("non-UTF-8 path")?;
+    let detected = document(&succeeds(&[
+        "bench",
+        "--num-variables",
+        "8",
+        "--security",
+        "30",
+        "--repeats",
+        "1",
+        "--out",
+        detected_out,
+    ])?)?;
+    ensure(detected.text(&["isa"])? == Isa::detect().name(), || "bench reports another default isa".into())?;
+    succeeds(&["verify", detected_out, "--isa", "portable"])?;
+    let portable = document(&succeeds(&[
+        "bench",
+        "--num-variables",
+        "8",
+        "--security",
+        "30",
+        "--repeats",
+        "1",
+        "--isa",
+        "portable",
+        "--out",
+        portable_out,
+    ])?)?;
+    ensure(portable.text(&["isa"])? == "portable", || "bench --isa portable reports another isa".into())?;
+    succeeds(&["verify", portable_out])?;
+    fails(&["bench", "--num-variables", "8", "--isa", "bogus"])?;
+    fails(&["analyze", "--num-variables", "8", "--isa", "portable"])?;
+    fails(&["--isa", "portable", "bench", "--num-variables", "8"])?;
+    for isa in Isa::ALL {
+        if !isa.is_supported() {
+            fails(&["bench", "--num-variables", "8", "--security", "30", "--isa", isa.name()])?;
+        }
+    }
+    isa_flag_r1cs(&scratch)
+}
+
+fn isa_flag_r1cs(scratch: &Scratch) -> Result<(), String> {
+    let proof_path = scratch.0.join("r1cs-portable.bin");
+    let proof = proof_path.to_str().ok_or("non-UTF-8 proof path")?;
+    let data = Path::new(ROOT).join("examples/r1cs");
+    let instance = data.join("instance.json");
+    let instance = instance.to_str().ok_or("non-UTF-8 instance path")?;
+    let witness = data.join("witness.json");
+    let witness = witness.to_str().ok_or("non-UTF-8 witness path")?;
+    let bench = document(&succeeds(&[
+        "r1cs-bench",
+        "--instance",
+        instance,
+        "--witness",
+        witness,
+        "--security",
+        "24",
+        "--repeats",
+        "1",
+        "--isa",
+        "portable",
+        "--out",
+        proof,
+    ])?)?;
+    ensure(bench.text(&["isa"])? == "portable", || "r1cs-bench --isa portable reports another isa".into())?;
+    let verified = document(&succeeds(&[
+        "r1cs-verify",
+        "--instance",
+        instance,
+        "--proof",
+        proof,
+        "--security",
+        "24",
+        "--isa",
+        "portable",
+    ])?)?;
+    ensure(verified.text(&["isa"])? == "portable", || "r1cs-verify --isa portable reports another isa".into())
 }
 
 pub fn serial_verifier() -> Result<(), String> {

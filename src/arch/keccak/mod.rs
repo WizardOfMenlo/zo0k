@@ -1,8 +1,6 @@
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) mod aarch64;
 pub(crate) mod portable;
-#[cfg(target_arch = "x86_64")]
-pub(crate) mod x86_64;
 
 use crate::arch::Isa;
 use crate::field::Field;
@@ -37,11 +35,6 @@ pub fn keccak_f1600(isa: Isa, state: &mut [u64; LANES]) {
         unsafe { aarch64::keccak_f1600(state) };
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    if isa != Isa::Portable {
-        x86_64::keccak_f1600(isa, state);
-        return;
-    }
     portable::keccak_f1600(state);
 }
 
@@ -71,10 +64,6 @@ pub fn keccak256_node_pair_2x(
     if isa == Isa::NeonAesSha3 {
         return unsafe { aarch64::keccak256_node_pair_2x(key_lanes, children) };
     }
-    #[cfg(target_arch = "x86_64")]
-    if isa != Isa::Portable {
-        return x86_64::keccak256_node_pair_2x(isa, key_lanes, children);
-    }
     portable::keccak256_node_pair_2x(key_lanes, children, portable::keccak_f1600)
 }
 
@@ -85,10 +74,6 @@ pub fn keccak256_domain_2x(isa: Isa, key_lanes: &[u64; 4], in0: &[u8], in1: &[u8
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if isa == Isa::NeonAesSha3 {
         return unsafe { aarch64::keccak256_domain_2x(key_lanes, in0, in1) };
-    }
-    #[cfg(target_arch = "x86_64")]
-    if isa != Isa::Portable {
-        return x86_64::keccak256_domain_2x(isa, key_lanes, in0, in1);
     }
     portable::keccak256_domain_2x(key_lanes, in0, in1, portable::keccak_f1600)
 }
@@ -117,10 +102,6 @@ pub fn find_pow_nonce(
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if isa == Isa::NeonAesSha3 {
         return unsafe { aarch64::find_pow_nonce_3x(key_lanes, seed, bits, start, count) };
-    }
-    #[cfg(target_arch = "x86_64")]
-    if isa != Isa::Portable {
-        return x86_64::find_pow_nonce(isa, key_lanes, seed, bits, start, count);
     }
     portable::find_pow_nonce(key_lanes, seed, bits, start, count)
 }

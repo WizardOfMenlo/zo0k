@@ -3,15 +3,17 @@ use crate::{FieldChoice, HashChoice, Result, Source, with_types};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use zo0k::arch::Isa;
 use zo0k::json::{FromJson, Shape, ToJson, Unknown, Value, object};
 use zo0k::tuning::Analysis;
-use zo0k::{Commitment, Gpu, Hasher, Parameters, Proof, Protocol, Rng, RsField, Variant};
+use zo0k::{Commitment, Cpu, Gpu, Hasher, Parameters, Proof, Protocol, Rng, RsField, Variant};
 
 pub struct Bench {
     source: Source,
     repeats: usize,
     out: Option<PathBuf>,
     serial_verifier: bool,
+    isa: Option<Isa>,
     gpu: bool,
     variant: Variant,
 }
@@ -23,6 +25,7 @@ impl Bench {
             repeats: matches.count("repeats").expect("a default number of repeats"),
             out: matches.path("out"),
             serial_verifier: matches.flag("serial-verifier"),
+            isa: matches.isa("isa"),
             gpu: matches.flag("gpu"),
             variant: if matches.flag("no-zk") { Variant::Baseline } else { Variant::ZeroKnowledge },
         };
@@ -140,8 +143,10 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let variant = arguments.variant;
     let parameters = arguments.source.parameters(variant, F::SIZE)?;
     let analysis = Analysis::new(&parameters, variant, F::SIZE)?;
+    let cpu = crate::cpu(arguments.isa)?;
     let gpu = crate::gpu(arguments.gpu)?;
-    let protocol = crate::on_gpu(Protocol::<F, H>::with_variant(parameters.clone(), variant)?, gpu.as_ref());
+    let protocol =
+        crate::on_backend(Protocol::<F, H>::with_variant(parameters.clone(), variant)?, cpu, gpu.as_ref());
     if arguments.repeats == 0 {
         return Err("--repeats must be positive".into());
     }
@@ -188,6 +193,7 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
         ("parameters", parameters.to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
         ("verifier_threads", verifier_threads.to_json()),
+        ("isa", protocol.cpu().isa().name().to_json()),
         ("gpu", gpu.as_ref().map_or("none", Gpu::name).to_json()),
         ("gpu_dispatches", gpu.as_ref().map_or(0, Gpu::dispatches).to_json()),
         ("repeats", arguments.repeats.to_json()),
@@ -203,7 +209,7 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     Ok(())
 }
 
-pub fn verify(directory: &Path) -> Result<()> {
+pub fn verify(directory: &Path, cpu: Cpu) -> Result<()> {
     let read = |file: &str| {
         let path = directory.join(file);
         fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))
@@ -212,15 +218,16 @@ pub fn verify(directory: &Path) -> Result<()> {
     let proof = Proof(read("proof.bin")?);
     let field = FieldChoice::from_name(&statement.field).ok_or("the statement has an unknown field")?;
     let hash = HashChoice::from_name(&statement.hash).ok_or("the statement has an unknown hash")?;
-    with_types!(field, hash, verify_statement, &statement, &proof)
+    with_types!(field, hash, verify_statement, &statement, &proof, cpu)
 }
 
-fn verify_statement<F: RsField, H: Hasher>(statement: &Statement, proof: &Proof) -> Result<()> {
+fn verify_statement<F: RsField, H: Hasher>(statement: &Statement, proof: &Proof, cpu: Cpu) -> Result<()> {
     let point =
         statement.point.iter().map(|coordinate| field_from_hex(coordinate)).collect::<Result<Vec<F>>>()?;
     let value: F = field_from_hex(&statement.value)?;
     let commitment = Commitment(from_hex(&statement.commitment, 32)?.try_into().unwrap());
-    let protocol = Protocol::<F, H>::with_variant(statement.parameters.clone(), statement.variant)?;
+    let protocol =
+        Protocol::<F, H>::with_variant(statement.parameters.clone(), statement.variant)?.with_cpu(cpu);
     protocol.verify(&commitment, &point, value, proof)?;
     let soundness = Analysis::new(&statement.parameters, statement.variant, F::SIZE)?.soundness;
     let kind = match statement.variant {

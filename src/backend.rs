@@ -1,10 +1,17 @@
 use crate::arch::{CacheProfile, Isa};
 use crate::error::{Error, Result};
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cpu {
     isa: Isa,
     profile: CacheProfile,
+}
+
+impl fmt::Display for Cpu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.isa, self.profile)
+    }
 }
 
 impl Cpu {

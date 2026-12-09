@@ -8,10 +8,11 @@ use args::{Command, Invocation, Matches};
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
+use zo0k::arch::Isa;
 use zo0k::json::ToJson;
 use zo0k::tuning::{Analysis, optimize_queries};
 use zo0k::{
-    Blake3, Field, FieldSize, Gf2_128, Gf2_256, Gpu, Hasher, Keccak256, Parameters, Protocol, Variant,
+    Blake3, Cpu, Field, FieldSize, Gf2_128, Gf2_256, Gpu, Hasher, Keccak256, Parameters, Protocol, Variant,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -150,6 +151,25 @@ fn main() {
     }
 }
 
+fn cpu(selected: Option<Isa>) -> Result<Cpu> {
+    let detected = Cpu::detect();
+    let Some(isa) = selected else {
+        return Ok(detected);
+    };
+    if !isa.is_supported() {
+        let supported: Vec<&str> = Isa::available().iter().map(|&tier| tier.name()).collect();
+        return Err(format!(
+            "--isa {} is not supported on this machine (available: {})",
+            isa.name(),
+            supported.join(", ")
+        )
+        .into());
+    }
+    let cpu = detected.with_isa(isa)?;
+    assert_eq!(cpu.isa(), isa);
+    Ok(cpu)
+}
+
 fn gpu(wanted: bool) -> Result<Option<Gpu>> {
     if !wanted {
         return Ok(None);
@@ -159,7 +179,12 @@ fn gpu(wanted: bool) -> Result<Option<Gpu>> {
     Ok(Some(gpu))
 }
 
-fn on_gpu<F: zo0k::RsField, H: Hasher>(protocol: Protocol<F, H>, gpu: Option<&Gpu>) -> Protocol<F, H> {
+fn on_backend<F: zo0k::RsField, H: Hasher>(
+    protocol: Protocol<F, H>,
+    cpu: Cpu,
+    gpu: Option<&Gpu>,
+) -> Protocol<F, H> {
+    let protocol = protocol.with_cpu(cpu);
     match gpu {
         Some(gpu) => protocol.with_gpu(gpu.clone()),
         None => protocol,
@@ -186,9 +211,12 @@ fn run(invocation: &Invocation) -> Result<()> {
             let arguments = bench::Bench::new(matches);
             with_types!(invocation.field, invocation.hash, bench::bench, &arguments)
         }
-        Command::Verify => with_verifier(matches.flag("serial-verifier"), || {
-            bench::verify(matches.positional.as_ref().expect("a directory"))
-        }),
+        Command::Verify => {
+            let cpu = cpu(matches.isa("isa"))?;
+            with_verifier(matches.flag("serial-verifier"), || {
+                bench::verify(matches.positional.as_ref().expect("a directory"), cpu)
+            })
+        }
         Command::R1csBench => with_types!(invocation.field, invocation.hash, r1cs::bench, matches),
         Command::R1csVerify => with_verifier(matches.flag("serial-verifier"), || {
             with_types!(invocation.field, invocation.hash, r1cs::verify, matches)
