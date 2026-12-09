@@ -10,7 +10,9 @@ use std::fs;
 use std::path::PathBuf;
 use zo0k::json::ToJson;
 use zo0k::tuning::{Analysis, optimize_queries};
-use zo0k::{Blake3, Field, FieldSize, Gf2_128, Gf2_256, Hasher, Keccak256, Parameters, Variant};
+use zo0k::{
+    Blake3, Field, FieldSize, Gf2_128, Gf2_256, Gpu, Hasher, Keccak256, Parameters, Protocol, Variant,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -145,6 +147,22 @@ fn main() {
     if let Err(error) = run(&invocation) {
         eprintln!("error: {error}");
         std::process::exit(1);
+    }
+}
+
+fn gpu(wanted: bool) -> Result<Option<Gpu>> {
+    if !wanted {
+        return Ok(None);
+    }
+    let gpu = Gpu::detect().ok_or("--gpu needs a GPU that zo0k supports, and this machine has none")?;
+    assert!(gpu.dispatches() == 0);
+    Ok(Some(gpu))
+}
+
+fn on_gpu<F: zo0k::RsField, H: Hasher>(protocol: Protocol<F, H>, gpu: Option<&Gpu>) -> Protocol<F, H> {
+    match gpu {
+        Some(gpu) => protocol.with_gpu(gpu.clone()),
+        None => protocol,
     }
 }
 

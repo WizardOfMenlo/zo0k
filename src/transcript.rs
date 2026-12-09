@@ -2,6 +2,7 @@ use crate::arch::{Isa, kernels};
 use crate::backend::Cpu;
 use crate::error::{Error, Result};
 use crate::field::Field;
+use crate::gpu::Gpu;
 use crate::hash::{DIGEST_BYTES, Digest, Domain, Hasher};
 use crate::parallel;
 use std::marker::PhantomData;
@@ -14,6 +15,8 @@ const SPONGE_FLUSH_BYTES: usize = 64 * 1024 + 64;
 const POW_SEQUENTIAL_BITS_MAX: u32 = 11;
 const POW_SEQUENTIAL_PREFIX: usize = 1536;
 const POW_WINDOW_NONCES: u64 = 1u64 << 44;
+pub const POW_GPU_BITS_MIN: u32 = 22;
+const POW_GPU_SPAN_SHIFT: u32 = 6;
 
 #[repr(align(128))]
 struct CachePadded<T>(T);
@@ -185,7 +188,28 @@ fn search_nonce_window<H: Hasher>(isa: Isa, seed: &Digest, bits: u32, start: u64
     (found_off < span).then(|| start + found_off)
 }
 
-fn search_nonce<H: Hasher>(isa: Isa, seed: &Digest, bits: u32) -> u64 {
+fn search_nonce_gpu<H: Hasher>(isa: Isa, gpu: &Gpu, seed: &Digest, bits: u32) -> Option<u64> {
+    assert!((POW_GPU_BITS_MIN..=64).contains(&bits));
+    let span = 1u64 << (bits + POW_GPU_SPAN_SHIFT).min(POW_WINDOW_NONCES.trailing_zeros());
+    let nonce = gpu.find_pow_nonce::<H>(seed, bits, 0, span).ok().flatten()?;
+    assert!(nonce < span && span <= POW_WINDOW_NONCES);
+    (kernels::pow_bits::<H>(isa, seed, nonce) >= bits).then_some(nonce)
+}
+
+fn search_nonce<H: Hasher>(isa: Isa, gpu: Option<&Gpu>, seed: &Digest, bits: u32) -> u64 {
+    assert!(bits <= 64, "a proof-of-work hash has 64 bits");
+    if bits >= POW_GPU_BITS_MIN
+        && let Some(gpu) = gpu
+        && let Some(nonce) = search_nonce_gpu::<H>(isa, gpu, seed, bits)
+    {
+        return nonce;
+    }
+    let nonce = search_nonce_cpu::<H>(isa, seed, bits);
+    assert!(kernels::pow_bits::<H>(isa, seed, nonce) >= bits);
+    nonce
+}
+
+fn search_nonce_cpu<H: Hasher>(isa: Isa, seed: &Digest, bits: u32) -> u64 {
     assert!(bits <= 64, "a proof-of-work hash has 64 bits");
     if bits == 0 {
         return 0;
@@ -221,11 +245,17 @@ fn search_nonce<H: Hasher>(isa: Isa, seed: &Digest, bits: u32) -> u64 {
 pub struct ProverTranscript<H> {
     sponge: Sponge<H>,
     proof: Vec<u8>,
+    gpu: Option<Gpu>,
 }
 
 impl<H: Hasher> ProverTranscript<H> {
     pub fn new(statement: &[u8]) -> Self {
-        Self { sponge: Sponge::new(statement), proof: Vec::new() }
+        Self { sponge: Sponge::new(statement), proof: Vec::new(), gpu: None }
+    }
+
+    pub fn with_gpu(mut self, gpu: Option<Gpu>) -> Self {
+        self.gpu = gpu;
+        self
     }
 
     pub fn send_bytes(&mut self, message: &[u8]) {
@@ -258,7 +288,8 @@ impl<H: Hasher> ProverTranscript<H> {
         }
         let mut seed = [0; DIGEST_BYTES];
         self.sponge.squeeze().fill(&mut seed);
-        self.send_bytes(&search_nonce::<H>(cpu.isa(), &seed, bits).to_le_bytes());
+        let nonce = search_nonce::<H>(cpu.isa(), self.gpu.as_ref(), &seed, bits);
+        self.send_bytes(&nonce.to_le_bytes());
     }
 
     pub fn finish(self) -> Vec<u8> {

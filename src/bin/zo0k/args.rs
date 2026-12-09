@@ -116,6 +116,9 @@ const BENCH: &[Spec] = &[
     Spec::new("no-zk", "", Kind::Flag, "Run the protocol without zero knowledge"),
 ];
 
+const PROVER: &[Spec] =
+    &[Spec::new("gpu", "", Kind::Flag, "Grind the proofs of work on the GPU of this machine")];
+
 const VERIFIER: &[Spec] =
     &[Spec::new("serial-verifier", "", Kind::Flag, "Use one thread for verification, keeping SIMD enabled")];
 
@@ -249,7 +252,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::Bench,
         name: "bench",
         about: "Commit to a random table, prove an evaluation, verify it, and report times and sizes",
-        options: &[SOURCE, BENCH, VERIFIER],
+        options: &[SOURCE, BENCH, PROVER, VERIFIER],
         positional: None,
         conflicts: SOURCE_CONFLICTS,
     },
@@ -265,7 +268,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::R1csBench,
         name: "r1cs-bench",
         about: "Prove a sparse R1CS witness and report public-matrix evaluation separately",
-        options: &[R1CS_INSTANCE, R1CS_BENCH, VERIFIER],
+        options: &[R1CS_INSTANCE, R1CS_BENCH, PROVER, VERIFIER],
         positional: None,
         conflicts: R1CS_CONFLICTS,
     },

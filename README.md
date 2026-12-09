@@ -26,6 +26,7 @@ cargo run --release -- bench --num-variables 20        # standard parameters
 cargo run --release -- bench --paper polylog-20        # a row of the paper's tables
 cargo run --release -- bench --paper polylog-20 --no-zk # non-ZK baseline comparison
 cargo run --release -- bench --num-variables 20 --field gf2_128
+cargo run --release -- bench --paper polylog-20 --gpu   # proofs of work on the GPU (macOS)
 cargo run --release -- analyze --paper polylog-20      # layout, errors, sizes
 cargo run --release -- search --num-variables 20       # find a schedule
 cargo run --release --example evaluation               # a short program on the library
@@ -57,6 +58,17 @@ this repository only: a crate that depends on this one has to enable them
 itself, with `RUSTFLAGS="-C target-feature=+pclmulqdq"` on x86-64 and
 `RUSTFLAGS="-C target-feature=+aes"` on AArch64, or with
 `RUSTFLAGS="-C target-cpu=native"`.
+
+On macOS the prover can grind its proofs of work on the GPU, through Metal:
+pass `--gpu` to `bench` or `r1cs-bench`, or give a protocol a GPU with
+`Protocol::with_gpu(Gpu::detect()?)`. The proofs are byte for byte those of
+the CPU prover, and the reports name the GPU and count its dispatches. Only
+proofs of work of at least 22 bits go to the GPU: below that the CPU is done
+before the GPU wakes up. The crate still has no dependencies and links
+nothing more. It loads the system frameworks at run time, when a GPU is first
+asked for, which takes about 25 ms, and compiles a hash kernel when it is first
+used, which takes about 0.1 s the first time and a few milliseconds once the
+system has cached the kernel. On other systems `Gpu::detect` returns `None`.
 
 ## Experimental R1CS reduction
 
@@ -225,6 +237,23 @@ With Keccak-256, on `polylog-20` and `polylog-24`, committing takes about half
 again as long, verifying about twice as long, and proving about three to five
 times as long.
 
+With `--gpu` the 40-core GPU of that machine grinds the proofs of work. Mean
+proving times over the same seeds, with identical proofs:
+
+| Row | Hash | CPU | With the GPU |
+|---|---|---|---|
+| `sublinear-20` | BLAKE3 | 0.020 s | 0.010 s |
+| `polylog-20` | BLAKE3 | 0.064 s | 0.028 s |
+| `polylog-24` | BLAKE3 | 0.127 s | 0.087 s |
+| `polylog-20` | Keccak-256 | 0.315 s | 0.100 s |
+| `polylog-24` | Keccak-256 | 0.333 s | 0.165 s |
+
+Running flat out, the GPU tries about 9 billion BLAKE3 nonces a second, ten
+times what the 16 CPU threads do, and 0.7 billion Keccak-256 nonces, three
+times as many. A single proof sees less than that: the GPU slows its clock
+when it idles between the proofs of work, and takes several milliseconds of
+load to speed up again.
+
 ### `GF(2^128)`
 
 On the same schedule, the smaller field is about twice as fast and its proofs
@@ -283,6 +312,8 @@ work account for the remaining 24 bits.
 | Choice of query counts and proofs of work | `tuning` |
 | Fields: the `Field` trait, `GF(2^128)`, `GF(2^256)` | `field` |
 | Hash functions: the `Hasher` trait, BLAKE3, Keccak-256 | `hash`, `blake3`, `keccak` |
+| Instruction-set tiers, cache profiles, the CPU of a protocol | `arch`, `backend` |
+| Proof-of-work search on the GPU (Metal) | `gpu` |
 | Threads, JSON, operating-system entropy | `parallel`, `json`, `entropy` |
 
 `lib.rs` composes the stages into `Protocol::commit`, `prove` and `verify`.

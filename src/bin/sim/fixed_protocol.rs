@@ -10,7 +10,7 @@ use zo0k::parameters::{Parameters, StageParameters, Variant};
 use zo0k::tuning::{Analysis, optimize_queries};
 use zo0k::{Blake3, Cpu, Error, Field, Gf2_128, Gf2_256, Hasher, Keccak256, Proof, Protocol, RsField};
 
-fn parameters<F: Field>(
+pub fn parameters<F: Field>(
     num_variables: usize,
     schedule: &[(usize, usize)],
     pow_bits: u32,

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 use zo0k::json::{self, FromJson, ToJson, Unknown, Value, object, required};
 use zo0k::r1cs::{self, R1cs, SparseEntry, SparseMatrix};
-use zo0k::{Hasher, Parameters, Proof, Protocol, Rng, RsField, Variant};
+use zo0k::{Gpu, Hasher, Parameters, Proof, Protocol, Rng, RsField, Variant};
 
 const INSTANCE_FIELDS: [&str; 6] = ["rows", "witness_len", "public", "A", "B", "C"];
 
@@ -190,7 +190,8 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
         return Err(format!("{} exists already", path.display()).into());
     }
     let system = instance::<F>(&matches.path("instance").ok_or("missing instance")?)?;
-    let protocol = protocol::<F, H>(&system, matches)?;
+    let gpu = crate::gpu(matches.flag("gpu"))?;
+    let protocol = crate::on_gpu(protocol::<F, H>(&system, matches)?, gpu.as_ref());
     let witness =
         elements::<F>(&json::parse(&fs::read(matches.path("witness").ok_or("missing witness")?)?)?)?;
     let repeats = matches.count("repeats").ok_or("missing repeats")?;
@@ -222,6 +223,8 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
         ("variant", protocol.variant().to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
         ("verifier_threads", verifier_threads.to_json()),
+        ("gpu", gpu.as_ref().map_or("none", Gpu::name).to_json()),
+        ("gpu_dispatches", gpu.as_ref().map_or(0, Gpu::dispatches).to_json()),
         ("committed_variables", system.num_variables_for(protocol.variant()).to_json()),
         ("opening_round_soundness_bits", soundness.opening_bits.to_json()),
         ("r1cs_reduction_round_soundness_bits", soundness.reduction_bits.to_json()),

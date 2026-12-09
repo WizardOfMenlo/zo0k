@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use zo0k::json::{FromJson, Shape, ToJson, Unknown, Value, object};
 use zo0k::tuning::Analysis;
-use zo0k::{Commitment, Hasher, Parameters, Proof, Protocol, Rng, RsField, Variant};
+use zo0k::{Commitment, Gpu, Hasher, Parameters, Proof, Protocol, Rng, RsField, Variant};
 
 pub struct Bench {
     source: Source,
     repeats: usize,
     out: Option<PathBuf>,
     serial_verifier: bool,
+    gpu: bool,
     variant: Variant,
 }
 
@@ -22,6 +23,7 @@ impl Bench {
             repeats: matches.count("repeats").expect("a default number of repeats"),
             out: matches.path("out"),
             serial_verifier: matches.flag("serial-verifier"),
+            gpu: matches.flag("gpu"),
             variant: if matches.flag("no-zk") { Variant::Baseline } else { Variant::ZeroKnowledge },
         };
         assert!(bench.out.as_ref().is_none_or(|out| !out.as_os_str().is_empty()));
@@ -138,7 +140,8 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let variant = arguments.variant;
     let parameters = arguments.source.parameters(variant, F::SIZE)?;
     let analysis = Analysis::new(&parameters, variant, F::SIZE)?;
-    let protocol = Protocol::<F, H>::with_variant(parameters.clone(), variant)?;
+    let gpu = crate::gpu(arguments.gpu)?;
+    let protocol = crate::on_gpu(Protocol::<F, H>::with_variant(parameters.clone(), variant)?, gpu.as_ref());
     if arguments.repeats == 0 {
         return Err("--repeats must be positive".into());
     }
@@ -185,6 +188,8 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
         ("parameters", parameters.to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
         ("verifier_threads", verifier_threads.to_json()),
+        ("gpu", gpu.as_ref().map_or("none", Gpu::name).to_json()),
+        ("gpu_dispatches", gpu.as_ref().map_or(0, Gpu::dispatches).to_json()),
         ("repeats", arguments.repeats.to_json()),
         ("commit_seconds", median(commit_times).to_json()),
         ("prove_seconds", median(prove_times).to_json()),

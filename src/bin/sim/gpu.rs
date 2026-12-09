@@ -1,0 +1,414 @@
+use crate::fields::uniforms;
+use crate::fixed_protocol::parameters;
+use crate::prng::Prng;
+use crate::protocol::{prove, verify};
+use crate::r1cs_protocol::{CustomHasher, sparse_instance};
+use crate::report::{Ctx, Failure, ensure};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use zo0k::arch::kernels;
+use zo0k::gpu::{
+    POW_DISPATCH_NONCES_MAX, POW_DISPATCH_NONCES_MIN, POW_THREAD_NONCES_FROM, pow_dispatch_nonces,
+};
+use zo0k::hash::Digest;
+use zo0k::parameters::{Parameters, StageParameters, Variant};
+use zo0k::r1cs;
+use zo0k::transcript::{NONCE_BYTES, POW_GPU_BITS_MIN, ProverTranscript};
+use zo0k::{Blake3, Cpu, Error, Field, Gf2_128, Gf2_256, Gpu, Hasher, Keccak256, Protocol, Rng, RsField};
+
+const LOW_WORD_NONCES: u64 = 1 << 32;
+const REFERENCE_CHUNK_NONCES: u64 = 1 << 14;
+const RAGGED_NONCES: u64 = (1 << 20) + 3;
+const GROUP_NONCES: u64 = 4096;
+const GRID: [(u32, u64, usize); 9] = [
+    (1, 70_001, 2),
+    (2, 70_001, 2),
+    (5, 70_001, 2),
+    (9, 70_001, 2),
+    (13, 70_001, 2),
+    (17, (1 << 21) + 3, 2),
+    (18, (1 << 21) + 3, 2),
+    (21, (1 << 23) + 5, 1),
+    (22, (1 << 24) + 1, 1),
+];
+
+const BLAKE3_DEEP_SEED_START: u8 = 0;
+const BLAKE3_DEEP_NONCES: [(u64, u32); 9] = [
+    (11_317_511_570, 32),
+    (2_013_919_052, 33),
+    (19_103_460_436, 34),
+    (76_193_538_900, 35),
+    (39_068_498_945, 36),
+    (27_268_157_309, 37),
+    (256_578_012_562, 38),
+    (157_920_963_411, 42),
+    (365_160_218_914, 45),
+];
+const KECCAK256_DEEP_SEED_START: u8 = 32;
+const KECCAK256_DEEP_NONCES: [(u64, u32); 4] =
+    [(2_449_924_364, 32), (10_442_014_789, 33), (25_657_441_963, 34), (96_534_870_338, 37)];
+const DEEP_RANGE_BEFORE: u64 = 5;
+const DEEP_RANGE_NONCES: u64 = 8;
+
+static DEVICE: OnceLock<Option<Gpu>> = OnceLock::new();
+
+pub fn device() -> Option<&'static Gpu> {
+    DEVICE.get_or_init(Gpu::detect).as_ref()
+}
+
+pub fn describe() -> String {
+    device().map_or_else(|| "no gpu".to_string(), |gpu| format!("gpu {}", gpu.name()))
+}
+
+fn reference<H: Hasher>(seed: &Digest, bits: u32, start: u64, count: u64) -> Option<u64> {
+    assert!(count == 0 || start <= u64::MAX - (count - 1));
+    let isa = Cpu::detect().isa();
+    let chunks = count.div_ceil(REFERENCE_CHUNK_NONCES);
+    let workers = std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(chunks as usize);
+    let (next, best) = (AtomicU64::new(0), AtomicU64::new(u64::MAX));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                for _ in 0..chunks {
+                    let offset = next.fetch_add(1, Ordering::Relaxed).saturating_mul(REFERENCE_CHUNK_NONCES);
+                    if offset >= count || offset >= best.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let len = (count - offset).min(REFERENCE_CHUNK_NONCES) as usize;
+                    if let Some(nonce) = kernels::find_pow_nonce::<H>(isa, seed, bits, start + offset, len) {
+                        best.fetch_min(nonce - start, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let offset = best.into_inner();
+    (offset < count).then(|| {
+        assert!(H::pow_bits(seed, start + offset) >= bits);
+        start + offset
+    })
+}
+
+fn search<H: Hasher>(
+    gpu: &Gpu,
+    seed: &Digest,
+    bits: u32,
+    start: u64,
+    count: u64,
+) -> Result<Option<u64>, String> {
+    gpu.find_pow_nonce::<H>(seed, bits, start, count)
+        .map_err(|e| format!("{} at {bits} bits from {start:#x} over {count}: {e}", H::NAME))
+}
+
+fn agrees<H: Hasher>(
+    gpu: &Gpu,
+    seed: &Digest,
+    bits: u32,
+    start: u64,
+    count: u64,
+) -> Result<Option<u64>, String> {
+    let expected = reference::<H>(seed, bits, start, count);
+    let found = search::<H>(gpu, seed, bits, start, count)?;
+    ensure(found == expected, || {
+        let range = format!("{} at {bits} bits from {start:#x} over {count}", H::NAME);
+        format!("{range}: the gpu finds {found:?}, the cpu {expected:?}")
+    })?;
+    Ok(expected)
+}
+
+fn range_ends_agree<H: Hasher>(
+    gpu: &Gpu,
+    seed: &Digest,
+    bits: u32,
+    start: u64,
+    nonce: u64,
+) -> Result<(), String> {
+    assert!(nonce >= start);
+    let offset = nonce - start;
+    let last = search::<H>(gpu, seed, bits, start, offset + 1)?;
+    ensure(last == Some(nonce), || {
+        format!("{} at {bits} bits: the gpu finds {last:?} in a range that ends on {nonce}", H::NAME)
+    })?;
+    let short = search::<H>(gpu, seed, bits, start, offset)?;
+    ensure(short.is_none(), || {
+        format!("{} at {bits} bits: the gpu finds {short:?} in a range that ends before {nonce}", H::NAME)
+    })
+}
+
+fn group_ends_agree<H: Hasher>(
+    gpu: &Gpu,
+    seed: &Digest,
+    bits: u32,
+    start: u64,
+    nonce: u64,
+) -> Result<bool, String> {
+    assert!(nonce >= start);
+    let count = (nonce - start) / GROUP_NONCES * GROUP_NONCES + 1;
+    if count < POW_THREAD_NONCES_FROM || count > pow_dispatch_nonces(bits) {
+        return Ok(false);
+    }
+    let from = nonce - (count - 1);
+    assert!(from >= start && count % GROUP_NONCES == 1);
+    let last = search::<H>(gpu, seed, bits, from, count)?;
+    ensure(last == Some(nonce), || {
+        format!("{} at {bits} bits: the gpu finds {last:?} one nonce after a thread group", H::NAME)
+    })?;
+    let short = search::<H>(gpu, seed, bits, from, count - 1)?;
+    ensure(short.is_none(), || {
+        format!("{} at {bits} bits: the gpu finds {short:?} in whole thread groups before {nonce}", H::NAME)
+    })?;
+    Ok(true)
+}
+
+fn starts(count: u64) -> [u64; 4] {
+    assert!((1..LOW_WORD_NONCES).contains(&count));
+    let starts = [0, LOW_WORD_NONCES - 2, (1 << 40) + 17, u64::MAX - (count - 1)];
+    assert!(starts.iter().all(|&start| start <= u64::MAX - (count - 1)));
+    starts
+}
+
+fn grid<H: Hasher>(gpu: &Gpu, seed: u64) -> Result<(), String> {
+    let mut prng = Prng::new(seed);
+    let (mut later_dispatches, mut ragged_threads, mut whole_groups) = (0, 0, 0);
+    for (bits, count, seeds) in GRID {
+        for _ in 0..seeds {
+            let seed = prng.seed_bytes();
+            for start in starts(count) {
+                let Some(nonce) = agrees::<H>(gpu, &seed, bits, start, count)? else {
+                    continue;
+                };
+                range_ends_agree::<H>(gpu, &seed, bits, start, nonce)?;
+                whole_groups += usize::from(group_ends_agree::<H>(gpu, &seed, bits, start, nonce)?);
+                let offset = nonce - start;
+                later_dispatches += usize::from(offset >= pow_dispatch_nonces(bits));
+                let wide = offset >= POW_THREAD_NONCES_FROM && offset < pow_dispatch_nonces(bits);
+                ragged_threads += usize::from(wide && offset % 4 != 0);
+            }
+        }
+    }
+    ensure(later_dispatches > 0, || format!("{}: no search reaches a second dispatch", H::NAME))?;
+    ensure(whole_groups > 0, || format!("{}: no range ends one nonce after a thread group", H::NAME))?;
+    ensure(ragged_threads > 0, || format!("{}: no range ends inside a gpu thread", H::NAME))
+}
+
+fn small_ranges<H: Hasher>(gpu: &Gpu, seed: u64) -> Result<(), String> {
+    let mut prng = Prng::new(seed);
+    let (mut found, mut missing) = (0, 0);
+    for count in [1u64, 2, 3, 5, 1023, 1025, 65_535, 65_537] {
+        for bits in 1..=8u32 {
+            let seed = prng.seed_bytes();
+            let start = prng.next_u64().min(u64::MAX - (count - 1));
+            match agrees::<H>(gpu, &seed, bits, start, count)? {
+                Some(_) => found += 1,
+                None => missing += 1,
+            }
+        }
+    }
+    let seed = prng.seed_bytes();
+    ensure(agrees::<H>(gpu, &seed, 64, 7, RAGGED_NONCES)?.is_none(), || {
+        format!("{}: a hash of 64 zero bits", H::NAME)
+    })?;
+    ensure(search::<H>(gpu, &seed, 0, 99, 5)? == Some(99), || format!("{}: no work is not free", H::NAME))?;
+    ensure(search::<H>(gpu, &seed, 9, 99, 0)?.is_none(), || format!("{}: an empty range", H::NAME))?;
+    ensure(found > 0 && missing > 0, || {
+        format!("{}: {found} ranges with a nonce, {missing} without", H::NAME)
+    })
+}
+
+fn deep_nonces<H: Hasher>(gpu: &Gpu, seed_start: u8, nonces: &[(u64, u32)]) -> Result<(), String> {
+    assert!(!nonces.is_empty() && nonces.iter().all(|&(_, bits)| (32..64).contains(&bits)));
+    let seed: Digest = std::array::from_fn(|index| seed_start + index as u8);
+    for &(nonce, bits) in nonces {
+        ensure(H::pow_bits(&seed, nonce) == bits, || {
+            format!("{}: the nonce {nonce} does not have {bits} zero bits", H::NAME)
+        })?;
+        for (wanted, expected) in [(bits, Some(nonce)), (32, Some(nonce)), (bits + 1, None), (64, None)] {
+            let found = search::<H>(gpu, &seed, wanted, nonce, 1)?;
+            ensure(found == expected, || {
+                format!(
+                    "{} at {wanted} bits: the gpu finds {found:?} at a nonce of {bits} zero bits",
+                    H::NAME
+                )
+            })?;
+        }
+        let around = search::<H>(gpu, &seed, bits, nonce - DEEP_RANGE_BEFORE, DEEP_RANGE_NONCES)?;
+        ensure(around == Some(nonce), || {
+            format!("{} at {bits} bits: the gpu finds {around:?} around the nonce {nonce}", H::NAME)
+        })?;
+    }
+    Ok(())
+}
+
+fn windows() -> Result<(), String> {
+    let mut previous = POW_DISPATCH_NONCES_MIN;
+    for bits in 1..=64 {
+        let nonces = pow_dispatch_nonces(bits);
+        let bounded = (POW_DISPATCH_NONCES_MIN..=POW_DISPATCH_NONCES_MAX).contains(&nonces);
+        ensure(bounded && nonces.is_power_of_two() && nonces >= previous, || {
+            format!("a dispatch of {nonces} nonces at {bits} bits")
+        })?;
+        previous = nonces;
+    }
+    ensure(POW_THREAD_NONCES_FROM <= POW_DISPATCH_NONCES_MAX, || "no dispatch has wide threads".into())
+}
+
+pub fn searches() -> Result<(), String> {
+    windows()?;
+    let Some(gpu) = device() else {
+        return Ok(());
+    };
+    grid::<Blake3>(gpu, 0x5eed_6701)?;
+    grid::<Keccak256>(gpu, 0x5eed_6702)?;
+    small_ranges::<Blake3>(gpu, 0x5eed_6703)?;
+    small_ranges::<Keccak256>(gpu, 0x5eed_6704)?;
+    deep_nonces::<Blake3>(gpu, BLAKE3_DEEP_SEED_START, &BLAKE3_DEEP_NONCES)?;
+    deep_nonces::<Keccak256>(gpu, KECCAK256_DEEP_SEED_START, &KECCAK256_DEEP_NONCES)
+}
+
+fn work<H: Hasher>(statement: &[u8], gpu: Option<&Gpu>, bits: u32) -> Vec<u8> {
+    let mut transcript = ProverTranscript::<H>::new(statement).with_gpu(gpu.cloned());
+    transcript.send_bytes(statement);
+    transcript.prove_work(&Cpu::detect(), bits);
+    let proof = transcript.finish();
+    assert!(proof.len() == statement.len() + if bits > 0 { NONCE_BYTES } else { 0 });
+    proof
+}
+
+fn work_agrees<H: Hasher>(gpu: &Gpu, all_bits: &[u32], accelerated: bool) -> Result<(), String> {
+    ensure(Gpu::has_pow_kernel::<H>() == accelerated, || format!("{}: a gpu kernel", H::NAME))?;
+    for (index, &bits) in all_bits.iter().enumerate() {
+        let statement = [b"zo0k/sim/gpu/".as_slice(), &[index as u8]].concat();
+        let expected = work::<H>(&statement, None, bits);
+        let before = gpu.dispatches();
+        let proof = work::<H>(&statement, Some(gpu), bits);
+        let dispatches = gpu.dispatches() - before;
+        ensure(proof == expected, || format!("{}: the gpu gives another nonce at {bits} bits", H::NAME))?;
+        let wanted = accelerated && bits >= POW_GPU_BITS_MIN;
+        ensure((dispatches > 0) == wanted, || {
+            format!("{}: {dispatches} gpu dispatches at {bits} bits", H::NAME)
+        })?;
+    }
+    Ok(())
+}
+
+pub fn transcripts() -> Result<(), String> {
+    let Some(gpu) = device() else {
+        return Ok(());
+    };
+    let all_bits = [POW_GPU_BITS_MIN, POW_GPU_BITS_MIN + 1, POW_GPU_BITS_MIN, POW_GPU_BITS_MIN - 1, 3, 0];
+    work_agrees::<Blake3>(gpu, &all_bits, true)?;
+    work_agrees::<Keccak256>(gpu, &all_bits, true)?;
+    work_agrees::<CustomHasher>(gpu, &[POW_GPU_BITS_MIN, 3], false)?;
+    let unsupported = gpu.find_pow_nonce::<CustomHasher>(&[0; 32], POW_GPU_BITS_MIN, 0, 1);
+    ensure(matches!(unsupported, Err(Error::InvalidInput(_))), || {
+        format!("a hash without a gpu kernel gives {unsupported:?}")
+    })
+}
+
+fn proofs_agree<F: RsField, H: Hasher>(gpu: &Gpu, variant: Variant, seed: u64) -> Result<(), String> {
+    let tag = format!("{}/{}/{variant:?}", F::NAME, H::NAME);
+    let mut prng = Prng::new(seed);
+    for bits in [POW_GPU_BITS_MIN, POW_GPU_BITS_MIN - 1] {
+        let mut parameters = parameters::<F>(9, &[(2, 1100), (3, 300)], bits, variant)?;
+        parameters.stages[0].sumcheck_pow_bits = bits;
+        let (table, point): (Vec<F>, Vec<F>) = (uniforms(&mut prng, 1 << 9), uniforms(&mut prng, 9));
+        let new =
+            || Protocol::<F, H>::with_variant(parameters.clone(), variant).map_err(|e| format!("{tag}: {e}"));
+        let (on_cpu, on_gpu) = (new()?, new()?.with_gpu(gpu.clone()));
+        ensure(on_cpu.gpu().is_none() && on_gpu.gpu().is_some(), || format!("{tag}: the protocol's gpu"))?;
+        let expected = prove(&on_cpu, table.clone(), &point, [11; 32]).map_err(|e| format!("{tag}: {e}"))?;
+        let before = gpu.dispatches();
+        let instance = prove(&on_gpu, table, &point, [11; 32]).map_err(|e| format!("{tag}: {e}"))?;
+        let dispatches = gpu.dispatches() - before;
+        ensure(instance.commitment == expected.commitment && instance.proof == expected.proof, || {
+            format!("{tag}: the gpu gives another proof at {bits} bits")
+        })?;
+        ensure((dispatches > 0) == (bits >= POW_GPU_BITS_MIN), || {
+            format!("{tag}: {dispatches} gpu dispatches at {bits} bits")
+        })?;
+        verify(&on_cpu, &instance).map_err(|e| format!("{tag}: {e}"))?;
+        verify(&on_gpu, &expected).map_err(|e| format!("{tag}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn r1cs_proofs_agree<H: Hasher>(gpu: &Gpu, variant: Variant) -> Result<(), String> {
+    let tag = format!("r1cs/{}/{variant:?}", H::NAME);
+    let system = sparse_instance::<Gf2_128>(false).map_err(|e| format!("{tag}: {e}"))?;
+    let num_variables = system.num_variables_for(variant);
+    let folding = if variant.is_zero_knowledge() { 2 } else { num_variables - 1 };
+    let mut stage = StageParameters::new(folding, 2048, 100);
+    stage.sumcheck_pow_bits = POW_GPU_BITS_MIN;
+    let parameters = Parameters {
+        num_variables,
+        stages: vec![stage],
+        security_bits: 24,
+        pow_bits: 0,
+        base_case_pow_bits: POW_GPU_BITS_MIN,
+        johnson_slack: 0.0002,
+    };
+    let new = || {
+        Protocol::<Gf2_128, H>::with_variant(parameters.clone(), variant).map_err(|e| format!("{tag}: {e}"))
+    };
+    let (on_cpu, on_gpu) = (new()?, new()?.with_gpu(gpu.clone()));
+    let witness = [Gf2_128::ONE, Gf2_128::ONE];
+    let run = |protocol: &Protocol<Gf2_128, H>| {
+        r1cs::prove(&system, protocol, &witness, &mut Rng::from_seed([13; 32]))
+            .map_err(|e| format!("{tag}: {e}"))
+    };
+    let expected = run(&on_cpu)?;
+    let before = gpu.dispatches();
+    let proof = run(&on_gpu)?;
+    let dispatches = gpu.dispatches() - before;
+    ensure(proof == expected, || format!("{tag}: the gpu gives another proof"))?;
+    ensure(dispatches > 0, || format!("{tag}: the prover does not use its gpu"))?;
+    r1cs::verify(&system, &on_cpu, &proof).map_err(|e| format!("{tag}: {e}"))
+}
+
+pub fn protocols() -> Result<(), String> {
+    let Some(gpu) = device() else {
+        return Ok(());
+    };
+    let (hiding, plain) = (Variant::ZeroKnowledge, Variant::Baseline);
+    proofs_agree::<Gf2_256, Blake3>(gpu, hiding, 0x5eed_6711)?;
+    proofs_agree::<Gf2_128, Keccak256>(gpu, hiding, 0x5eed_6712)?;
+    proofs_agree::<Gf2_128, Blake3>(gpu, plain, 0x5eed_6713)?;
+    proofs_agree::<Gf2_256, Keccak256>(gpu, plain, 0x5eed_6714)?;
+    r1cs_proofs_agree::<Blake3>(gpu, hiding)?;
+    r1cs_proofs_agree::<Keccak256>(gpu, plain)
+}
+
+fn random_search<H: Hasher>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
+    let Some(gpu) = device() else {
+        return Ok(());
+    };
+    let seed = prng.seed_bytes();
+    let bits = prng.range(1, 14) as u32;
+    let count = match prng.below(10) {
+        0 => prng.pick(&[65_535u64, 65_536, 65_537]),
+        1..=3 => prng.range(1, 64) as u64,
+        _ => prng.range(65, 6000) as u64,
+    };
+    let start = match prng.below(4) {
+        0 => 0,
+        1 => LOW_WORD_NONCES - prng.range(0, 8) as u64,
+        2 => u64::MAX - (count - 1),
+        _ => prng.next_u64().min(u64::MAX - (count - 1)),
+    };
+    let expected = kernels::find_pow_nonce::<H>(cpu.isa(), &seed, bits, start, count as usize);
+    let found = search::<H>(gpu, &seed, bits, start, count)?;
+    ensure(found == expected, || {
+        let range = format!("{} at {bits} bits from {start:#x} over {count}", H::NAME);
+        format!("{range}: the gpu finds {found:?}, the cpu {expected:?}")
+    })
+}
+
+pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
+    let cpu = ctx.cpu;
+    if ctx.prng.chance(50) {
+        ctx.check("gpu_proof_of_work_blake3", |prng| random_search::<Blake3>(&cpu, prng))
+    } else {
+        ctx.check("gpu_proof_of_work_keccak256", |prng| random_search::<Keccak256>(&cpu, prng))
+    }
+}

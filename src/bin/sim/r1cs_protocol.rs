@@ -1086,7 +1086,7 @@ pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
 }
 
 #[derive(Clone)]
-struct CustomHasher(Keccak256);
+pub struct CustomHasher(Keccak256);
 
 impl Hasher for CustomHasher {
     const NAME: &'static str = "custom-keccak256";
@@ -1393,7 +1393,7 @@ pub fn multi_stage_sparse_r1cs() -> Result<(), String> {
     run().map_err(|error| error.to_string())
 }
 
-fn sparse_instance<F: RsField>(alternate: bool) -> zo0k::Result<R1cs<F>> {
+pub fn sparse_instance<F: RsField>(alternate: bool) -> zo0k::Result<R1cs<F>> {
     let entry = |row, column| SparseEntry { row, column, value: F::ONE };
     let mut a = vec![entry(0, 1), entry(1, 2), entry(2, 1), entry(2, 2)];
     if alternate {

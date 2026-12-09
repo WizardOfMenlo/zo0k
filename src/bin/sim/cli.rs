@@ -128,6 +128,35 @@ pub fn bench_and_verify() -> Result<(), String> {
     Ok(())
 }
 
+pub fn gpu_flag() -> Result<(), String> {
+    let base = ["bench", "--paper", "sublinear-16", "--repeats", "1"];
+    let plain = document(&succeeds(&base)?)?;
+    ensure(plain.text(&["gpu"])? == "none", || "bench without --gpu names a gpu".into())?;
+    ensure(plain.number(&["gpu_dispatches"])? == 0.0, || "bench without --gpu uses a gpu".into())?;
+    fails(&["analyze", "--paper", "sublinear-16", "--gpu"])?;
+    fails(&["--gpu", "bench", "--paper", "sublinear-16"])?;
+    let data = Path::new(ROOT).join("examples/r1cs");
+    let (instance, witness) = (data.join("instance.json"), data.join("witness.json"));
+    let instance = instance.to_str().ok_or("non-UTF-8 instance path")?;
+    let witness = witness.to_str().ok_or("non-UTF-8 witness path")?;
+    let r1cs =
+        ["r1cs-bench", "--instance", instance, "--witness", witness, "--security", "24", "--repeats", "1"];
+    ensure(document(&succeeds(&r1cs)?)?.text(&["gpu"])? == "none", || {
+        "r1cs-bench without --gpu names a gpu".into()
+    })?;
+    let (bench_on_gpu, r1cs_on_gpu) = ([&base[..], &["--gpu"]].concat(), [&r1cs[..], &["--gpu"]].concat());
+    let Some(gpu) = crate::gpu::device() else {
+        fails(&bench_on_gpu)?;
+        fails(&r1cs_on_gpu)?;
+        return Ok(());
+    };
+    let report = document(&succeeds(&bench_on_gpu)?)?;
+    ensure(report.text(&["gpu"])? == gpu.name(), || "bench --gpu names another gpu".into())?;
+    ensure(report.number(&["gpu_dispatches"])? > 0.0, || "bench --gpu does not use the gpu".into())?;
+    let report = document(&succeeds(&r1cs_on_gpu)?)?;
+    ensure(report.text(&["gpu"])? == gpu.name(), || "r1cs-bench --gpu names another gpu".into())
+}
+
 pub fn serial_verifier() -> Result<(), String> {
     let scratch = Scratch::new("serial-verifier");
     let out = scratch.text();

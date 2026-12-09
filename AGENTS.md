@@ -28,7 +28,10 @@ zero knowledge. The simulator exists to catch exactly that.
    primitive is missing, write it here, verify it against an independent
    reference (published vectors, a differential run against the reference
    implementation in a throwaway harness), and record known answers in
-   `src/bin/sim/vectors.rs`.
+   `src/bin/sim/vectors.rs`. The GPU backend is the one place that reaches
+   past std: it calls the operating system's own frameworks (Metal on macOS)
+   through `dlopen`. That is still no crate and nothing linked at build time,
+   and nothing is loaded until a `Gpu` is asked for.
 5. **TigerStyle.**
    - Assert preconditions, postconditions and invariants, at least two per
      non-trivial function.
@@ -56,7 +59,7 @@ zero knowledge. The simulator exists to catch exactly that.
 | Remove comments automatically | `cargo run --release --bin lint -- --fix` |
 
 `sim` starts the `zo0k` binary for its CLI checks, so build it with
-`--bins`. The gate takes about 30 s. `./check.sh` also runs:
+`--bins`. The gate takes about 35 s. `./check.sh` also runs:
 
 - the simulator again over the portable field arithmetic, which uses no
   carry-less multiplication;
@@ -66,15 +69,16 @@ zero knowledge. The simulator exists to catch exactly that.
 
 - **Proofs are byte-reproducible.** For a fixed `Rng::from_seed`, proof
   bytes are a function of the statement and the seed only, whatever the thread
-  count, the ISA tier and the cache profile. Do not change the proof format or
+  count, the ISA tier and the cache profile, and whether a GPU grinds the
+  proofs of work. Do not change the proof format or
   the transcript order unless you mean to. If you do, mirror the change in `src/bin/sim/composed.rs` (an independent
   composed prover). The sim reports when the two are out of step.
 - **Known-answer vectors are the only guard against a wrong but
   self-consistent hash.** Never weaken or regenerate `src/bin/sim/vectors.rs`
   from the code under test.
-- **The sim uses pub internals.** These are arch, claim, code_switch, mask,
-  witness, sumcheck, base_case, oracle, merkle, transcript, parallel, blake3,
-  keccak and json. If you rename one or narrow its visibility, update the sim.
+- **The sim uses pub internals.** These are arch, gpu, claim, code_switch,
+  mask, witness, sumcheck, base_case, oracle, merkle, transcript, parallel,
+  blake3, keccak and json. If you rename one or narrow its visibility, update the sim.
 - **Every ISA tier computes the same thing.** A build runs only the best tier
   the machine has, so a bug in any other tier is invisible to the protocol
   checks. `src/bin/sim/isa.rs` runs every kernel of `zo0k::arch::kernels` on
@@ -89,6 +93,17 @@ zero knowledge. The simulator exists to catch exactly that.
   sim draws the `Cpu` of every seed from the seed, and
   `protocol_proofs_independent_of_cpu` requires the same proof bytes on every
   tier and profile.
+- **The GPU computes what the CPU computes.** A `Protocol` uses a GPU only
+  when it is given one (`with_gpu`), and then only to grind proofs of work of
+  at least `POW_GPU_BITS_MIN` bits. `Gpu::find_pow_nonce` returns the smallest
+  nonce of its range, as the CPU kernels do, so the proof bytes do not change.
+  The transcript checks that nonce with one hash on the CPU, and searches on
+  the CPU when the GPU fails or has no kernel for the hash. No run of the
+  protocol can see where the work was done, so `src/bin/sim/gpu.rs` compares
+  the GPU searches with the CPU kernels and reads `Gpu::dispatches()` to
+  require that the GPU did the work. On a machine without a GPU these checks
+  pass without running: a GPU kernel is not done until the sim has passed on a
+  machine that has one.
 - **Paper outputs must match.** `paper/scaling-tables.tex` and
   `paper/frontiers.csv` must equal the output of `zo0k paper`, which the sim
   checks.
@@ -112,6 +127,7 @@ zero knowledge. The simulator exists to catch exactly that.
 | Hashes | `hash`, `blake3`, `keccak` |
 | ISA tiers, cache profiles, per-ISA kernels | `arch` |
 | The `Cpu` a protocol runs on | `backend` |
+| The `Gpu` a protocol may grind on (Metal) | `gpu` |
 | Parallelism, JSON, entropy | `parallel`, `json`, `entropy` |
 | Protocol composition | `lib.rs` |
 | CLI | `src/bin/zo0k/` |

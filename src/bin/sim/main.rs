@@ -6,6 +6,7 @@ mod confined;
 mod fields;
 mod fixed;
 mod fixed_protocol;
+mod gpu;
 mod hashes;
 mod isa;
 mod json;
@@ -70,9 +71,13 @@ fn one_off_checks() -> Vec<OneOff> {
         ("protocol_proofs_independent_of_threads", fixed_protocol::threads_agree),
         ("protocol_proofs_independent_of_cpu", fixed_protocol::cpus_agree),
         ("cpu_default_tier_is_confined", confined::default_tier_is_confined),
+        ("gpu_proof_of_work_matches_cpu", gpu::searches),
+        ("gpu_transcripts_match_cpu", gpu::transcripts),
+        ("gpu_proofs_match_cpu", gpu::protocols),
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),
         ("cli_serial_verifier", cli::serial_verifier),
+        ("cli_gpu_flag", cli::gpu_flag),
         ("cli_sparse_r1cs", cli::sparse_r1cs),
         ("cli_no_zk", cli::no_zk),
         ("r1cs_zero_knowledge_masks", r1cs_protocol::zero_knowledge_masks),
@@ -128,7 +133,7 @@ fn entropy_seed() -> u64 {
 
 pub fn run_scenario(seed: u64, verbose: bool) -> Result<usize, Failure> {
     type Module = fn(&mut Ctx) -> Result<(), Failure>;
-    let modules: [(u64, Module); 11] = [
+    let modules: [(u64, Module); 12] = [
         (1, fields::scenario),
         (2, primitives::scenario),
         (3, algebra::scenario),
@@ -140,6 +145,7 @@ pub fn run_scenario(seed: u64, verbose: bool) -> Result<usize, Failure> {
         (9, hashes::scenario),
         (10, r1cs_protocol::scenario),
         (11, isa::scenario),
+        (12, gpu::scenario),
     ];
     let mut checks = 0;
     for (stream, module) in modules {
@@ -233,7 +239,7 @@ fn run_gate(fresh: usize) -> usize {
     let failures = one_off_failures + corpus_failures + fresh_failures;
     let verdict = if failures == 0 { "PASS" } else { "FAIL" };
     println!(
-        "sim {verdict}: one-offs {}/{one_offs}, corpus {}/{corpus_count}, fresh {}/{fresh_count} (seeds {base:#018x}..+{fresh}), {:.1} s, {} arithmetic, isa {} of {} tiers",
+        "sim {verdict}: one-offs {}/{one_offs}, corpus {}/{corpus_count}, fresh {}/{fresh_count} (seeds {base:#018x}..+{fresh}), {:.1} s, {} arithmetic, isa {} of {} tiers, {}",
         one_offs - one_off_failures,
         corpus_count - corpus_failures,
         fresh_count - fresh_failures,
@@ -241,6 +247,7 @@ fn run_gate(fresh: usize) -> usize {
         arithmetic(),
         Isa::detect().name(),
         Isa::available().len(),
+        gpu::describe(),
     );
     failures
 }

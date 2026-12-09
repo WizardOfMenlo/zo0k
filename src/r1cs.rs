@@ -1145,7 +1145,7 @@ pub fn prove<F: RsField, H: Hasher>(
         assert!(witness.len() <= table.len());
         table[..witness.len()].copy_from_slice(witness);
         let (commitment, committed_witness) = protocol.commit(table, rng)?;
-        let mut transcript = ProverTranscript::new(&statement);
+        let mut transcript = ProverTranscript::new(&statement).with_gpu(protocol.gpu().cloned());
         transcript.send_digest(&commitment.0);
         let reduced = prove_baseline_reduction(cpu, &mut transcript, products, instance.rounds);
         let (coefficients, target) = instance.build_linear_claim(cpu, &reduced, variant);
@@ -1165,7 +1165,7 @@ pub fn prove<F: RsField, H: Hasher>(
         table[start..start + OUTER_POWERS].copy_from_slice(mask);
     }
     let (commitment, committed_witness) = protocol.commit(table, rng)?;
-    let mut transcript = ProverTranscript::new(&statement);
+    let mut transcript = ProverTranscript::new(&statement).with_gpu(protocol.gpu().cloned());
     transcript.send_digest(&commitment.0);
     let reduced = prove_reduction(cpu, &mut transcript, products, inner_masks, &outer_masks)?;
     let (coefficients, target) = instance.build_linear_claim(cpu, &reduced, variant);

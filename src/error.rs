@@ -7,6 +7,7 @@ pub enum Error {
     InvalidParameters(String),
     InvalidInput(&'static str),
     InvalidProof(&'static str),
+    Device(String),
 }
 
 impl fmt::Display for Error {
@@ -15,6 +16,7 @@ impl fmt::Display for Error {
             Self::InvalidParameters(reason) => write!(f, "invalid parameters: {reason}"),
             Self::InvalidInput(reason) => write!(f, "invalid input: {reason}"),
             Self::InvalidProof(reason) => write!(f, "invalid proof: {reason}"),
+            Self::Device(reason) => write!(f, "device: {reason}"),
         }
     }
 }

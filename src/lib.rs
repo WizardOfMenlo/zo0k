@@ -11,6 +11,7 @@ pub mod costs;
 mod entropy;
 pub mod error;
 pub mod field;
+pub mod gpu;
 pub mod hash;
 pub mod json;
 pub mod keccak;
@@ -32,6 +33,7 @@ pub mod witness;
 pub use backend::Cpu;
 pub use error::{Error, Result};
 pub use field::{Field, FieldSize, Gf2_128, Gf2_256};
+pub use gpu::Gpu;
 pub use hash::{Blake3, Digest, Hasher, Keccak256};
 pub use parameters::{Layout, Parameters, StageParameters, Variant};
 pub use reed_solomon::RsField;
@@ -61,6 +63,7 @@ pub struct Protocol<F, H> {
     parameters: Parameters,
     layout: Layout,
     cpu: Cpu,
+    gpu: Option<Gpu>,
     types: PhantomData<fn() -> (F, H)>,
 }
 
@@ -73,7 +76,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         let layout = Layout::new(&parameters, variant)?;
         soundness::analyze(&layout, &parameters, F::BITS)?;
         assert_eq!(layout.variant, variant);
-        Ok(Self { parameters, layout, cpu: Cpu::detect(), types: PhantomData })
+        Ok(Self { parameters, layout, cpu: Cpu::detect(), gpu: None, types: PhantomData })
     }
 
     pub fn with_cpu(mut self, cpu: Cpu) -> Self {
@@ -83,6 +86,15 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
 
     pub fn cpu(&self) -> &Cpu {
         &self.cpu
+    }
+
+    pub fn with_gpu(mut self, gpu: Gpu) -> Self {
+        self.gpu = Some(gpu);
+        self
+    }
+
+    pub fn gpu(&self) -> Option<&Gpu> {
+        self.gpu.as_ref()
     }
 
     pub fn parameters(&self) -> &Parameters {
@@ -198,7 +210,8 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         let row_dots =
             sumcheck::row_inner_products_factored(cpu, &witness.message.main, &eq_suffix, first.rows());
         let value = cpu.inner_product(&eq_prefix, &row_dots);
-        let mut transcript = ProverTranscript::new(&self.statement(commitment, point, value));
+        let mut transcript =
+            ProverTranscript::new(&self.statement(commitment, point, value)).with_gpu(self.gpu.clone());
         let Witness { message, oracle, base_case_mask } = witness;
         let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = self.parameters.stages[0];
         let (folded_claim, row, challenges, spent_main) = sumcheck::prove_evaluation(
