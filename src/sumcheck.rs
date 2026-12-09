@@ -7,6 +7,7 @@ use crate::field::Field;
 use crate::hash::Hasher;
 use crate::mask;
 use crate::parallel;
+use crate::parameters::Variant;
 use crate::polynomial::{eq_table, fold, fold_rows, round_coefficients};
 use crate::transcript::{Challenges, ProverTranscript, VerifierTranscript};
 use crate::witness::{Message, Row};
@@ -228,6 +229,39 @@ fn fold_pair<F: Field>(form: &mut Vec<F>, values: &mut Vec<F>, challenge: F, sca
     values.truncate(half);
 }
 
+fn start_mask<F: Field, H: Hasher>(
+    transcript: &mut ProverTranscript<H>,
+    mask: Option<&mask::Mask<F>>,
+    target: F,
+) -> (Option<mask::MaskSumcheck<F>>, F, F) {
+    match mask {
+        Some(mask) => {
+            let sumcheck = mask.sumcheck();
+            let mask_sum = sumcheck.sum();
+            transcript.send_field(mask_sum);
+            let batching = transcript.challenge_field();
+            (Some(sumcheck), batching, mask_sum + target * batching)
+        }
+        None => (None, F::ONE, target),
+    }
+}
+
+fn combine_round<F: Field>(
+    mask_sumcheck: Option<&mask::MaskSumcheck<F>>,
+    constant: F,
+    quadratic: F,
+    batching: F,
+) -> (F, F) {
+    match mask_sumcheck {
+        Some(sumcheck) => {
+            let (mask_constant, mask_quadratic) = sumcheck.round_coefficients();
+            (mask_constant + constant * batching, mask_quadratic + quadratic * batching)
+        }
+        None => (constant, quadratic),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
     transcript: &mut ProverTranscript<H>,
     mut eq_prefix: Vec<F>,
@@ -235,33 +269,30 @@ pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
     mut row_dots: Vec<F>,
     target_value: F,
     message: Message<F>,
+    folding: usize,
     pow_bits: u32,
 ) -> (EqFoldedClaim<F>, Row<F>, Vec<F>, Vec<F>) {
     let Message { main, aux, mask, seeds } = message;
-    let folding = mask.folding();
-    assert!(aux.is_empty());
+    assert!(folding >= 1 && aux.is_empty());
     assert_eq!(eq_prefix.len(), 1usize << folding);
     assert_eq!(row_dots.len(), eq_prefix.len());
     assert_eq!(main.len(), eq_prefix.len() * eq_suffix.len());
+    assert!(mask.as_ref().is_none_or(|mask| mask.folding() == folding));
 
-    let mut mask_sumcheck = mask.sumcheck();
-    let mask_sum = mask_sumcheck.sum();
-    transcript.send_field(mask_sum);
-    let batching = transcript.challenge_field();
-
-    let mut target = mask_sum + target_value * batching;
+    let (mut mask_sumcheck, batching, mut target) = start_mask(transcript, mask.as_ref(), target_value);
     let mut challenges = Vec::with_capacity(folding);
     for _ in 0..folding {
-        let (mask_constant, mask_quadratic) = mask_sumcheck.round_coefficients();
         let (main_constant, main_quadratic) = round_coefficients(&eq_prefix, &row_dots);
-        let constant = mask_constant + main_constant * batching;
-        let quadratic = mask_quadratic + main_quadratic * batching;
+        let (constant, quadratic) =
+            combine_round(mask_sumcheck.as_ref(), main_constant, main_quadratic, batching);
         transcript.send_fields(&[constant, quadratic]);
 
         transcript.prove_work(pow_bits);
         let challenge = transcript.challenge_field();
         target = evaluate_round(target, constant, quadratic, challenge);
-        mask_sumcheck.bind(challenge);
+        if let Some(sumcheck) = mask_sumcheck.as_mut() {
+            sumcheck.bind(challenge);
+        }
         fold(&mut eq_prefix, challenge);
         fold(&mut row_dots, challenge);
         challenges.push(challenge);
@@ -273,13 +304,13 @@ pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
     let folded_claim = EqFoldedClaim {
         eq: eq_suffix,
         scale: eq_prefix[0] * batching,
-        mask: mask::linear_form(&challenges),
+        mask: mask.as_ref().map(|_| mask::linear_form(&challenges)),
         target,
     };
     let folded_row = Row {
         main: folded_main,
         aux: Vec::new(),
-        mask: mask.fold(&challenges),
+        mask: mask.as_ref().map(|mask| mask.fold(&challenges)),
         seed: fold_rows(&seeds, &weights),
     };
     (folded_claim, folded_row, challenges, main)
@@ -289,51 +320,61 @@ pub(crate) fn prove_inner<F: Field, H: Hasher>(
     transcript: &mut ProverTranscript<H>,
     claim: ProverClaim<F>,
     message: Message<F>,
+    folding: usize,
     pow_bits: u32,
     precomputed_main_r0: Option<(F, F)>,
     scale_final_main: bool,
 ) -> (ProverFoldedClaim<F>, F, Row<F>, Vec<F>) {
     let Claim { main: mut main_form, aux: mut aux_form, target } = claim;
     let Message { mut main, mut aux, mask, seeds } = message;
-    let folding = mask.folding();
     assert!(folding >= 1);
     assert_eq!(main_form.len(), main.len());
+    assert!(mask.as_ref().is_none_or(|mask| mask.folding() == folding));
 
-    let mut mask_sumcheck = mask.sumcheck();
-    let mask_sum = mask_sumcheck.sum();
-    transcript.send_field(mask_sum);
-    let batching = transcript.challenge_field();
-
-    let mut target = mask_sum + target * batching;
+    let (mut mask_sumcheck, batching, mut target) = start_mask(transcript, mask.as_ref(), target);
     let mut challenges = Vec::with_capacity(folding);
     let (mut main_constant, mut main_quadratic) =
         precomputed_main_r0.unwrap_or_else(|| round_coefficients(&main_form, &main));
     let (mut aux_constant, mut aux_quadratic) = round_coefficients(&aux_form, &aux);
     for round in 0..folding {
-        let (mask_constant, mask_quadratic) = mask_sumcheck.round_coefficients();
-        let constant = mask_constant + (main_constant + aux_constant) * batching;
-        let quadratic = mask_quadratic + (main_quadratic + aux_quadratic) * batching;
+        let (constant, quadratic) = combine_round(
+            mask_sumcheck.as_ref(),
+            main_constant + aux_constant,
+            main_quadratic + aux_quadratic,
+            batching,
+        );
         transcript.send_fields(&[constant, quadratic]);
 
         transcript.prove_work(pow_bits);
         let challenge = transcript.challenge_field();
         target = evaluate_round(target, constant, quadratic, challenge);
-        mask_sumcheck.bind(challenge);
+        if let Some(sumcheck) = mask_sumcheck.as_mut() {
+            sumcheck.bind(challenge);
+        }
         if round + 1 < folding {
             (main_constant, main_quadratic) = fused_fold_and_round(&mut main_form, &mut main, challenge);
             (aux_constant, aux_quadratic) = fused_fold_and_round(&mut aux_form, &mut aux, challenge);
         } else {
-            let main_scale = scale_final_main.then_some(batching);
+            let main_scale = (scale_final_main && batching != F::ONE).then_some(batching);
+            let aux_scale = (batching != F::ONE).then_some(batching);
             fold_pair(&mut main_form, &mut main, challenge, main_scale);
-            fold_pair(&mut aux_form, &mut aux, challenge, Some(batching));
+            fold_pair(&mut aux_form, &mut aux, challenge, aux_scale);
         }
         challenges.push(challenge);
     }
 
-    let folded_claim =
-        FoldedClaim { main: main_form, aux: aux_form, mask: mask::linear_form(&challenges), target };
-    let folded_row =
-        Row { main, aux, mask: mask.fold(&challenges), seed: fold_rows(&seeds, &eq_table(&challenges)) };
+    let folded_claim = FoldedClaim {
+        main: main_form,
+        aux: aux_form,
+        mask: mask.as_ref().map(|_| mask::linear_form(&challenges)),
+        target,
+    };
+    let folded_row = Row {
+        main,
+        aux,
+        mask: mask.as_ref().map(|mask| mask.fold(&challenges)),
+        seed: fold_rows(&seeds, &eq_table(&challenges)),
+    };
     let deferred_scale = if scale_final_main { F::ONE } else { batching };
     (folded_claim, deferred_scale, folded_row, challenges)
 }
@@ -342,10 +383,11 @@ pub fn prove<F: Field, H: Hasher>(
     transcript: &mut ProverTranscript<H>,
     claim: ProverClaim<F>,
     message: Message<F>,
+    folding: usize,
     pow_bits: u32,
 ) -> (ProverFoldedClaim<F>, Row<F>, Vec<F>) {
     let (folded_claim, _, folded_row, challenges) =
-        prove_inner(transcript, claim, message, pow_bits, None, true);
+        prove_inner(transcript, claim, message, folding, pow_bits, None, true);
     (folded_claim, folded_row, challenges)
 }
 
@@ -364,8 +406,9 @@ pub fn verify<F: Field, H: Hasher>(
     claim: VerifierClaim<F>,
     folding: usize,
     pow_bits: u32,
+    variant: Variant,
 ) -> Result<(VerifierFoldedClaim<F>, Vec<F>)> {
-    let (folded, challenges, _) = verify_with_batching(transcript, claim, folding, pow_bits)?;
+    let (folded, challenges, _) = verify_with_batching(transcript, claim, folding, pow_bits, variant)?;
     Ok((folded, challenges))
 }
 
@@ -374,11 +417,18 @@ pub(crate) fn verify_with_batching<F: Field, H: Hasher>(
     claim: VerifierClaim<F>,
     folding: usize,
     pow_bits: u32,
+    variant: Variant,
 ) -> Result<(VerifierFoldedClaim<F>, Vec<F>, F)> {
+    assert!(folding >= 1);
     let Claim { mut main, aux, target } = claim;
-    let mask_sum: F = transcript.read_field()?;
-    let batching = transcript.challenge_field();
-    let mut target = mask_sum + target * batching;
+    let zero_knowledge = variant.is_zero_knowledge();
+    let (batching, mut target) = if zero_knowledge {
+        let mask_sum: F = transcript.read_field()?;
+        let batching = transcript.challenge_field();
+        (batching, mask_sum + target * batching)
+    } else {
+        (F::ONE, target)
+    };
     let mut challenges = Vec::with_capacity(folding);
     for _ in 0..folding {
         let (constant, quadratic) = read_field_pair::<F, H>(transcript)?;
@@ -392,11 +442,14 @@ pub(crate) fn verify_with_batching<F: Field, H: Hasher>(
         Vec::new()
     } else {
         let mut weights = eq_table(&challenges);
-        for weight in &mut weights {
-            *weight *= batching;
+        if zero_knowledge {
+            for weight in &mut weights {
+                *weight *= batching;
+            }
         }
         fold_rows(&aux, &weights)
     };
     assert_eq!(challenges.len(), folding);
-    Ok((FoldedClaim { main, aux, mask: mask::linear_form(&challenges), target }, challenges, batching))
+    let mask = zero_knowledge.then(|| mask::linear_form(&challenges));
+    Ok((FoldedClaim { main, aux, mask, target }, challenges, batching))
 }

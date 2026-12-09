@@ -86,28 +86,43 @@ impl CodeSwitch<'_> {
         oracle: &Oracle<F>,
         rng: &mut Rng,
     ) -> (OpenedSwitch<F>, Witness<F>) {
-        let pad = rng.fields(self.source.pad_len);
-        let carried_len = row.aux.len() + row.mask.len() + row.seed.len();
-        let mut next_aux = Vec::with_capacity(carried_len + pad.len());
-        next_aux.extend_from_slice(&row.aux);
-        next_aux.extend_from_slice(&row.mask);
-        next_aux.extend_from_slice(&row.seed);
-        next_aux.extend_from_slice(&pad);
-        assert_eq!(next_aux.len(), carried_len + self.source.pad_len);
+        let zero_knowledge = self.source.is_zero_knowledge();
+        assert_eq!(zero_knowledge, self.next.is_zero_knowledge());
         assert!(self.source.main_len.is_power_of_two());
+        let (next_aux, carried_len) = if zero_knowledge {
+            let mask = row.mask.as_ref().expect("zero-knowledge row carries a mask");
+            let pad = rng.fields(self.source.pad_len);
+            let carried_len = row.aux.len() + mask.len() + row.seed.len();
+            let mut next_aux = Vec::with_capacity(carried_len + pad.len());
+            next_aux.extend_from_slice(&row.aux);
+            next_aux.extend_from_slice(mask);
+            next_aux.extend_from_slice(&row.seed);
+            next_aux.extend_from_slice(&pad);
+            assert_eq!(next_aux.len(), carried_len + self.source.pad_len);
+            (next_aux, carried_len)
+        } else {
+            assert!(self.source.pad_len == 0 && self.next.aux_len == 0);
+            assert!(row.aux.is_empty() && row.mask.is_none() && row.seed.is_empty());
+            (Vec::new(), 0)
+        };
         let message = Message::new(self.next, row.main, next_aux, rng);
         let witness = Witness::commit::<H>(self.next, message, self.next_is_last, rng);
         transcript.send_digest(&witness.oracle.root());
 
         transcript.prove_work(self.ood_pow_bits);
         let ood_point = transcript.challenge_field();
-        let pad_coefficients = transcript.challenge_nonzero_vector(self.source.pad_len);
-        let main_eval = evaluate(&witness.message.main, ood_point);
-        let carried_eval = F::eval_horner_slice(&witness.message.aux[..carried_len], ood_point);
-        let pad_eval = inner_product(&pad_coefficients, &witness.message.aux[carried_len..]);
-        let ood_answer = main_eval
-            + square_pow2(ood_point, self.source.main_len.trailing_zeros()) * carried_eval
-            + pad_eval;
+        let (pad_coefficients, ood_answer) = if zero_knowledge {
+            let pad_coefficients = transcript.challenge_nonzero_vector(self.source.pad_len);
+            let main_eval = evaluate(&witness.message.main, ood_point);
+            let carried_eval = F::eval_horner_slice(&witness.message.aux[..carried_len], ood_point);
+            let pad_eval = inner_product(&pad_coefficients, &witness.message.aux[carried_len..]);
+            let ood_answer = main_eval
+                + square_pow2(ood_point, self.source.main_len.trailing_zeros()) * carried_eval
+                + pad_eval;
+            (pad_coefficients, ood_answer)
+        } else {
+            (Vec::new(), evaluate(&witness.message.main, ood_point))
+        };
         transcript.send_field(ood_answer);
 
         transcript.prove_work(self.query_pow_bits);
@@ -141,11 +156,17 @@ impl CodeSwitch<'_> {
         root: &Digest,
         fold_challenges: &[F],
     ) -> Result<(VerifierClaim<F>, Digest)> {
+        let zero_knowledge = self.source.is_zero_knowledge();
+        assert_eq!(zero_knowledge, self.next.is_zero_knowledge());
         let next_root = transcript.read_digest()?;
 
         transcript.check_work(self.ood_pow_bits)?;
         let ood_point = transcript.challenge_field();
-        let pad_coefficients = transcript.challenge_nonzero_vector(self.source.pad_len);
+        let pad_coefficients = if zero_knowledge {
+            transcript.challenge_nonzero_vector(self.source.pad_len)
+        } else {
+            Vec::new()
+        };
         let ood_answer: F = transcript.read_field()?;
 
         transcript.check_work(self.query_pow_bits)?;
@@ -164,16 +185,45 @@ impl CodeSwitch<'_> {
         Ok((self.next_claim(claim, &challenges, ood_answer, &opening, fold_challenges), next_root))
     }
 
-    fn build_aux_and_rows<F: RsField>(
+    fn build_baseline_rows<F: RsField>(
         &self,
-        aux_form: &[F],
-        mask_form: &[F; MASK_LEN],
         mut target: F,
         opened: (&SwitchChallenges<F>, F, &Opening<F>),
         fold_challenges: &[F],
     ) -> ClaimParts<F> {
         let (challenges, ood_answer, opening) = opened;
+        assert!(!self.source.is_zero_knowledge() && !self.next.is_zero_knowledge());
+        assert!(self.next.aux_len == 0 && challenges.pad_coefficients.is_empty());
+        let ood_coeff = challenges.batching;
+        let queries = merged_queries(&challenges.positions, ood_coeff, opening);
+        let mut main_rows = Vec::with_capacity(1 + queries.len());
+        main_rows.push((PowerRow { scale: ood_coeff, base: challenges.ood_point }, None));
+        target += ood_coeff * ood_answer;
+        let weights = eq_table(fold_challenges);
+        for (position, coefficient, column) in queries {
+            main_rows.push((PowerRow { scale: coefficient, base: F::point(position) }, Some(position)));
+            target += coefficient * F::inner_product_slice(column, &weights);
+        }
+        assert!(!main_rows.is_empty());
+        ClaimParts { aux: Vec::new(), main_rows, target }
+    }
+
+    fn build_aux_and_rows<F: RsField>(
+        &self,
+        aux_form: &[F],
+        mask_form: Option<&[F; MASK_LEN]>,
+        mut target: F,
+        opened: (&SwitchChallenges<F>, F, &Opening<F>),
+        fold_challenges: &[F],
+    ) -> ClaimParts<F> {
         let source = self.source;
+        assert_eq!(source.is_zero_knowledge(), self.next.is_zero_knowledge());
+        assert_eq!(mask_form.is_some(), source.is_zero_knowledge());
+        let Some(mask_form) = mask_form else {
+            assert!(aux_form.is_empty());
+            return self.build_baseline_rows(target, opened, fold_challenges);
+        };
+        let (challenges, ood_answer, opening) = opened;
         assert_eq!(source.mask_len, MASK_LEN);
         assert!(source.main_len.is_power_of_two());
         let mask_at = source.aux_len;
@@ -224,7 +274,7 @@ impl CodeSwitch<'_> {
         let FoldedClaim { mut main, aux: aux_form, mask: mask_form, target } = claim;
         let parts = self.build_aux_and_rows(
             &aux_form,
-            &mask_form,
+            mask_form.as_ref(),
             target,
             (challenges, ood_answer, opening),
             fold_challenges,
@@ -243,7 +293,7 @@ impl CodeSwitch<'_> {
         assert_eq!(claim.eq.len(), next_main.len());
         let parts = self.build_aux_and_rows(
             &[],
-            &claim.mask,
+            claim.mask.as_ref(),
             claim.target,
             (&opened.challenges, opened.ood_answer, &opened.opening),
             fold_challenges,
@@ -266,7 +316,7 @@ impl CodeSwitch<'_> {
         assert_eq!(main.len(), next_main.len());
         let parts = self.build_aux_and_rows(
             &aux_form,
-            &mask_form,
+            mask_form.as_ref(),
             target,
             (&opened.challenges, opened.ood_answer, &opened.opening),
             fold_challenges,

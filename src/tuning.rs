@@ -323,6 +323,16 @@ fn exchanges(count: usize) -> Vec<Vec<isize>> {
 
 impl Parameters {
     pub fn standard(num_variables: usize, security_bits: u32, field: FieldSize) -> Result<Self> {
+        Self::standard_for(num_variables, security_bits, Variant::ZeroKnowledge, field)
+    }
+
+    pub fn standard_for(
+        num_variables: usize,
+        security_bits: u32,
+        variant: Variant,
+        field: FieldSize,
+    ) -> Result<Self> {
+        assert!(field.bits > 0 && field.bytes > 0);
         if !(1..=STANDARD_MAX_NUM_VARIABLES).contains(&num_variables) {
             return Err(Error::InvalidParameters(
                 "standard parameters exist for 1 to 33 variables: choose a schedule for more".into(),
@@ -352,9 +362,9 @@ impl Parameters {
             base_case_pow_bits: 0,
             johnson_slack: 0.02,
         };
-        let variant = Variant::ZeroKnowledge;
         assign_pow_bits_and_slack(&mut parameters, variant, field, STANDARD_MAX_POW_BITS)?;
         optimize_queries(&mut parameters, variant, field)?;
+        assert_eq!(parameters.num_variables, num_variables);
         Ok(parameters)
     }
 }

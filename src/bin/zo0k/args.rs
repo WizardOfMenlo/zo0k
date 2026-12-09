@@ -113,6 +113,7 @@ const BENCH: &[Spec] = &[
     )
     .with_default("3"),
     Spec::new("out", "OUT", Kind::Path, "Save the statement and the last proof to this new directory"),
+    Spec::new("no-zk", "", Kind::Flag, "Run the protocol without zero knowledge"),
 ];
 
 const VERIFIER: &[Spec] =
@@ -128,6 +129,7 @@ const R1CS_INSTANCE: &[Spec] = &[
         "Composed round-by-round security target, in bits",
     )
     .with_default("100"),
+    Spec::new("no-zk", "", Kind::Flag, "Run the R1CS reduction and opening without zero knowledge"),
 ];
 
 const R1CS_BENCH: &[Spec] = &[
@@ -142,8 +144,19 @@ const R1CS_VERIFY: &[Spec] =
 
 const R1CS_CONFLICTS: &[(&str, &str)] = &[("params", "security")];
 
-const ANALYZE: &[Spec] =
-    &[Spec::new("baseline", "", Kind::Flag, "Analyze the protocol without zero knowledge instead")];
+const ANALYZE: &[Spec] = &[
+    Spec::new("baseline", "", Kind::Flag, "Analyze the protocol without zero knowledge instead"),
+    Spec::new("no-zk", "", Kind::Flag, "Analyze the protocol without zero knowledge instead"),
+];
+
+const ANALYZE_CONFLICTS: &[(&str, &str)] = &[
+    ("params", "paper"),
+    ("params", "num-variables"),
+    ("paper", "num-variables"),
+    ("params", "security"),
+    ("paper", "security"),
+    ("baseline", "no-zk"),
+];
 
 const PAPER: &[Spec] = &[
     Spec::new(
@@ -206,7 +219,10 @@ const SEARCH: &[Spec] = &[
     )
     .with_default("0.0002"),
     Spec::new("baseline", "", Kind::Flag, "Search for the protocol without zero knowledge"),
+    Spec::new("no-zk", "", Kind::Flag, "Search for the protocol without zero knowledge"),
 ];
+
+const SEARCH_CONFLICTS: &[(&str, &str)] = &[("baseline", "no-zk")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -268,7 +284,7 @@ pub const COMMANDS: &[CommandSpec] = &[
                 the soundness error is above the target",
         options: &[SOURCE, ANALYZE],
         positional: None,
-        conflicts: SOURCE_CONFLICTS,
+        conflicts: ANALYZE_CONFLICTS,
     },
     CommandSpec {
         command: Command::Paper,
@@ -285,7 +301,7 @@ pub const COMMANDS: &[CommandSpec] = &[
                 its parameters",
         options: &[SEARCH],
         positional: None,
-        conflicts: &[],
+        conflicts: SEARCH_CONFLICTS,
     },
 ];
 

@@ -62,8 +62,13 @@ pub struct Protocol<F, H> {
 
 impl<F: RsField, H: Hasher> Protocol<F, H> {
     pub fn new(parameters: Parameters) -> Result<Self> {
-        let layout = Layout::new(&parameters, Variant::ZeroKnowledge)?;
+        Self::with_variant(parameters, Variant::ZeroKnowledge)
+    }
+
+    pub fn with_variant(parameters: Parameters, variant: Variant) -> Result<Self> {
+        let layout = Layout::new(&parameters, variant)?;
         soundness::analyze(&layout, &parameters, F::BITS)?;
+        assert_eq!(layout.variant, variant);
         Ok(Self { parameters, layout, types: PhantomData })
     }
 
@@ -75,8 +80,16 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         &self.layout
     }
 
+    pub fn variant(&self) -> Variant {
+        self.layout.variant
+    }
+
     fn statement(&self, commitment: &Commitment, point: &[F], value: F) -> Vec<u8> {
-        let mut bytes = [F::NAME.as_bytes(), b"/", H::NAME.as_bytes(), b"/"].concat();
+        let suffix: &[u8] = match self.variant() {
+            Variant::ZeroKnowledge => b"/",
+            Variant::Baseline => b"/baseline/",
+        };
+        let mut bytes = [F::NAME.as_bytes(), b"/", H::NAME.as_bytes(), suffix].concat();
         bytes.extend(self.parameters.to_bytes());
         bytes.extend(commitment.0);
         assert!(F::BYTES <= 32);
@@ -104,27 +117,38 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         mut transcript: ProverTranscript<H>,
         folded_claim: &claim::EqFoldedClaim<F>,
         row: &witness::Row<F>,
-        mask: &witness::Row<F>,
+        mask: Option<&witness::Row<F>>,
         oracle: &oracle::Oracle<F>,
         spent_main: Vec<F>,
     ) -> Proof {
         let first = &self.layout.stages[0];
         assert_eq!(self.layout.stages.len(), 1);
         assert_eq!(row.main.len(), first.main_len);
-        let mask_eval = folded_claim.scale * folded_claim.eq.inner_product(&mask.main)
-            + polynomial::inner_product(&folded_claim.mask, &mask.mask);
+        assert_eq!(mask.is_some(), self.variant().is_zero_knowledge());
+        let mask_eval = mask.map(|mask| {
+            let claim_mask = folded_claim.mask.as_ref().expect("zero-knowledge claim carries a mask");
+            let row_mask = mask.mask.as_ref().expect("zero-knowledge mask carries a mask");
+            folded_claim.scale * folded_claim.eq.inner_product(&mask.main)
+                + polynomial::inner_product(claim_mask, row_mask)
+        });
         let (_, proof) = parallel::join(
             || drop(spent_main),
             || {
-                base_case::prove_with_mask_eval(
-                    &mut transcript,
-                    &self.parameters,
-                    first,
-                    mask_eval,
-                    row,
-                    mask,
-                    oracle,
-                );
+                match (mask, mask_eval) {
+                    (Some(mask), Some(mask_eval)) => base_case::prove_with_mask_eval(
+                        &mut transcript,
+                        &self.parameters,
+                        first,
+                        mask_eval,
+                        row,
+                        mask,
+                        oracle,
+                    ),
+                    (None, None) => {
+                        base_case::prove_baseline(&mut transcript, &self.parameters, first, row, oracle)
+                    }
+                    _ => unreachable!("mask and mask_eval match"),
+                }
                 Proof(transcript.finish())
             },
         );
@@ -163,11 +187,18 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
             row_dots,
             value,
             message,
+            first.folding,
             sumcheck_pow_bits,
         );
         let Some(next) = stages.get(1) else {
-            let mask = base_case_mask.expect("the last oracle carries the mask of the base case");
-            let proof = self.prove_single_stage(transcript, &folded_claim, &row, &mask, &oracle, spent_main);
+            let proof = self.prove_single_stage(
+                transcript,
+                &folded_claim,
+                &row,
+                base_case_mask.as_ref(),
+                &oracle,
+                spent_main,
+            );
             return Ok((value, proof));
         };
         let switch = CodeSwitch {
@@ -214,6 +245,50 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         Ok(self.prove_remaining(transcript, claim, round0, witness, 0, rng))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prove_final_stage(
+        &self,
+        mut transcript: ProverTranscript<H>,
+        stage: &parameters::Stage,
+        folded_claim: claim::ProverFoldedClaim<F>,
+        main_scale: F,
+        row: &witness::Row<F>,
+        base_case_mask: Option<&witness::Row<F>>,
+        oracle: &oracle::Oracle<F>,
+    ) -> Proof {
+        assert_eq!(base_case_mask.is_some(), self.variant().is_zero_knowledge());
+        assert_eq!(row.main.len(), stage.main_len);
+        let mask_eval = base_case_mask.map(|mask| {
+            let claim_mask = folded_claim.mask.as_ref().expect("zero-knowledge claim carries a mask");
+            let row_mask = mask.mask.as_ref().expect("zero-knowledge mask carries a mask");
+            main_scale * polynomial::inner_product(&folded_claim.main, &mask.main)
+                + polynomial::inner_product(&folded_claim.aux, &mask.aux)
+                + polynomial::inner_product(claim_mask, row_mask)
+        });
+        let (_, proof) = parallel::join(
+            || drop(folded_claim),
+            || {
+                match (base_case_mask, mask_eval) {
+                    (Some(mask), Some(mask_eval)) => base_case::prove_with_mask_eval(
+                        &mut transcript,
+                        &self.parameters,
+                        stage,
+                        mask_eval,
+                        row,
+                        mask,
+                        oracle,
+                    ),
+                    (None, None) => {
+                        base_case::prove_baseline(&mut transcript, &self.parameters, stage, row, oracle)
+                    }
+                    _ => unreachable!("mask and mask_eval match"),
+                }
+                Proof(transcript.finish())
+            },
+        );
+        proof
+    }
+
     fn prove_remaining(
         &self,
         mut transcript: ProverTranscript<H>,
@@ -230,29 +305,25 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         let stage = &stages[stage_index];
         let Witness { message, oracle, base_case_mask } = witness;
         let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = parameters.stages[stage_index];
-        let (folded_claim, main_scale, row, challenges) =
-            sumcheck::prove_inner(&mut transcript, claim, message, sumcheck_pow_bits, Some(round0), false);
+        let (folded_claim, main_scale, row, challenges) = sumcheck::prove_inner(
+            &mut transcript,
+            claim,
+            message,
+            stage.folding,
+            sumcheck_pow_bits,
+            Some(round0),
+            false,
+        );
         let Some(next) = stages.get(stage_index + 1) else {
-            let mask = base_case_mask.expect("the last oracle carries the mask of the base case");
-            let mask_eval = main_scale * polynomial::inner_product(&folded_claim.main, &mask.main)
-                + polynomial::inner_product(&folded_claim.aux, &mask.aux)
-                + polynomial::inner_product(&folded_claim.mask, &mask.mask);
-            let (_, proof) = parallel::join(
-                || drop(folded_claim),
-                || {
-                    base_case::prove_with_mask_eval(
-                        &mut transcript,
-                        parameters,
-                        stage,
-                        mask_eval,
-                        &row,
-                        &mask,
-                        &oracle,
-                    );
-                    Proof(transcript.finish())
-                },
+            return self.prove_final_stage(
+                transcript,
+                stage,
+                folded_claim,
+                main_scale,
+                &row,
+                base_case_mask.as_ref(),
+                &oracle,
             );
-            return proof;
         };
         let next_is_last = stage_index + 2 == stages.len();
         let query_pow_bits = parameters.pow_bits;
@@ -319,8 +390,13 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         let mut scale = F::ONE;
         for (index, stage) in stages.iter().enumerate() {
             let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = parameters.stages[index];
-            let (folded_claim, challenges, batching) =
-                sumcheck::verify_with_batching(&mut transcript, claim, stage.folding, sumcheck_pow_bits)?;
+            let (folded_claim, challenges, batching) = sumcheck::verify_with_batching(
+                &mut transcript,
+                claim,
+                stage.folding,
+                sumcheck_pow_bits,
+                self.variant(),
+            )?;
             if defer_initial_form {
                 folding_challenges.extend_from_slice(&challenges);
                 scale *= batching;

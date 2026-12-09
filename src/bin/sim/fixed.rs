@@ -338,6 +338,15 @@ pub fn standard_parameters() -> Result<(), String> {
         ensure(folded <= num_variables, || format!("standard {num_variables} folds {folded}"))?;
         let baseline = optimize_queries(&mut parameters, Variant::Baseline, FIELD).is_ok();
         ensure(baseline == (num_variables > 1), || format!("baseline queries for {num_variables}"))?;
+        let std_base = Parameters::standard_for(num_variables, 100, Variant::Baseline, FIELD);
+        ensure(std_base.is_ok() == (num_variables > 1), || format!("standard baseline for {num_variables}"))?;
+        if let Ok(base_params) = std_base {
+            let base_analysis = Analysis::new(&base_params, Variant::Baseline, FIELD).map_err(error)?;
+            ensure(
+                base_analysis.soundness.total_bits >= 100.0 && base_params.base_case_pow_bits == 0,
+                || format!("standard baseline {num_variables} misses 100 bits"),
+            )?;
+        }
     }
     for invalid in [0, STANDARD_MAX_NUM_VARIABLES + 1, 41, usize::MAX] {
         ensure(Parameters::standard(invalid, 100, FIELD).is_err(), || format!("standard {invalid} exists"))?;
@@ -359,6 +368,19 @@ pub fn standard_parameters() -> Result<(), String> {
         ensure(parameters.stages.iter().all(|stage| stage.sumcheck_pow_bits > 0), || {
             "standard sumcheck grinding".into()
         })?;
+        let std_base = Parameters::standard_for(num_variables, 100, Variant::Baseline, field);
+        ensure(std_base.is_ok() == (num_variables > 1), || {
+            format!("small standard baseline {num_variables}")
+        })?;
+        if let Ok(base_params) = std_base {
+            let base_analysis = Analysis::new(&base_params, Variant::Baseline, field).map_err(error)?;
+            ensure(
+                base_analysis.soundness.total_bits >= 100.0
+                    && base_params.pow_bits == 0
+                    && base_params.base_case_pow_bits == 0,
+                || format!("small standard baseline {num_variables} target"),
+            )?;
+        }
     }
     let parameters = Parameters::standard(12, 100, FIELD).map_err(error)?;
     ensure(Analysis::new(&parameters, Variant::ZeroKnowledge, field).is_err(), || {

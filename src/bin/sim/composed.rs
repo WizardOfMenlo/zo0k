@@ -2,7 +2,7 @@ use zo0k::claim::ProverClaim;
 use zo0k::code_switch::CodeSwitch;
 use zo0k::hash::DIGEST_BYTES;
 use zo0k::oracle::Oracle;
-use zo0k::parameters::{Layout, Parameters, Stage, StageParameters};
+use zo0k::parameters::{Layout, Parameters, Stage, StageParameters, Variant};
 use zo0k::polynomial::inner_product;
 use zo0k::transcript::{Challenges, ProverTranscript, VerifierTranscript};
 use zo0k::witness::{Message, Row};
@@ -12,11 +12,16 @@ use crate::primitives::missing_siblings;
 
 pub fn statement<F: Field, H: Hasher>(
     parameters: &Parameters,
+    variant: Variant,
     commitment: &Commitment,
     point: &[F],
     value: F,
 ) -> Vec<u8> {
-    let mut bytes = [F::NAME.as_bytes(), b"/", H::NAME.as_bytes(), b"/"].concat();
+    let suffix: &[u8] = match variant {
+        Variant::ZeroKnowledge => b"/",
+        Variant::Baseline => b"/baseline/",
+    };
+    let mut bytes = [F::NAME.as_bytes(), b"/", H::NAME.as_bytes(), suffix].concat();
     bytes.extend(parameters.to_bytes());
     bytes.extend(commitment.0);
     let mut encoding = vec![0u8; F::BYTES];
@@ -46,9 +51,10 @@ fn commit_stage<F: RsField, H: Hasher>(
     is_last: bool,
     rng: &mut Rng,
 ) -> StageWitness<F> {
-    let mask = is_last.then(|| Row::sample(stage, rng));
+    let has_mask = is_last && stage.is_zero_knowledge();
+    let mask = has_mask.then(|| Row::sample(stage, rng));
     let rows = message.encode(stage, mask.as_ref());
-    assert_eq!(rows.len(), stage.rows() + usize::from(is_last));
+    assert_eq!(rows.len(), stage.rows() + usize::from(has_mask));
     let witness = StageWitness { oracle: Oracle::commit::<H>(rows), message, mask };
     assert_eq!(witness.oracle.shape().1, stage.domain_size);
     witness
@@ -73,14 +79,14 @@ pub fn compose<F: RsField, H: Hasher>(
     claim.target = inner_product(&claim.main, &witness.message.main) + error;
     let value = claim.target;
     let mut transcript =
-        ProverTranscript::<H>::new(&statement::<F, H>(parameters, &commitment, point, value));
+        ProverTranscript::<H>::new(&statement::<F, H>(parameters, layout.variant, &commitment, point, value));
     for (index, stage) in stages.iter().enumerate() {
         let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = parameters.stages[index];
         let StageWitness { message, oracle, mask } = witness;
-        let (folded, row, challenges) = sumcheck::prove(&mut transcript, claim, message, sumcheck_pow_bits);
+        let (folded, row, challenges) =
+            sumcheck::prove(&mut transcript, claim, message, stage.folding, sumcheck_pow_bits);
         let Some(next) = stages.get(index + 1) else {
-            let mask = mask.expect("the last oracle carries a mask");
-            base_case::prove(&mut transcript, parameters, stage, &folded, &row, &mask, &oracle);
+            base_case::prove(&mut transcript, parameters, stage, &folded, &row, mask.as_ref(), &oracle);
             break;
         };
         let next_is_last = index + 2 == stages.len();
@@ -91,7 +97,8 @@ pub fn compose<F: RsField, H: Hasher>(
             ood_pow_bits,
             query_pow_bits: parameters.pow_bits,
         };
-        let carried = [&row.aux[..], &row.mask, &row.seed].concat();
+        let mask_slice: &[F] = row.mask.as_ref().map_or(&[], <[F; 2]>::as_slice);
+        let carried = [&row.aux[..], mask_slice, &row.seed].concat();
         let main = row.main.clone();
         let seed = seeds.1[index];
         let (next_claim, _) =
@@ -140,10 +147,13 @@ pub fn frame<F: RsField, H: Hasher>(
     let mut transcript = VerifierTranscript::<H>::new(statement, proof);
     let mut framing = Framing { opening_bytes: 0, positions: Vec::new() };
     let count = layout.stages.len();
+    let zero_knowledge = layout.variant.is_zero_knowledge();
     for (index, stage) in layout.stages.iter().enumerate() {
         let given = &parameters.stages[index];
-        transcript.read_field::<F>()?;
-        let _: F = transcript.challenge_field();
+        if zero_knowledge {
+            transcript.read_field::<F>()?;
+            let _: F = transcript.challenge_field();
+        }
         for _ in 0..stage.folding {
             transcript.read_fields::<F>(2)?;
             transcript.check_work(given.sumcheck_pow_bits)?;
@@ -153,7 +163,9 @@ pub fn frame<F: RsField, H: Hasher>(
             transcript.read_digest()?;
             transcript.check_work(given.ood_pow_bits)?;
             let _: F = transcript.challenge_field();
-            let _: Vec<F> = transcript.challenge_nonzero_vector(stage.pad_len);
+            if zero_knowledge {
+                let _: Vec<F> = transcript.challenge_nonzero_vector(stage.pad_len);
+            }
             transcript.read_field::<F>()?;
             transcript.check_work(parameters.pow_bits)?;
             let positions = transcript.challenge_positions(stage.domain_size, stage.queries);
@@ -161,9 +173,11 @@ pub fn frame<F: RsField, H: Hasher>(
             read_opening::<H, F>(&mut transcript, stage, positions, &mut framing)?;
             continue;
         }
-        transcript.read_field::<F>()?;
-        transcript.check_work(parameters.base_case_pow_bits)?;
-        let _: F = transcript.challenge_field();
+        if zero_knowledge {
+            transcript.read_field::<F>()?;
+            transcript.check_work(parameters.base_case_pow_bits)?;
+            let _: F = transcript.challenge_field();
+        }
         transcript.read_fields::<F>(stage.dimension())?;
         transcript.check_work(parameters.pow_bits)?;
         let positions = transcript.challenge_positions(stage.domain_size, stage.queries);

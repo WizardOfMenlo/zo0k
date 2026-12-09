@@ -24,6 +24,7 @@ not constant time, and the encoding of its proofs can change between versions.
 cargo build --release --bins && target/release/sim    # the deterministic simulator alone
 cargo run --release -- bench --num-variables 20        # standard parameters
 cargo run --release -- bench --paper polylog-20        # a row of the paper's tables
+cargo run --release -- bench --paper polylog-20 --no-zk # non-ZK baseline comparison
 cargo run --release -- bench --num-variables 20 --field gf2_128
 cargo run --release -- analyze --paper polylog-20      # layout, errors, sizes
 cargo run --release -- search --num-variables 20       # find a schedule
@@ -38,7 +39,13 @@ command takes `--field gf2_256|gf2_128` and `--hash blake3|keccak256`, and
 `bench`, `verify`, `r1cs-bench`, or `r1cs-verify` to run verification on the
 calling thread, without changing SIMD, prover threading, or the proof format.
 For example, `zo0k --threads 8 bench --paper polylog-20 --serial-verifier`
-reports `threads: 8` and `verifier_threads: 1`. Library users can wrap a
+reports `threads: 8` and `verifier_threads: 1`. Pass `--no-zk` to `bench`,
+`r1cs-bench`, `r1cs-verify`, `analyze`, or `search` to run the non-ZK baseline
+protocol (`Variant::Baseline`) without row seeds, sumcheck masks, code-switch
+auxiliary/pad blocks, base-case masks, or R1CS reduction masks; `verify` reads
+the variant from `statement.json`. Library users can construct the baseline
+protocol with `Protocol::with_variant(parameters, Variant::Baseline)` and
+`Parameters::standard_for(..., Variant::Baseline, ...)`, and wrap a
 synchronous verification in `zo0k::parallel::with_single_thread`; the limit
 applies only to that call on the current thread. Run `zo0k help` for all options.
 
@@ -347,10 +354,12 @@ proof-of-work nonces) and *argument size* (the compiled proof). The argument
 size depends on the sampled queries, so the tables report its expectation,
 which `costs` computes in closed form.
 
-The comparison without zero knowledge is a model, `Variant::Baseline`: the
-same protocol without seeds, masks, auxiliary blocks, pads, the mask sum and
-batching challenge of every sumcheck, and the mask of the base case. It has
-the same accounting, and no prover or verifier.
+The comparison without zero knowledge is `Variant::Baseline`: the same protocol
+without seeds, masks, auxiliary blocks, pads, the mask sum and batching
+challenge of every sumcheck, the mask of the base case, and (for R1CS) the
+inner/outer reduction masks. It has the same accounting as well as a prover and
+verifier, selected via `Protocol::with_variant(parameters, Variant::Baseline)`
+or `--no-zk` on the CLI.
 
 ## License
 

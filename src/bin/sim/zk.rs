@@ -26,7 +26,7 @@ fn symbol_of_seed<F: RsField>(stage: &Stage, position: usize) -> Vec<F> {
             let mut row = Row {
                 main: vec![F::ZERO; stage.main_len],
                 aux: vec![F::ZERO; stage.aux_len],
-                mask: [F::ZERO; 2],
+                mask: Some([F::ZERO; 2]),
                 seed: vec![F::ZERO; stage.seed_len],
             };
             row.seed[coordinate] = F::ONE;

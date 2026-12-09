@@ -23,11 +23,14 @@ const SWEEP_VERIFICATIONS_MAX: usize = 120;
 const ADVERSARIAL_TRIALS: usize = 24;
 const SLACKS: [f64; 5] = [0.0002, 0.005, 0.02, 0.05, 0.1];
 
-fn candidate(prng: &mut Prng, attempt: usize) -> Parameters {
-    let num_variables = if prng.chance(75) { prng.range(3, 10) } else { prng.range(1, NUM_VARIABLES_MAX) };
-    let count = prng.range(1, num_variables.min(STAGES_MAX));
+fn candidate(prng: &mut Prng, attempt: usize, variant: Variant) -> Parameters {
+    let min_variables = if variant.is_zero_knowledge() { 1 } else { 2 };
+    let num_variables =
+        if prng.chance(75) { prng.range(3, 10) } else { prng.range(min_variables, NUM_VARIABLES_MAX) };
+    let max_folded = if variant.is_zero_knowledge() { num_variables } else { num_variables - 1 };
+    let count = prng.range(1, max_folded.min(STAGES_MAX));
     let mut foldings = vec![1usize; count];
-    for _ in 0..prng.range(0, num_variables - count) {
+    for _ in 0..prng.range(0, max_folded - count) {
         let index = prng.below(count);
         if foldings[index] < FOLDING_MAX {
             foldings[index] += 1;
@@ -45,7 +48,7 @@ fn candidate(prng: &mut Prng, attempt: usize) -> Parameters {
         stages.push(StageParameters::new(folding, domain_size, 0));
     }
     let johnson_slack = prng.pick(&SLACKS);
-    assert!(foldings.iter().sum::<usize>() <= num_variables);
+    assert!(foldings.iter().sum::<usize>() <= max_folded);
     Parameters { num_variables, stages, security_bits, pow_bits, base_case_pow_bits: 0, johnson_slack }
 }
 
@@ -65,13 +68,17 @@ fn add_grinding(prng: &mut Prng, parameters: &mut Parameters) {
 }
 
 pub fn generate(prng: &mut Prng, field: FieldSize) -> Result<Parameters, String> {
+    generate_for(prng, field, Variant::ZeroKnowledge)
+}
+
+pub fn generate_for(prng: &mut Prng, field: FieldSize, variant: Variant) -> Result<Parameters, String> {
     let mut last = String::new();
     for attempt in 0..GENERATE_ATTEMPTS {
-        let mut parameters = candidate(prng, attempt);
-        match optimize_queries(&mut parameters, Variant::ZeroKnowledge, field) {
+        let mut parameters = candidate(prng, attempt, variant);
+        match optimize_queries(&mut parameters, variant, field) {
             Ok(_) => {
                 add_grinding(prng, &mut parameters);
-                let analysis = Analysis::new(&parameters, Variant::ZeroKnowledge, field);
+                let analysis = Analysis::new(&parameters, variant, field);
                 ensure(analysis.is_ok(), || format!("grinding breaks admissible parameters {parameters:?}"))?;
                 return Ok(parameters);
             }
@@ -206,7 +213,8 @@ fn proof_size<F: RsField, H: Hasher>(
     instance: &Instance<F>,
 ) -> Result<(), String> {
     let (parameters, layout) = (protocol.parameters(), protocol.layout());
-    let bytes = statement::<F, H>(parameters, &instance.commitment, &instance.point, instance.value);
+    let variant = protocol.variant();
+    let bytes = statement::<F, H>(parameters, variant, &instance.commitment, &instance.point, instance.value);
     let framing = frame::<F, H>(parameters, layout, &bytes, &instance.proof.0)
         .map_err(|e| format!("the proof does not parse: {e}"))?;
     let costs = Costs::new(layout, parameters, F::BYTES);
@@ -216,7 +224,7 @@ fn proof_size<F: RsField, H: Hasher>(
     ensure(actual == predicted, || {
         format!("the proof has {actual} bytes, the cost model predicts {predicted}")
     })?;
-    let analysis = Analysis::new(parameters, Variant::ZeroKnowledge, F::SIZE).map_err(|e| e.to_string())?;
+    let analysis = Analysis::new(parameters, variant, F::SIZE).map_err(|e| e.to_string())?;
     ensure(analysis.costs.iop_bytes == costs.iop_bytes, || "the analysis has other costs".into())?;
     let columns: usize = layout.stages.iter().map(|stage| stage.rows()).sum();
     ensure(actual >= F::BYTES * (layout.message_len() + columns), || {
@@ -241,8 +249,13 @@ fn reproducible<F: RsField, H: Hasher>(
     other_seed[0] ^= 1;
     let other = prove(protocol, input.table.clone(), &input.point, other_seed).map_err(|e| e.to_string())?;
     ensure(other.value == instance.value, || "another seed gives another value".into())?;
-    ensure(other.commitment != instance.commitment, || "the commitment is not randomized".into())?;
-    ensure(other.proof != instance.proof, || "the proof is not randomized".into())?;
+    if protocol.variant().is_zero_knowledge() {
+        ensure(other.commitment != instance.commitment, || "the commitment is not randomized".into())?;
+        ensure(other.proof != instance.proof, || "the proof is not randomized".into())?;
+    } else {
+        ensure(other.commitment == instance.commitment, || "baseline commitment depends on rng".into())?;
+        ensure(other.proof == instance.proof, || "baseline proof depends on rng".into())?;
+    }
     verify(protocol, &other).map_err(|e| format!("a proof with another seed fails: {e}"))
 }
 
@@ -266,7 +279,11 @@ fn reproducible_across_threads<F: RsField, H: Hasher>(
     })
 }
 
-fn new_agrees_with_analysis<F: RsField, H: Hasher>(prng: &mut Prng, base: &Parameters) -> Result<(), String> {
+fn new_agrees_with_analysis<F: RsField, H: Hasher>(
+    prng: &mut Prng,
+    base: &Parameters,
+    variant: Variant,
+) -> Result<(), String> {
     for _ in 0..4 {
         let mut parameters = base.clone();
         let stage = prng.below(parameters.stages.len());
@@ -275,12 +292,12 @@ fn new_agrees_with_analysis<F: RsField, H: Hasher>(prng: &mut Prng, base: &Param
         if prng.chance(30) {
             parameters.security_bits += prng.range(1, 8) as u32;
         }
-        let analysis = Analysis::new(&parameters, Variant::ZeroKnowledge, F::SIZE);
-        let created = Protocol::<F, H>::new(parameters.clone());
+        let analysis = Analysis::new(&parameters, variant, F::SIZE);
+        let created = Protocol::<F, H>::with_variant(parameters.clone(), variant);
         let agree = created.is_ok() == analysis.is_ok();
         ensure(agree, || {
             format!(
-                "Protocol::new is {} but the analysis is {} for {parameters:?}",
+                "Protocol::with_variant({variant:?}) is {} but the analysis is {} for {parameters:?}",
                 created.is_ok(),
                 analysis.is_ok()
             )
@@ -348,7 +365,7 @@ fn rejects_other_parameters<F: RsField, H: Hasher>(
             continue;
         }
         edit(&mut changed);
-        let Ok(other) = Protocol::<F, H>::new(changed) else {
+        let Ok(other) = Protocol::<F, H>::with_variant(changed, protocol.variant()) else {
             continue;
         };
         rejected(&other, instance).map_err(|e| format!("parameter edit {index}: {e}"))?;
@@ -359,39 +376,57 @@ fn rejects_other_parameters<F: RsField, H: Hasher>(
 
 fn verify_under<F: RsField, G: Hasher>(
     parameters: &Parameters,
+    variant: Variant,
     instance: &Instance<F>,
 ) -> Option<zo0k::Result<()>> {
-    let protocol = Protocol::<F, G>::new(parameters.clone()).ok()?;
+    let protocol = Protocol::<F, G>::with_variant(parameters.clone(), variant).ok()?;
     Some(verify(&protocol, instance))
 }
 
 fn verify_over<F: RsField, G: RsField, H: Hasher>(
     parameters: &Parameters,
+    variant: Variant,
     instance: &Instance<F>,
 ) -> Option<zo0k::Result<()>> {
-    let protocol = Protocol::<G, H>::new(parameters.clone()).ok()?;
+    let protocol = Protocol::<G, H>::with_variant(parameters.clone(), variant).ok()?;
     let point: Vec<G> = instance.point.iter().map(|&z| convert(z)).collect();
     Some(protocol.verify(&instance.commitment, &point, convert(instance.value), &instance.proof))
 }
 
 fn rejects_other_types<F: RsField, H: Hasher>(
     protocol: &Protocol<F, H>,
+    input: &Input<F>,
     instance: &Instance<F>,
 ) -> Result<(), String> {
     let parameters = protocol.parameters();
+    let variant = protocol.variant();
     let other_hash = if H::NAME == Blake3::NAME {
-        verify_under::<F, Keccak256>(parameters, instance)
+        verify_under::<F, Keccak256>(parameters, variant, instance)
     } else {
-        verify_under::<F, Blake3>(parameters, instance)
+        verify_under::<F, Blake3>(parameters, variant, instance)
     };
     let hash_rejects = matches!(other_hash, Some(Err(Error::InvalidProof(_))));
     ensure(hash_rejects, || format!("under another hash function: {other_hash:?}"))?;
     let other_field = if F::BYTES == 32 {
-        verify_over::<F, Gf2_128, H>(parameters, instance)
+        verify_over::<F, Gf2_128, H>(parameters, variant, instance)
     } else {
-        verify_over::<F, Gf2_256, H>(parameters, instance)
+        verify_over::<F, Gf2_256, H>(parameters, variant, instance)
     };
-    ensure(!matches!(other_field, Some(Ok(()))), || "the proof verifies over another field".into())
+    ensure(!matches!(other_field, Some(Ok(()))), || "the proof verifies over another field".into())?;
+    let other_variant = match variant {
+        Variant::ZeroKnowledge => Variant::Baseline,
+        Variant::Baseline => Variant::ZeroKnowledge,
+    };
+    if let Ok(other) = Protocol::<F, H>::with_variant(parameters.clone(), other_variant) {
+        rejected(&other, instance).map_err(|e| format!("under {other_variant:?}: {e}"))?;
+        let mut rng = Rng::from_seed([0x5a; 32]);
+        let (commitment, foreign) = other.commit(input.table.clone(), &mut rng).map_err(|e| e.to_string())?;
+        let proved = protocol.prove(&commitment, foreign, &input.point, &mut rng);
+        ensure(matches!(proved, Err(Error::InvalidInput(_))), || {
+            format!("a {other_variant:?} witness is accepted by {variant:?}")
+        })?;
+    }
+    Ok(())
 }
 
 fn sweep_positions(prng: &mut Prng, len: usize) -> Vec<usize> {
@@ -511,13 +546,16 @@ fn invalid_inputs<F: RsField, H: Hasher>(
         })?;
     }
     drop(witness);
-    let (_, foreign) = protocol.commit(input.table.clone(), &mut rng).map_err(|e| e.to_string())?;
+    let mut other_table = input.table.clone();
+    other_table[0] += F::ONE;
+    let (_, foreign) = protocol.commit(other_table, &mut rng).map_err(|e| e.to_string())?;
     let proved = protocol.prove(&commitment, foreign, &input.point, &mut rng);
     ensure(matches!(proved, Err(Error::InvalidInput(_))), || {
         "a witness of another commitment is accepted".into()
     })?;
-    for other in foreign_parameters::<F>(protocol.parameters()) {
-        let Ok(other) = Protocol::<F, H>::new(other) else {
+    let variant = protocol.variant();
+    for other in foreign_parameters::<F>(protocol.parameters(), variant) {
+        let Ok(other) = Protocol::<F, H>::with_variant(other, variant) else {
             continue;
         };
         let (_, foreign) = other.commit(input.table.clone(), &mut rng).map_err(|e| e.to_string())?;
@@ -529,20 +567,21 @@ fn invalid_inputs<F: RsField, H: Hasher>(
     Ok(())
 }
 
-fn foreign_parameters<F: Field>(parameters: &Parameters) -> Vec<Parameters> {
+fn foreign_parameters<F: Field>(parameters: &Parameters, variant: Variant) -> Vec<Parameters> {
     let mut longer = parameters.clone();
     longer.stages[0].domain_size += 1;
     let mut others = vec![longer];
     let n = parameters.num_variables;
     let first = parameters.stages[0].folding;
     let folding = if first > 1 { first - 1 } else { first + 1 };
-    if folding <= n {
+    let max_fold = if variant.is_zero_knowledge() { n } else { n.saturating_sub(1) };
+    if folding <= max_fold {
         let main_len = 1usize << (n - folding);
         let domain_size = 8 * (main_len + 2 * parameters.security_bits as usize + 64);
         let mut single =
             Parameters { stages: vec![StageParameters::new(folding, domain_size, 0)], ..parameters.clone() };
         single.base_case_pow_bits = 0;
-        if optimize_queries(&mut single, Variant::ZeroKnowledge, F::SIZE).is_ok() {
+        if optimize_queries(&mut single, variant, F::SIZE).is_ok() {
             others.push(single);
         }
     }
@@ -698,14 +737,20 @@ fn cheap_enough(protocol_parameters: &Parameters, layout: &Layout) -> bool {
     grinding && protocol_parameters.num_variables <= 14 && layout.oracle_len() <= 1 << 17
 }
 
-fn adversarial_parameters<F: RsField, H: Hasher>(prng: &mut Prng, base: &Parameters) -> Result<(), String> {
+fn adversarial_parameters<F: RsField, H: Hasher>(
+    prng: &mut Prng,
+    base: &Parameters,
+    variant: Variant,
+) -> Result<(), String> {
     for trial in 0..ADVERSARIAL_TRIALS {
         let parameters = if trial % 2 == 0 { wild_parameters(prng) } else { mutate(prng, base) };
-        let outcome = guarded(|| Ok(Protocol::<F, H>::new(parameters.clone())));
+        let outcome = guarded(|| Ok(Protocol::<F, H>::with_variant(parameters.clone(), variant)));
         let protocol = match outcome {
-            Err(panic) => return Err(format!("Protocol::new panics on {parameters:?}: {panic}")),
+            Err(panic) => return Err(format!("Protocol::with_variant panics on {parameters:?}: {panic}")),
             Ok(Err(Error::InvalidParameters(_))) => None,
-            Ok(Err(other)) => return Err(format!("Protocol::new fails with {other} on {parameters:?}")),
+            Ok(Err(other)) => {
+                return Err(format!("Protocol::with_variant fails with {other} on {parameters:?}"));
+            }
             Ok(Ok(protocol)) => Some(protocol),
         };
         guarded(|| analyses_never_panic(&parameters, F::SIZE))
@@ -722,11 +767,11 @@ fn adversarial_parameters<F: RsField, H: Hasher>(prng: &mut Prng, base: &Paramet
     Ok(())
 }
 
-fn run<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx) -> Result<(), Failure> {
-    let parameters = ctx.check("generate_parameters", |prng| generate(prng, F::SIZE))?;
-    ctx.note(|| format!("protocol over {} with {}: {parameters:?}", F::NAME, H::NAME));
+fn run<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx, variant: Variant) -> Result<(), Failure> {
+    let parameters = ctx.check("generate_parameters", |prng| generate_for(prng, F::SIZE, variant))?;
+    ctx.note(|| format!("{variant:?} protocol over {} with {}: {parameters:?}", F::NAME, H::NAME));
     let protocol = ctx.check("protocol_accepts_admissible_parameters", |_| {
-        Protocol::<F, H>::new(parameters.clone()).map_err(|e| e.to_string())
+        Protocol::<F, H>::with_variant(parameters.clone(), variant).map_err(|e| e.to_string())
     })?;
     let input = ctx.check("generate_input", |prng| Ok(random_input::<F>(prng, parameters.num_variables)))?;
     ctx.note(|| format!("table {} and point {}", input.kinds.0, input.kinds.1));
@@ -740,29 +785,30 @@ fn run<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx) -> Result<(), Failure
         reproducible_across_threads(prng, &protocol, &input, seed, &instance)
     })?;
     ctx.check("protocol_new_agrees_with_analysis", |prng| {
-        new_agrees_with_analysis::<F, H>(prng, &parameters)
+        new_agrees_with_analysis::<F, H>(prng, &parameters, variant)
     })?;
     ctx.check("rejects_wrong_value_point_commitment", |prng| {
         rejects_wrong_statement(prng, &protocol, &instance)
     })?;
     ctx.check("rejects_other_parameters", |_| rejects_other_parameters(&protocol, &instance))?;
-    ctx.check("rejects_other_hash_and_field", |_| rejects_other_types(&protocol, &instance))?;
+    ctx.check("rejects_other_hash_and_field", |_| rejects_other_types(&protocol, &input, &instance))?;
     ctx.check("rejects_tampered_proofs", |prng| rejects_tampering(prng, &protocol, &instance))?;
     ctx.check("rejects_truncated_and_extended_proofs", |prng| rejects_resizing(prng, &protocol, &instance))?;
     ctx.check("rejects_foreign_proofs", |prng| rejects_foreign_proofs(prng, &protocol, &input, &instance))?;
     ctx.check("invalid_inputs_are_errors", |prng| invalid_inputs(prng, &protocol, &input))?;
     ctx.check("composed_prover_and_false_claims", |prng| composed_prover(prng, &protocol, &input))?;
     ctx.check("adversarial_parameters_never_panic", |prng| {
-        adversarial_parameters::<F, H>(prng, &parameters)
+        adversarial_parameters::<F, H>(prng, &parameters, variant)
     })?;
     Ok(())
 }
 
 pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
+    let variant = if ctx.prng.chance(50) { Variant::ZeroKnowledge } else { Variant::Baseline };
     match ctx.prng.below(4) {
-        0 => run::<Gf2_256, Blake3>(ctx),
-        1 => run::<Gf2_128, Blake3>(ctx),
-        2 => run::<Gf2_256, Keccak256>(ctx),
-        _ => run::<Gf2_128, Keccak256>(ctx),
+        0 => run::<Gf2_256, Blake3>(ctx, variant),
+        1 => run::<Gf2_128, Blake3>(ctx, variant),
+        2 => run::<Gf2_256, Keccak256>(ctx, variant),
+        _ => run::<Gf2_128, Keccak256>(ctx, variant),
     }
 }

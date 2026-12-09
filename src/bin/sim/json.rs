@@ -195,6 +195,13 @@ impl Json {
             other => Err(format!("{} is not an array: {other:?}", path.join("."))),
         }
     }
+
+    pub fn text(&self, path: &[&str]) -> Result<&str, String> {
+        match self.path(path) {
+            Some(Json::Text(text)) => Ok(text),
+            other => Err(format!("{} is not a string: {other:?}", path.join("."))),
+        }
+    }
 }
 
 pub fn self_test() -> Result<(), String> {
@@ -202,7 +209,7 @@ pub fn self_test() -> Result<(), String> {
     let checks = [
         document.number(&["a", "1"])? == 25.0,
         document.len(&["a"])? == 3,
-        document.path(&["a", "2", "b"]) == Some(&Json::Text("x\"y".into())),
+        document.text(&["a", "2", "b"])? == "x\"y",
         document.number(&["e"])? == -3.0,
         document.path(&["c"]) == Some(&Json::Bool(true)),
         parse("{").is_err() && parse("[1,]").is_err() && parse("{} x").is_err(),

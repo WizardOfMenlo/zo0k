@@ -20,9 +20,11 @@ use zo0k::{
 };
 
 const DEGREE: usize = 6;
+const BASELINE_DEGREE: usize = 4;
 const OUTER_POWERS: usize = DEGREE - 1;
 const MATRIX_COUNT: usize = 3;
 const PROTOCOL_LABEL: &[u8] = b"zo0k/r1cs/degree-6/v2";
+const BASELINE_PROTOCOL_LABEL: &[u8] = b"zo0k/r1cs/baseline/degree-4/v1";
 
 struct SampledR1cs<F> {
     rows: usize,
@@ -153,12 +155,18 @@ fn sample_r1cs<F: Field>(prng: &mut Prng) -> Result<SampledR1cs<F>, String> {
     Ok(SampledR1cs { rows, public, witness, a, b, c, instance, equivalent })
 }
 
-fn generate_r1cs_parameters<F: RsField>(prng: &mut Prng, num_variables: usize) -> Result<Parameters, String> {
-    assert!(num_variables >= 4);
-    let count = prng.range(1, num_variables.min(3));
+fn generate_r1cs_parameters<F: RsField>(
+    prng: &mut Prng,
+    num_variables: usize,
+    variant: Variant,
+) -> Result<Parameters, String> {
+    let min_vars = if variant.is_zero_knowledge() { 4 } else { 2 };
+    assert!(num_variables >= min_vars);
+    let max_folded = if variant.is_zero_knowledge() { num_variables } else { num_variables - 1 };
+    let count = prng.range(1, max_folded.min(3));
     let full_fold = prng.chance(25);
     let mut foldings = vec![1usize; count];
-    let budget = if full_fold { num_variables - count } else { prng.range(0, num_variables - count) };
+    let budget = if full_fold { max_folded - count } else { prng.range(0, max_folded - count) };
     for _ in 0..budget {
         let idx = prng.below(count);
         if foldings[idx] < 5 {
@@ -183,7 +191,7 @@ fn generate_r1cs_parameters<F: RsField>(prng: &mut Prng, num_variables: usize) -
         base_case_pow_bits: 0,
         johnson_slack: prng.pick(&[0.0002, 0.005, 0.02, 0.05]),
     };
-    optimize_queries(&mut parameters, Variant::ZeroKnowledge, F::SIZE).map_err(|e| e.to_string())?;
+    optimize_queries(&mut parameters, variant, F::SIZE).map_err(|e| e.to_string())?;
     parameters.security_bits = security_bits;
     if prng.chance(40) {
         for (index, stage) in parameters.stages.iter_mut().enumerate() {
@@ -446,8 +454,10 @@ pub fn zero_knowledge_masks() -> Result<(), String> {
 enum CheatMode<F> {
     Honest,
     UnsatisfyingWitness { flip_row: usize },
+    ForgedSumcheck { delta: F },
     WrongValue { delta: F },
-    WrongCommittedTable { delta: F },
+    ConsistentWrongValue { delta: F },
+    WrongCommittedTable { index: usize, delta: F },
 }
 
 fn commit_stage<F: RsField, H: Hasher>(
@@ -456,11 +466,39 @@ fn commit_stage<F: RsField, H: Hasher>(
     is_last: bool,
     rng: &mut Rng,
 ) -> (Message<F>, Oracle<F>, Option<Row<F>>) {
-    let mask = is_last.then(|| Row::sample(stage, rng));
+    let has_mask = is_last && stage.is_zero_knowledge();
+    let mask = has_mask.then(|| Row::sample(stage, rng));
     let rows = message.encode(stage, mask.as_ref());
-    assert_eq!(rows.len(), stage.rows() + usize::from(is_last));
+    assert_eq!(rows.len(), stage.rows() + usize::from(has_mask));
     let oracle = Oracle::commit::<H>(rows);
     (message, oracle, mask)
+}
+
+fn interpolate_degree_3<F: Field>(
+    xs: &[F; BASELINE_DEGREE],
+    ys: &[F; BASELINE_DEGREE],
+) -> [F; BASELINE_DEGREE] {
+    let mut coeffs = [F::ZERO; BASELINE_DEGREE];
+    for i in 0..BASELINE_DEGREE {
+        let mut basis = [F::ZERO; BASELINE_DEGREE];
+        basis[0] = F::ONE;
+        let mut denom = F::ONE;
+        for j in 0..BASELINE_DEGREE {
+            if i == j {
+                continue;
+            }
+            denom *= xs[i] - xs[j];
+            for k in (1..BASELINE_DEGREE).rev() {
+                basis[k] = basis[k - 1] - xs[j] * basis[k];
+            }
+            basis[0] = -xs[j] * basis[0];
+        }
+        let scale = ys[i] * denom.inverse();
+        for k in 0..BASELINE_DEGREE {
+            coeffs[k] += scale * basis[k];
+        }
+    }
+    coeffs
 }
 
 fn sample_non_boolean<F: Field>(transcript: &mut impl Challenges) -> F {
@@ -592,6 +630,90 @@ fn independent_linear_claim<F: Field>(
     ProverClaim { main: coeffs, aux: Vec::new(), target }
 }
 
+fn run_independent_baseline_reduction<F: Field, H: Hasher>(
+    transcript: &mut ProverTranscript<H>,
+    mut products: [Vec<F>; MATRIX_COUNT],
+    rounds: usize,
+    mode: CheatMode<F>,
+) -> IndependentReduction<F> {
+    let all_xs = distinct_points::<F>();
+    let xs: [F; BASELINE_DEGREE] = [all_xs[0], all_xs[1], all_xs[2], all_xs[3]];
+    let beta: Vec<F> = transcript.challenge_fields(rounds);
+    let mut equality = eq_table(&beta);
+    let mut alpha = Vec::with_capacity(rounds);
+    let mut target = F::ZERO;
+    for _ in 0..rounds {
+        let half = equality.len() / 2;
+        let ys = std::array::from_fn(|k| {
+            let t = xs[k];
+            let mut acc = F::ZERO;
+            for idx in 0..half {
+                let eval_lin = |v: &[F]| v[idx] + (v[idx + half] - v[idx]) * t;
+                acc += (eval_lin(&products[0]) * eval_lin(&products[1]) - eval_lin(&products[2]))
+                    * eval_lin(&equality);
+            }
+            acc
+        });
+        let mut poly = interpolate_degree_3(&xs, &ys);
+        if matches!(mode, CheatMode::UnsatisfyingWitness { .. }) {
+            let actual_sum = poly[0] + poly.iter().copied().sum::<F>();
+            poly[1] += target - actual_sum;
+        }
+        if let CheatMode::ForgedSumcheck { delta } = mode
+            && alpha.len() + 1 == rounds
+        {
+            poly[1] -= delta;
+            poly[2] += delta;
+        }
+        transcript.send_fields(&poly);
+        let point: F = transcript.challenge_field();
+        alpha.push(point);
+        target = poly.iter().rev().fold(F::ZERO, |v, &c| v * point + c);
+        for p in &mut products {
+            fold(p, point);
+        }
+        fold(&mut equality, point);
+    }
+    let mut values = std::array::from_fn(|k| products[k][0]);
+    match mode {
+        CheatMode::WrongValue { delta } => values[0] += delta,
+        CheatMode::ConsistentWrongValue { delta } => {
+            values[0] += delta;
+            values[2] += delta * values[1];
+        }
+        _ => {}
+    }
+    transcript.send_fields(&values);
+    let gamma: F = transcript.challenge_field();
+    let batching = [F::ONE, gamma, gamma * gamma, F::ZERO];
+    IndependentReduction { alpha, batching, values, mask_val: F::ZERO }
+}
+
+fn independent_baseline_linear_claim<F: Field>(
+    sampled: &SampledR1cs<F>,
+    red: &IndependentReduction<F>,
+    commitment_len: usize,
+) -> ProverClaim<F> {
+    let weights = eq_table(&red.alpha);
+    let mut coeffs = vec![F::ZERO; commitment_len];
+    let mut pub_prods = [F::ZERO; MATRIX_COUNT];
+    for (k, entries) in [&sampled.a, &sampled.b, &sampled.c].iter().enumerate() {
+        for entry in *entries {
+            let w = weights[entry.row] * entry.value;
+            if entry.column < sampled.public.len() {
+                pub_prods[k] += w * sampled.public[entry.column];
+            } else {
+                coeffs[entry.column - sampled.public.len()] += red.batching[k] * w;
+            }
+        }
+    }
+    let mut target = F::ZERO;
+    for k in 0..MATRIX_COUNT {
+        target += red.batching[k] * (red.values[k] - pub_prods[k]);
+    }
+    ProverClaim { main: coeffs, aux: Vec::new(), target }
+}
+
 fn independent_open_stages<F: RsField, H: Hasher>(
     protocol: &Protocol<F, H>,
     transcript: &mut ProverTranscript<H>,
@@ -605,10 +727,10 @@ fn independent_open_stages<F: RsField, H: Hasher>(
     assert_eq!(stages.len(), parameters.stages.len());
     for (index, stage) in stages.iter().enumerate() {
         let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = parameters.stages[index];
-        let (folded, row, challenges) = sumcheck::prove(transcript, claim, message, sumcheck_pow_bits);
+        let (folded, row, challenges) =
+            sumcheck::prove(transcript, claim, message, stage.folding, sumcheck_pow_bits);
         let Some(next) = stages.get(index + 1) else {
-            let mask = base_mask.expect("base case mask");
-            base_case::prove(transcript, parameters, stage, &folded, &row, &mask, &oracle);
+            base_case::prove(transcript, parameters, stage, &folded, &row, base_mask.as_ref(), &oracle);
             break;
         };
         let next_is_last = index + 2 == stages.len();
@@ -619,7 +741,8 @@ fn independent_open_stages<F: RsField, H: Hasher>(
             ood_pow_bits,
             query_pow_bits: parameters.pow_bits,
         };
-        let carried = [&row.aux[..], &row.mask, &row.seed].concat();
+        let mask_slice: &[F] = row.mask.as_ref().map_or(&[], <[F; 2]>::as_slice);
+        let carried = [&row.aux[..], mask_slice, &row.seed].concat();
         let main = row.main.clone();
         let switch_seed = [index as u8 + 1; 32];
         let (next_claim, _) =
@@ -630,6 +753,48 @@ fn independent_open_stages<F: RsField, H: Hasher>(
         (message, oracle, base_mask) = commit_stage::<F, H>(next, next_msg, next_is_last, &mut replay);
         claim = next_claim;
     }
+}
+
+fn independent_baseline_r1cs_prove<F: RsField, H: Hasher>(
+    sampled: &SampledR1cs<F>,
+    protocol: &Protocol<F, H>,
+    seed: [u8; 32],
+    mode: CheatMode<F>,
+) -> Proof {
+    let rounds = sampled.instance.rounds();
+    let half_len = 1usize << (rounds - 1);
+    let commitment_len = 1usize << sampled.instance.num_variables_for(Variant::Baseline);
+    let mut products = eval_dense_products(
+        2 * half_len,
+        &sampled.public,
+        &sampled.witness,
+        [&sampled.a, &sampled.b, &sampled.c],
+    );
+    if let CheatMode::UnsatisfyingWitness { flip_row } = mode {
+        products[2][flip_row] += F::ONE;
+    }
+    let mut table = vec![F::ZERO; commitment_len];
+    table[..sampled.witness.len()].copy_from_slice(&sampled.witness);
+    if let CheatMode::WrongCommittedTable { index, delta } = mode {
+        table[index] += delta;
+    }
+    let mut rng = Rng::from_seed(seed);
+    let stages = &protocol.layout().stages;
+    let (message, oracle, base_mask) = commit_stage::<F, H>(
+        &stages[0],
+        Message::new(&stages[0], table, Vec::new(), &mut rng),
+        stages.len() == 1,
+        &mut rng,
+    );
+    let digest = sampled.instance.digest::<H>();
+    let labels = [BASELINE_PROTOCOL_LABEL, b"/", F::NAME.as_bytes(), b"/", H::NAME.as_bytes(), b"/"].concat();
+    let stmt = [labels.as_slice(), &digest, &protocol.parameters().to_bytes()].concat();
+    let mut transcript = ProverTranscript::<H>::new(&stmt);
+    transcript.send_digest(&oracle.root());
+    let red = run_independent_baseline_reduction(&mut transcript, products, rounds, mode);
+    let claim = independent_baseline_linear_claim(sampled, &red, commitment_len);
+    independent_open_stages(protocol, &mut transcript, claim, message, oracle, base_mask);
+    Proof(transcript.finish())
 }
 
 fn independent_r1cs_prove<F: RsField, H: Hasher>(
@@ -661,8 +826,8 @@ fn independent_r1cs_prove<F: RsField, H: Hasher>(
         let start = half_len + MATRIX_COUNT + idx * OUTER_POWERS;
         table[start..start + OUTER_POWERS].copy_from_slice(mask);
     }
-    if let CheatMode::WrongCommittedTable { delta } = mode {
-        table[half_len] += delta;
+    if let CheatMode::WrongCommittedTable { index, delta } = mode {
+        table[index] += delta;
     }
     let stages = &protocol.layout().stages;
     let (message, oracle, base_mask) = commit_stage::<F, H>(
@@ -682,6 +847,22 @@ fn independent_r1cs_prove<F: RsField, H: Hasher>(
     Proof(transcript.finish())
 }
 
+fn active_witness_column<F: Field>(sampled: &SampledR1cs<F>) -> Option<usize> {
+    let public_len = sampled.public.len();
+    for entries in [&sampled.a, &sampled.b, &sampled.c] {
+        let mut sums: std::collections::BTreeMap<(usize, usize), F> = std::collections::BTreeMap::new();
+        for entry in entries {
+            if entry.column >= public_len {
+                *sums.entry((entry.row, entry.column - public_len)).or_insert(F::ZERO) += entry.value;
+            }
+        }
+        if let Some((&(_, column), _)) = sums.iter().find(|&(_, &value)| value != F::ZERO) {
+            return Some(column);
+        }
+    }
+    None
+}
+
 fn check_independent_and_cheating<F: RsField, H: Hasher>(
     prng: &mut Prng,
     sampled: &SampledR1cs<F>,
@@ -689,7 +870,14 @@ fn check_independent_and_cheating<F: RsField, H: Hasher>(
     seed: [u8; 32],
     library_proof: &Proof,
 ) -> Result<(), String> {
-    let honest = independent_r1cs_prove(sampled, protocol, seed, CheatMode::Honest);
+    let independent = |seed: [u8; 32], mode: CheatMode<F>| {
+        if protocol.variant().is_zero_knowledge() {
+            independent_r1cs_prove(sampled, protocol, seed, mode)
+        } else {
+            independent_baseline_r1cs_prove(sampled, protocol, seed, mode)
+        }
+    };
+    let honest = independent(seed, CheatMode::Honest);
     r1cs::verify(&sampled.instance, protocol, &honest)
         .map_err(|e| format!("independent honest R1CS prover rejected: {e}"))?;
     verify_split(&sampled.instance, protocol, &honest)
@@ -699,29 +887,32 @@ fn check_independent_and_cheating<F: RsField, H: Hasher>(
             "library R1CS prover differs from independent prover on single-stage".into()
         })?;
     }
-    let bad_witness = independent_r1cs_prove(
-        sampled,
-        protocol,
-        prng.seed_bytes(),
-        CheatMode::UnsatisfyingWitness { flip_row: 0 },
-    );
+    let bad_witness = independent(prng.seed_bytes(), CheatMode::UnsatisfyingWitness { flip_row: 0 });
     r1cs_rejected(&sampled.instance, protocol, &bad_witness)
         .map_err(|e| format!("unsatisfying witness cheat: {e}"))?;
-    let wrong_val = independent_r1cs_prove(
-        sampled,
-        protocol,
-        prng.seed_bytes(),
-        CheatMode::WrongValue { delta: nonzero(prng) },
-    );
+    let wrong_val = independent(prng.seed_bytes(), CheatMode::WrongValue { delta: nonzero(prng) });
     r1cs_rejected(&sampled.instance, protocol, &wrong_val).map_err(|e| format!("wrong value cheat: {e}"))?;
-    let wrong_table = independent_r1cs_prove(
-        sampled,
-        protocol,
-        prng.seed_bytes(),
-        CheatMode::WrongCommittedTable { delta: nonzero(prng) },
-    );
-    r1cs_rejected(&sampled.instance, protocol, &wrong_table)
-        .map_err(|e| format!("wrong committed table cheat: {e}"))
+    if !protocol.variant().is_zero_knowledge() {
+        let forged = independent(prng.seed_bytes(), CheatMode::ForgedSumcheck { delta: nonzero(prng) });
+        r1cs_rejected(&sampled.instance, protocol, &forged)
+            .map_err(|e| format!("forged sumcheck cheat: {e}"))?;
+        let consistent =
+            independent(prng.seed_bytes(), CheatMode::ConsistentWrongValue { delta: nonzero(prng) });
+        r1cs_rejected(&sampled.instance, protocol, &consistent)
+            .map_err(|e| format!("consistent wrong value cheat: {e}"))?;
+    }
+    let tamper_index = if protocol.variant().is_zero_knowledge() {
+        Some(1usize << (sampled.instance.rounds() - 1))
+    } else {
+        active_witness_column(sampled)
+    };
+    if let Some(index) = tamper_index {
+        let wrong_table =
+            independent(prng.seed_bytes(), CheatMode::WrongCommittedTable { index, delta: nonzero(prng) });
+        r1cs_rejected(&sampled.instance, protocol, &wrong_table)
+            .map_err(|e| format!("wrong committed table cheat: {e}"))?;
+    }
+    Ok(())
 }
 
 fn check_tampering_and_binding<F: RsField, H: Hasher>(
@@ -730,8 +921,12 @@ fn check_tampering_and_binding<F: RsField, H: Hasher>(
     protocol: &Protocol<F, H>,
     proof: &Proof,
 ) -> Result<(), String> {
+    let variant = protocol.variant();
     let len = proof.0.len();
-    let prefix_len = (32 + (1 + DEGREE * sampled.instance.rounds() + MATRIX_COUNT) * F::BYTES).min(len);
+    let degree = if variant.is_zero_knowledge() { DEGREE } else { BASELINE_DEGREE };
+    let sum_field = usize::from(variant.is_zero_knowledge());
+    let prefix_len =
+        (32 + (sum_field + degree * sampled.instance.rounds() + MATRIX_COUNT) * F::BYTES).min(len);
     let mut altered = proof.clone();
     for pos in [0, 16, 32, prefix_len.saturating_sub(1), len - 1] {
         altered.0[pos] ^= 1 << (pos % 8);
@@ -771,14 +966,14 @@ fn check_tampering_and_binding<F: RsField, H: Hasher>(
     }
     let mut changed = protocol.parameters().clone();
     changed.pow_bits += 1;
-    if let Ok(other) = Protocol::<F, H>::new(changed) {
+    if let Ok(other) = Protocol::<F, H>::with_variant(changed, variant) {
         r1cs_rejected(&sampled.instance, &other, proof).map_err(|e| format!("changed pow_bits: {e}"))?;
     }
     if H::NAME == Blake3::NAME {
-        if let Ok(other) = Protocol::<F, Keccak256>::new(protocol.parameters().clone()) {
+        if let Ok(other) = Protocol::<F, Keccak256>::with_variant(protocol.parameters().clone(), variant) {
             r1cs_rejected(&sampled.instance, &other, proof).map_err(|e| format!("other hash: {e}"))?;
         }
-    } else if let Ok(other) = Protocol::<F, Blake3>::new(protocol.parameters().clone()) {
+    } else if let Ok(other) = Protocol::<F, Blake3>::with_variant(protocol.parameters().clone(), variant) {
         r1cs_rejected(&sampled.instance, &other, proof).map_err(|e| format!("other hash: {e}"))?;
     }
     Ok(())
@@ -819,12 +1014,14 @@ fn check_deferred_guards<F: RsField, H: Hasher>(
     r1cs::finish_verify(q1, eval1_again).map_err(|e| e.to_string())
 }
 
-fn run_seed<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx) -> Result<(), Failure> {
+fn run_seed<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx, variant: Variant) -> Result<(), Failure> {
     let sampled = ctx.check("r1cs_sample_instance", sample_r1cs::<F>)?;
-    let n = sampled.instance.num_variables();
-    let params = ctx.check("r1cs_generate_parameters", |prng| generate_r1cs_parameters::<F>(prng, n))?;
-    let protocol =
-        ctx.check("r1cs_protocol_new", |_| Protocol::<F, H>::new(params.clone()).map_err(|e| e.to_string()))?;
+    let n = sampled.instance.num_variables_for(variant);
+    let params =
+        ctx.check("r1cs_generate_parameters", |prng| generate_r1cs_parameters::<F>(prng, n, variant))?;
+    let protocol = ctx.check("r1cs_protocol_new", |_| {
+        Protocol::<F, H>::with_variant(params.clone(), variant).map_err(|e| e.to_string())
+    })?;
     let seed = ctx.prng.seed_bytes();
     let proof = ctx.check("r1cs_completeness", |_| {
         let proof = r1cs::prove(&sampled.instance, &protocol, &sampled.witness, &mut Rng::from_seed(seed))
@@ -854,7 +1051,11 @@ fn run_seed<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx) -> Result<(), Fa
         let other =
             r1cs::prove(&sampled.instance, &protocol, &sampled.witness, &mut Rng::from_seed(other_seed))
                 .map_err(|e| e.to_string())?;
-        ensure(other != proof, || "different seeds give identical R1CS proofs".into())?;
+        if variant.is_zero_knowledge() {
+            ensure(other != proof, || "different seeds give identical R1CS proofs".into())?;
+        } else {
+            ensure(other == proof, || "baseline R1CS proof depends on rng".into())?;
+        }
         r1cs::verify(&sampled.instance, &protocol, &other).map_err(|e| e.to_string())
     })?;
     ctx.check("r1cs_independent_and_cheating_prover", |prng| {
@@ -868,11 +1069,12 @@ fn run_seed<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx) -> Result<(), Fa
 }
 
 pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
+    let variant = if ctx.prng.chance(50) { Variant::ZeroKnowledge } else { Variant::Baseline };
     match ctx.prng.below(4) {
-        0 => run_seed::<Gf2_256, Blake3>(ctx),
-        1 => run_seed::<Gf2_128, Blake3>(ctx),
-        2 => run_seed::<Gf2_256, Keccak256>(ctx),
-        _ => run_seed::<Gf2_128, Keccak256>(ctx),
+        0 => run_seed::<Gf2_256, Blake3>(ctx, variant),
+        1 => run_seed::<Gf2_128, Blake3>(ctx, variant),
+        2 => run_seed::<Gf2_256, Keccak256>(ctx, variant),
+        _ => run_seed::<Gf2_128, Keccak256>(ctx, variant),
     }
 }
 
@@ -895,7 +1097,7 @@ impl Hasher for CustomHasher {
     }
 }
 
-fn check_large_instance_and_threads() -> Result<(), String> {
+fn check_large_instance_and_threads(variant: Variant) -> Result<(), String> {
     let mut prng = Prng::new(0x5eed_9102);
     let rows = 4100;
     let public_len = 3;
@@ -927,9 +1129,9 @@ fn check_large_instance_and_threads() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     assert!(instance.rounds() >= 13);
-    let params =
-        Parameters::standard(instance.num_variables(), 26, Gf2_128::SIZE).map_err(|e| e.to_string())?;
-    let protocol = Protocol::<Gf2_128, Blake3>::new(params).map_err(|e| e.to_string())?;
+    let params = Parameters::standard_for(instance.num_variables_for(variant), 26, variant, Gf2_128::SIZE)
+        .map_err(|e| e.to_string())?;
+    let protocol = Protocol::<Gf2_128, Blake3>::with_variant(params, variant).map_err(|e| e.to_string())?;
     let seed = [42u8; 32];
     let proof =
         r1cs::prove(&instance, &protocol, &witness, &mut Rng::from_seed(seed)).map_err(|e| e.to_string())?;
@@ -1080,7 +1282,57 @@ pub fn edge_cases_and_invalid_inputs() -> Result<(), String> {
     check_empty_and_full_fold_shapes()?;
     check_invalid_r1cs_inputs()?;
     check_custom_hash_and_soundness_gate()?;
-    check_large_instance_and_threads()
+    check_large_instance_and_threads(Variant::ZeroKnowledge)
+}
+
+pub fn baseline_sparse_r1cs() -> Result<(), String> {
+    for (rows, public, witness) in [
+        (0, Vec::new(), Vec::new()),
+        (1, vec![Gf2_256::ONE], Vec::new()),
+        (1, Vec::new(), vec![Gf2_256::ONE]),
+    ] {
+        let cols = public.len() + witness.len();
+        let empty = || SparseMatrix::new(rows, cols, Vec::new()).map_err(|e| e.to_string());
+        let instance =
+            R1cs::new(public, witness.len(), empty()?, empty()?, empty()?).map_err(|e| e.to_string())?;
+        let n = instance.num_variables_for(Variant::Baseline);
+        let params = Parameters {
+            num_variables: n,
+            stages: vec![StageParameters::new(n - 1, 2048, 80)],
+            security_bits: 24,
+            pow_bits: 0,
+            base_case_pow_bits: 0,
+            johnson_slack: 0.0002,
+        };
+        let protocol = Protocol::<Gf2_256, Blake3>::with_variant(params, Variant::Baseline)
+            .map_err(|e| e.to_string())?;
+        let proof = r1cs::prove(&instance, &protocol, &witness, &mut Rng::from_seed([9; 32]))
+            .map_err(|e| e.to_string())?;
+        r1cs::verify(&instance, &protocol, &proof).map_err(|e| e.to_string())?;
+        verify_split(&instance, &protocol, &proof).map_err(|e| e.to_string())?;
+    }
+    let system = sparse_instance::<Gf2_256>(false).map_err(|e| e.to_string())?;
+    let zk_vars = system.num_variables_for(Variant::ZeroKnowledge);
+    let base_vars = system.num_variables_for(Variant::Baseline);
+    ensure(base_vars < zk_vars, || format!("baseline vars {base_vars} not less than zk {zk_vars}"))?;
+    let zk_params = Parameters::standard(zk_vars, 25, Gf2_256::SIZE).map_err(|e| e.to_string())?;
+    let base_params = Parameters::standard_for(base_vars, 25, Variant::Baseline, Gf2_256::SIZE)
+        .map_err(|e| e.to_string())?;
+    let zk_proto = Protocol::<Gf2_256, Blake3>::new(zk_params).map_err(|e| e.to_string())?;
+    let base_proto = Protocol::<Gf2_256, Blake3>::with_variant(base_params, Variant::Baseline)
+        .map_err(|e| e.to_string())?;
+    let witness = [Gf2_256::ONE, Gf2_256::ONE];
+    let zk_proof =
+        r1cs::prove(&system, &zk_proto, &witness, &mut Rng::from_seed([1; 32])).map_err(|e| e.to_string())?;
+    let base_proof = r1cs::prove(&system, &base_proto, &witness, &mut Rng::from_seed([1; 32]))
+        .map_err(|e| e.to_string())?;
+    let base_proof_2 = r1cs::prove(&system, &base_proto, &witness, &mut Rng::from_seed([2; 32]))
+        .map_err(|e| e.to_string())?;
+    ensure(base_proof == base_proof_2, || "baseline R1CS proof is not deterministic".into())?;
+    ensure(base_proof.0.len() < zk_proof.0.len(), || "baseline R1CS proof is not smaller than zk".into())?;
+    r1cs_rejected(&system, &base_proto, &zk_proof).map_err(|e| format!("zk proof under baseline: {e}"))?;
+    r1cs_rejected(&system, &zk_proto, &base_proof).map_err(|e| format!("baseline proof under zk: {e}"))?;
+    check_large_instance_and_threads(Variant::Baseline)
 }
 
 pub fn multi_stage_sparse_r1cs() -> Result<(), String> {

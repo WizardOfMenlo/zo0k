@@ -158,6 +158,12 @@ impl<F: Field> Opening<F> {
         Ok(Self { positions, columns })
     }
 
+    pub fn entries(&self) -> (&[usize], &[Vec<F>]) {
+        assert_eq!(self.positions.len(), self.columns.len());
+        assert!(self.positions.windows(2).all(|pair| pair[0] < pair[1]));
+        (&self.positions, &self.columns)
+    }
+
     pub fn columns<'a>(&'a self, positions: &'a [usize]) -> impl Iterator<Item = &'a [F]> {
         positions.iter().map(|position| {
             let index = self.positions.binary_search(position).expect("the position was opened");

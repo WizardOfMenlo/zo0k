@@ -30,7 +30,7 @@ pub struct Claim<F, M> {
 pub struct FoldedClaim<F, M> {
     pub main: M,
     pub aux: Vec<F>,
-    pub mask: [F; MASK_LEN],
+    pub mask: Option<[F; MASK_LEN]>,
     pub target: F,
 }
 
@@ -42,9 +42,13 @@ pub type VerifierFoldedClaim<F> = FoldedClaim<F, LinearForm<F>>;
 
 impl<F: Field> ProverFoldedClaim<F> {
     pub fn evaluate(&self, row: &Row<F>) -> F {
-        inner_product(&self.main, &row.main)
-            + inner_product(&self.aux, &row.aux)
-            + inner_product(&self.mask, &row.mask)
+        assert_eq!(self.mask.is_some(), row.mask.is_some());
+        let mask_dot = match (&self.mask, &row.mask) {
+            (Some(a), Some(b)) => inner_product(a, b),
+            (None, None) => F::ZERO,
+            _ => unreachable!("folded claim and row masks match"),
+        };
+        inner_product(&self.main, &row.main) + inner_product(&self.aux, &row.aux) + mask_dot
     }
 }
 
@@ -119,7 +123,7 @@ impl<F: Field> EqFactor<F> {
 pub(crate) struct EqFoldedClaim<F> {
     pub eq: EqFactor<F>,
     pub scale: F,
-    pub mask: [F; MASK_LEN],
+    pub mask: Option<[F; MASK_LEN]>,
     pub target: F,
 }
 

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 use zo0k::json::{self, FromJson, ToJson, Unknown, Value, object, required};
 use zo0k::r1cs::{self, R1cs, SparseEntry, SparseMatrix};
-use zo0k::{Hasher, Parameters, Proof, Protocol, Rng, RsField};
+use zo0k::{Hasher, Parameters, Proof, Protocol, Rng, RsField, Variant};
 
 const INSTANCE_FIELDS: [&str; 6] = ["rows", "witness_len", "public", "A", "B", "C"];
 
@@ -78,21 +78,22 @@ fn hex<F: RsField>(value: F) -> String {
 }
 
 fn protocol<F: RsField, H: Hasher>(r1cs: &R1cs<F>, matches: &Matches) -> Result<Protocol<F, H>> {
-    let n = r1cs.num_variables();
+    let variant = if matches.flag("no-zk") { Variant::Baseline } else { Variant::ZeroKnowledge };
+    let n = r1cs.num_variables_for(variant);
     let parameters: Parameters = match matches.path("params") {
         Some(path) => json::from_slice(&fs::read(path)?)?,
         None => {
             let target = matches.bits("security").ok_or("missing security target")?;
             let opening_target = target.checked_add(1).ok_or("R1CS security target overflows")?;
-            let mut parameters = Parameters::standard(n, opening_target, F::SIZE)?;
+            let mut parameters = Parameters::standard_for(n, opening_target, variant, F::SIZE)?;
             parameters.security_bits = target;
             parameters
         }
     };
     if n != parameters.num_variables {
-        return Err(format!("the R1CS witness and its masks need 2^{n} committed entries").into());
+        return Err(format!("the R1CS commitment needs 2^{n} committed entries").into());
     }
-    Ok(Protocol::new(parameters)?)
+    Ok(Protocol::with_variant(parameters, variant)?)
 }
 
 struct Verified<F> {
@@ -218,9 +219,10 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
     let report = object([
         ("field", F::NAME.to_json()),
         ("hash", H::NAME.to_json()),
+        ("variant", protocol.variant().to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
         ("verifier_threads", verifier_threads.to_json()),
-        ("committed_variables", system.num_variables().to_json()),
+        ("committed_variables", system.num_variables_for(protocol.variant()).to_json()),
         ("opening_round_soundness_bits", soundness.opening_bits.to_json()),
         ("r1cs_reduction_round_soundness_bits", soundness.reduction_bits.to_json()),
         ("composed_round_soundness_bits", soundness.total_bits.to_json()),
@@ -252,6 +254,7 @@ pub fn verify<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
     assert!(!serial_verifier || verifier_threads == 1);
     let report = object([
         ("verified", Value::Bool(true)),
+        ("variant", protocol.variant().to_json()),
         ("verifier_threads", verifier_threads.to_json()),
         ("opening_round_soundness_bits", soundness.opening_bits.to_json()),
         ("r1cs_reduction_round_soundness_bits", soundness.reduction_bits.to_json()),

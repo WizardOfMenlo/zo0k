@@ -114,11 +114,7 @@ impl Source {
                 }
             }
             (_, _, Some(num_variables)) => {
-                let mut parameters = Parameters::standard(num_variables, self.security, field)?;
-                if variant == Variant::Baseline {
-                    optimize_queries(&mut parameters, variant, field)?;
-                }
-                parameters
+                Parameters::standard_for(num_variables, self.security, variant, field)?
             }
             _ => return Err("give --params FILE, --paper ROW or --num-variables N".into()),
         };
@@ -181,7 +177,11 @@ fn run(invocation: &Invocation) -> Result<()> {
         }),
         Command::Analyze => {
             let source = Source::new(matches);
-            let variant = if matches.flag("baseline") { Variant::Baseline } else { Variant::ZeroKnowledge };
+            let variant = if matches.flag("baseline") || matches.flag("no-zk") {
+                Variant::Baseline
+            } else {
+                Variant::ZeroKnowledge
+            };
             let parameters = source.parameters(variant, field)?;
             let analysis = Analysis::ignoring_target(&parameters, variant, field)?;
             println!("{}", analysis.to_json().to_string_pretty());

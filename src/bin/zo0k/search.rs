@@ -30,7 +30,7 @@ impl Search {
             pow_bits: matches.bits("pow-bits").expect("a default number of bits"),
             max_pow_bits: matches.bits("max-pow-bits").expect("a default number of bits"),
             johnson_slack: matches.float("johnson-slack").expect("a default slack"),
-            baseline: matches.flag("baseline"),
+            baseline: matches.flag("baseline") || matches.flag("no-zk"),
         };
         assert!((1..=40).contains(&search.num_variables) && search.max_pow_bits <= 40);
         assert!(

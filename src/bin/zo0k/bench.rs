@@ -12,6 +12,7 @@ pub struct Bench {
     repeats: usize,
     out: Option<PathBuf>,
     serial_verifier: bool,
+    variant: Variant,
 }
 
 impl Bench {
@@ -21,6 +22,7 @@ impl Bench {
             repeats: matches.count("repeats").expect("a default number of repeats"),
             out: matches.path("out"),
             serial_verifier: matches.flag("serial-verifier"),
+            variant: if matches.flag("no-zk") { Variant::Baseline } else { Variant::ZeroKnowledge },
         };
         assert!(bench.out.as_ref().is_none_or(|out| !out.as_os_str().is_empty()));
         bench
@@ -35,19 +37,22 @@ const FIXTURE_SEED: [u8; 32] = [
 struct Statement {
     field: String,
     hash: String,
+    variant: Variant,
     parameters: Parameters,
     commitment: String,
     point: Vec<String>,
     value: String,
 }
 
-const STATEMENT_FIELDS: [&str; 6] = ["field", "hash", "parameters", "commitment", "point", "value"];
+const STATEMENT_FIELDS: [&str; 7] =
+    ["field", "hash", "variant", "parameters", "commitment", "point", "value"];
 
 impl ToJson for Statement {
     fn to_json(&self) -> Value {
         object([
             ("field", self.field.to_json()),
             ("hash", self.hash.to_json()),
+            ("variant", self.variant.to_json()),
             ("parameters", self.parameters.to_json()),
             ("commitment", self.commitment.to_json()),
             ("point", self.point.to_json()),
@@ -59,15 +64,19 @@ impl ToJson for Statement {
 impl FromJson for Statement {
     fn from_json(value: &Value) -> zo0k::json::Result<Self> {
         use zo0k::json::required;
-        let [field, hash, parameters, commitment, point, value] =
+        let [field, hash, variant, parameters, commitment, point, value] =
             zo0k::json::fields(value, STATEMENT_FIELDS, Unknown::Deny, Shape::ObjectOrArray)?;
         Ok(Self {
             field: required(field, STATEMENT_FIELDS[0])?,
             hash: required(hash, STATEMENT_FIELDS[1])?,
-            parameters: required(parameters, STATEMENT_FIELDS[2])?,
-            commitment: required(commitment, STATEMENT_FIELDS[3])?,
-            point: required(point, STATEMENT_FIELDS[4])?,
-            value: required(value, STATEMENT_FIELDS[5])?,
+            variant: match variant {
+                Some(value) => Variant::from_json(value)?,
+                None => Variant::ZeroKnowledge,
+            },
+            parameters: required(parameters, STATEMENT_FIELDS[3])?,
+            commitment: required(commitment, STATEMENT_FIELDS[4])?,
+            point: required(point, STATEMENT_FIELDS[5])?,
+            value: required(value, STATEMENT_FIELDS[6])?,
         })
     }
 }
@@ -102,6 +111,7 @@ fn median(mut values: Vec<f64>) -> f64 {
 
 fn write_statement<F: RsField, H: Hasher>(
     directory: &Path,
+    variant: Variant,
     parameters: &Parameters,
     commitment: &Commitment,
     point: &[F],
@@ -112,6 +122,7 @@ fn write_statement<F: RsField, H: Hasher>(
     let statement = Statement {
         field: F::NAME.into(),
         hash: H::NAME.into(),
+        variant,
         parameters: parameters.clone(),
         commitment: to_hex(&commitment.0),
         point: point.iter().map(|&coordinate| field_to_hex(coordinate)).collect(),
@@ -124,9 +135,10 @@ fn write_statement<F: RsField, H: Hasher>(
 }
 
 pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
-    let parameters = arguments.source.parameters(Variant::ZeroKnowledge, F::SIZE)?;
-    let analysis = Analysis::new(&parameters, Variant::ZeroKnowledge, F::SIZE)?;
-    let protocol = Protocol::<F, H>::new(parameters.clone())?;
+    let variant = arguments.variant;
+    let parameters = arguments.source.parameters(variant, F::SIZE)?;
+    let analysis = Analysis::new(&parameters, variant, F::SIZE)?;
+    let protocol = Protocol::<F, H>::with_variant(parameters.clone(), variant)?;
     if arguments.repeats == 0 {
         return Err("--repeats must be positive".into());
     }
@@ -160,7 +172,7 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
 
     let (commitment, value, proof) = last.expect("at least one repeat");
     if let Some(directory) = &arguments.out {
-        write_statement::<F, H>(directory, &parameters, &commitment, &point, value, &proof)?;
+        write_statement::<F, H>(directory, variant, &parameters, &commitment, &point, value, &proof)?;
     }
     let verifier_threads = crate::with_verifier(arguments.serial_verifier, zo0k::parallel::threads);
     assert!(!arguments.serial_verifier || verifier_threads == 1);
@@ -169,6 +181,7 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let report = object([
         ("field", F::NAME.to_json()),
         ("hash", H::NAME.to_json()),
+        ("variant", variant.to_json()),
         ("parameters", parameters.to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
         ("verifier_threads", verifier_threads.to_json()),
@@ -202,11 +215,15 @@ fn verify_statement<F: RsField, H: Hasher>(statement: &Statement, proof: &Proof)
         statement.point.iter().map(|coordinate| field_from_hex(coordinate)).collect::<Result<Vec<F>>>()?;
     let value: F = field_from_hex(&statement.value)?;
     let commitment = Commitment(from_hex(&statement.commitment, 32)?.try_into().unwrap());
-    let protocol = Protocol::<F, H>::new(statement.parameters.clone())?;
+    let protocol = Protocol::<F, H>::with_variant(statement.parameters.clone(), statement.variant)?;
     protocol.verify(&commitment, &point, value, proof)?;
-    let soundness = Analysis::new(&statement.parameters, Variant::ZeroKnowledge, F::SIZE)?.soundness;
+    let soundness = Analysis::new(&statement.parameters, statement.variant, F::SIZE)?.soundness;
+    let kind = match statement.variant {
+        Variant::ZeroKnowledge => "proof",
+        Variant::Baseline => "non-ZK proof",
+    };
     println!(
-        "The proof is valid. The parameters of the statement have a soundness error of 2^-{:.1} over {} with {}.",
+        "The {kind} is valid. The parameters of the statement have a soundness error of 2^-{:.1} over {} with {}.",
         soundness.total_bits,
         F::NAME,
         H::NAME

@@ -511,3 +511,156 @@ fn sparse_r1cs_variants(scratch: &Scratch, instance: &str, witness: &str) -> Res
     ])?;
     Ok(())
 }
+
+fn no_zk_r1cs_keccak(scratch: &Scratch, instance: &str) -> Result<(), String> {
+    let hex_witness = scratch.0.join("hex-witness-nozk.json");
+    fs::write(&hex_witness, b"[\"01000000000000000000000000000000\", \"01000000000000000000000000000000\"]")
+        .map_err(|error| error.to_string())?;
+    let hex_witness = hex_witness.to_str().ok_or("non-UTF-8 witness path")?;
+    let proof_k = scratch.0.join("r1cs-nozk-keccak.bin");
+    let proof_k = proof_k.to_str().ok_or("non-UTF-8 proof path")?;
+    let common = ["--field", "gf2_128", "--hash", "keccak256"];
+    let bench = [
+        &common[..],
+        &[
+            "r1cs-bench",
+            "--instance",
+            instance,
+            "--witness",
+            hex_witness,
+            "--security",
+            "24",
+            "--repeats",
+            "1",
+            "--no-zk",
+            "--out",
+            proof_k,
+        ],
+    ]
+    .concat();
+    let verify = [
+        &common[..],
+        &["r1cs-verify", "--instance", instance, "--proof", proof_k, "--security", "24", "--no-zk"],
+    ]
+    .concat();
+    succeeds(&bench)?;
+    succeeds(&verify)?;
+    Ok(())
+}
+
+fn no_zk_r1cs(scratch: &Scratch) -> Result<(), String> {
+    let data = Path::new(ROOT).join("examples/r1cs");
+    let instance = data.join("instance.json");
+    let instance = instance.to_str().ok_or("non-UTF-8 instance path")?;
+    let witness = data.join("witness.json");
+    let witness = witness.to_str().ok_or("non-UTF-8 witness path")?;
+    let zk_proof = scratch.0.join("r1cs-zk.bin");
+    let zk_proof = zk_proof.to_str().ok_or("non-UTF-8 proof path")?;
+    let base_proof = scratch.0.join("r1cs-no-zk.bin");
+    let base_proof = base_proof.to_str().ok_or("non-UTF-8 proof path")?;
+    let base =
+        ["r1cs-bench", "--instance", instance, "--witness", witness, "--security", "24", "--repeats", "1"];
+    let zk_report = document(&succeeds(&[&base[..], &["--out", zk_proof]].concat())?)?;
+    let base_report = document(&succeeds(&[&base[..], &["--no-zk", "--out", base_proof]].concat())?)?;
+    ensure(base_report.text(&["variant"])? == "baseline", || "r1cs-bench --no-zk wrong variant".into())?;
+    ensure(
+        base_report.number(&["committed_variables"])? < zk_report.number(&["committed_variables"])?,
+        || "non-ZK R1CS did not shrink committed variables".into(),
+    )?;
+    ensure(base_report.number(&["argument_bytes"])? < zk_report.number(&["argument_bytes"])?, || {
+        "non-ZK R1CS proof is not smaller than ZK".into()
+    })?;
+    let verify_base = ["r1cs-verify", "--instance", instance, "--proof", base_proof, "--security", "24"];
+    let verified = document(&succeeds(&[&verify_base[..], &["--no-zk", "--serial-verifier"]].concat())?)?;
+    ensure(verified.text(&["variant"])? == "baseline", || "r1cs-verify --no-zk wrong variant".into())?;
+    fails(&verify_base)?;
+    fails(&["r1cs-verify", "--instance", instance, "--proof", zk_proof, "--security", "24", "--no-zk"])?;
+    no_zk_r1cs_keccak(scratch, instance)
+}
+
+fn no_zk_search_and_analyze(scratch: &Scratch) -> Result<(), String> {
+    let paper_report =
+        document(&succeeds(&["bench", "--paper", "sublinear-16", "--no-zk", "--repeats", "1"])?)?;
+    ensure(paper_report.text(&["variant"])? == "baseline", || "paper no-zk variant".into())?;
+    let a1 = succeeds(&["analyze", "--paper", "sublinear-16", "--baseline"])?;
+    let a2 = succeeds(&["analyze", "--paper", "sublinear-16", "--no-zk"])?;
+    ensure(a1.stdout == a2.stdout, || "analyze --no-zk differs from --baseline".into())?;
+    fails(&["analyze", "--paper", "sublinear-16", "--baseline", "--no-zk"])?;
+    fails(&["search", "--num-variables", "12", "--baseline", "--no-zk"])?;
+    let searched = succeeds(&[
+        "search",
+        "--num-variables",
+        "12",
+        "--security",
+        "40",
+        "--pow-bits",
+        "8",
+        "--stages",
+        "2",
+        "--no-zk",
+    ])?;
+    let params_file = scratch.0.join("no-zk-params.json");
+    fs::write(&params_file, &searched.stdout).map_err(|e| e.to_string())?;
+    let params_text = params_file.to_str().ok_or("path")?;
+    succeeds(&["bench", "--params", params_text, "--no-zk", "--repeats", "1"])?;
+    Ok(())
+}
+
+pub fn no_zk() -> Result<(), String> {
+    let scratch = Scratch::new("no-zk");
+    let zk_out = scratch.0.join("zk");
+    let base_out = scratch.0.join("baseline");
+    fs::create_dir(&scratch.0).map_err(|e| e.to_string())?;
+    let zk_text = zk_out.to_str().ok_or("path")?;
+    let base_text = base_out.to_str().ok_or("path")?;
+    let zk_report = document(&succeeds(&[
+        "bench",
+        "--num-variables",
+        "8",
+        "--security",
+        "30",
+        "--repeats",
+        "1",
+        "--out",
+        zk_text,
+    ])?)?;
+    let base_report = document(&succeeds(&[
+        "--threads",
+        "3",
+        "bench",
+        "--num-variables",
+        "8",
+        "--security",
+        "30",
+        "--repeats",
+        "2",
+        "--no-zk",
+        "--serial-verifier",
+        "--out",
+        base_text,
+    ])?)?;
+    ensure(zk_report.text(&["variant"])? == "zero_knowledge", || "zk bench variant".into())?;
+    ensure(base_report.text(&["variant"])? == "baseline", || "no-zk bench variant".into())?;
+    ensure(base_report.number(&["verifier_threads"])? == 1.0, || "no-zk serial verifier threads".into())?;
+    ensure(base_report.number(&["soundness_bits"])? >= 30.0, || "no-zk soundness".into())?;
+    ensure(base_report.number(&["argument_bytes"])? < zk_report.number(&["argument_bytes"])?, || {
+        "no-zk argument is not smaller than zk".into()
+    })?;
+    let verify = succeeds(&["verify", base_text])?;
+    let printed = String::from_utf8_lossy(&verify.stdout);
+    ensure(printed.contains("non-ZK proof is valid") && printed.contains("soundness error of 2^-3"), || {
+        format!("verify prints {printed:?}")
+    })?;
+    let statement_file = base_out.join("statement.json");
+    let statement = fs::read_to_string(&statement_file).map_err(|e| e.to_string())?;
+    fs::write(&statement_file, statement.replacen("\"baseline\"", "\"zero_knowledge\"", 1))
+        .map_err(|e| e.to_string())?;
+    fails(&["verify", base_text])?;
+    fs::write(&statement_file, statement.replacen("\"baseline\"", "\"bogus\"", 1))
+        .map_err(|e| e.to_string())?;
+    fails(&["verify", base_text])?;
+    fs::write(&statement_file, &statement).map_err(|e| e.to_string())?;
+    succeeds(&["verify", base_text])?;
+    no_zk_search_and_analyze(&scratch)?;
+    no_zk_r1cs(&scratch)
+}

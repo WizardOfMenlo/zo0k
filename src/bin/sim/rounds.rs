@@ -12,16 +12,17 @@ use zo0k::parameters::{Layout, MASK_LEN, Parameters, Stage, StageParameters, Var
 use zo0k::polynomial::{add_powers, eq_table, evaluate, fold_rows, inner_product};
 use zo0k::transcript::{Challenges, NONCE_BYTES, ProverTranscript, VerifierTranscript};
 use zo0k::witness::{Message, Row};
-use zo0k::{Blake3, Error, Gf2_128, Gf2_256, Hasher, Keccak256, Rng, RsField, sumcheck};
+use zo0k::{Blake3, Error, Field, Gf2_128, Gf2_256, Hasher, Keccak256, Rng, RsField, base_case, sumcheck};
 
-pub fn random_stage(prng: &mut Prng, folding: usize) -> Stage {
+pub fn random_stage(prng: &mut Prng, folding: usize, variant: Variant) -> Stage {
     assert!(folding >= 1);
+    let zero_knowledge = variant.is_zero_knowledge();
     let mut stage = Stage {
         folding,
-        main_len: 1 << prng.range(0, 3),
-        aux_len: prng.range(0, 4),
-        mask_len: MASK_LEN,
-        seed_len: prng.range(1, 6),
+        main_len: 1 << prng.range(usize::from(!zero_knowledge), 3),
+        aux_len: if zero_knowledge { prng.range(0, 4) } else { 0 },
+        mask_len: if zero_knowledge { MASK_LEN } else { 0 },
+        seed_len: if zero_knowledge { prng.range(1, 6) } else { 0 },
         pad_len: 0,
         domain_size: 0,
         queries: prng.range(1, 6),
@@ -58,28 +59,31 @@ fn sumcheck_instance<F: RsField>(stage: &Stage, error: F, prng: &mut Prng) -> Su
     SumcheckInstance { prover, verifier, message }
 }
 
-pub fn sumchecks<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
+pub fn sumchecks<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
     let folding = prng.range(1, 5);
-    let stage = random_stage(prng, folding);
+    let stage = random_stage(prng, folding, variant);
+    let zero_knowledge = variant.is_zero_knowledge();
     let error = if prng.chance(50) { F::ZERO } else { nonzero(prng) };
     let pow_bits = if prng.chance(50) { 0 } else { prng.range(1, 6) as u32 };
     let SumcheckInstance { prover, verifier, message } = sumcheck_instance::<F>(&stage, error, prng);
     let mut transcript = ProverTranscript::<H>::new(b"sim-sumcheck");
-    let (folded, row, challenges) = sumcheck::prove(&mut transcript, prover, message.clone(), pow_bits);
+    let (folded, row, challenges) =
+        sumcheck::prove(&mut transcript, prover, message.clone(), folding, pow_bits);
     let proof = transcript.finish();
     let nonces = if pow_bits == 0 { 0 } else { folding };
-    ensure(proof.len() == F::BYTES * (1 + 2 * folding) + NONCE_BYTES * nonces, || {
-        format!("a sumcheck of {folding} rounds has {} bytes", proof.len())
+    let fields = usize::from(zero_knowledge) + 2 * folding;
+    ensure(proof.len() == F::BYTES * fields + NONCE_BYTES * nonces, || {
+        format!("a {variant:?} sumcheck of {folding} rounds has {} bytes", proof.len())
     })?;
     let mut harder = VerifierTranscript::<H>::new(b"sim-sumcheck", &proof);
     let other_bits = if pow_bits == 0 { 6 } else { 0 };
-    let read = sumcheck::verify(&mut harder, verifier.clone(), folding, other_bits);
+    let read = sumcheck::verify(&mut harder, verifier.clone(), folding, other_bits, variant);
     ensure(read.is_err() || harder.finish().is_err(), || {
         "a sumcheck verifies with other proofs of work".into()
     })?;
     let mut transcript = VerifierTranscript::<H>::new(b"sim-sumcheck", &proof);
     let (verified, verifier_challenges) =
-        sumcheck::verify(&mut transcript, verifier, folding, pow_bits).map_err(|e| e.to_string())?;
+        sumcheck::verify(&mut transcript, verifier, folding, pow_bits, variant).map_err(|e| e.to_string())?;
     transcript.finish().map_err(|e| e.to_string())?;
     ensure(verifier_challenges == challenges, || "the sumcheck challenges differ".into())?;
     ensure(verified.main.to_dense() == folded.main && verified.aux == folded.aux, || {
@@ -94,7 +98,8 @@ pub fn sumchecks<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
         || "the folded row".into(),
     )?;
     ensure(
-        row.seed == fold_rows(&message.seeds, &weights) && row.mask == message.mask.fold(&challenges),
+        row.seed == fold_rows(&message.seeds, &weights)
+            && row.mask == message.mask.as_ref().map(|m| m.fold(&challenges)),
         || "the folded seeds or mask".into(),
     )?;
     ensure(
@@ -106,28 +111,37 @@ pub fn sumchecks<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
     })
 }
 
-pub fn sumcheck_rounds<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
+pub fn sumcheck_rounds<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
     let folding = prng.range(1, 4);
-    let stage = random_stage(prng, folding);
+    let stage = random_stage(prng, folding, variant);
     let SumcheckInstance { prover: claim, message, .. } = sumcheck_instance::<F>(&stage, F::ZERO, prng);
     let mut transcript = ProverTranscript::<H>::new(b"sim-rounds");
-    sumcheck::prove(&mut transcript, claim.clone(), message.clone(), 0);
+    sumcheck::prove(&mut transcript, claim.clone(), message.clone(), folding, 0);
     let proof = transcript.finish();
     let mut replay = VerifierTranscript::<H>::new(b"sim-rounds", &proof);
-    let mask_sum: F = replay.read_field().map_err(|e| e.to_string())?;
-    let batching: F = replay.challenge_field();
-    let mask_rows = message.mask.rows();
+    let (batching, mut target) = if variant.is_zero_knowledge() {
+        let mask_sum: F = replay.read_field().map_err(|e| e.to_string())?;
+        let batching: F = replay.challenge_field();
+        (batching, mask_sum + claim.target * batching)
+    } else {
+        (F::ONE, claim.target)
+    };
+    let mask_rows = message.mask.as_ref().map(|m| m.rows());
     let h = |prefix: &[F], x: F, rest: usize| -> F {
         let point = [prefix, &[x], &bits::<F>(rest, folding - prefix.len() - 1)].concat();
         let weights = eq_table(&point);
-        let s0: Vec<F> = mask_rows.iter().map(|row| row[0]).collect();
-        let s1: Vec<F> = mask_rows.iter().map(|row| row[1]).collect();
-        let mask = inner_product(&s0, &weights) + inner_product(&s1, &weights) * point.iter().sum::<F>();
+        let mask = match &mask_rows {
+            Some(rows) => {
+                let s0: Vec<F> = rows.iter().map(|row| row[0]).collect();
+                let s1: Vec<F> = rows.iter().map(|row| row[1]).collect();
+                inner_product(&s0, &weights) + inner_product(&s1, &weights) * point.iter().sum::<F>()
+            }
+            None => F::ZERO,
+        };
         let product =
             |form: &[F], table: &[F]| inner_product(&fold_rows(form, &weights), &fold_rows(table, &weights));
         mask + (product(&claim.main, &message.main) + product(&claim.aux, &message.aux)) * batching
     };
-    let mut target = mask_sum + claim.target * batching;
     let mut prefix = Vec::new();
     for round in 0..folding {
         let coefficients: Vec<F> = replay.read_fields(2).map_err(|e| e.to_string())?;
@@ -143,17 +157,19 @@ pub fn sumcheck_rounds<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), Str
     Ok(())
 }
 
-pub fn witnesses<F: RsField>(prng: &mut Prng) -> Result<(), String> {
+pub fn witnesses<F: RsField>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
     let folding = prng.range(1, 3);
-    let stage = random_stage(prng, folding);
+    let stage = random_stage(prng, folding, variant);
+    let zero_knowledge = variant.is_zero_knowledge();
     let mut rng = Rng::from_seed(prng.seed_bytes());
     let row: Row<F> = Row::sample(&stage, &mut rng);
     ensure(Row::from_fields(&stage, &row.to_fields()) == row, || "a row does not round trip".into())?;
     let polynomial = row.polynomial();
     ensure(polynomial.len() == stage.dimension(), || "the row polynomial has the wrong degree".into())?;
+    let mask_slice: &[F] = row.mask.as_ref().map_or(&[], <[F; MASK_LEN]>::as_slice);
     ensure(
         polynomial[..stage.seed_len] == row.seed
-            && polynomial[stage.mask_degree()..stage.main_degree()] == row.mask,
+            && polynomial[stage.mask_degree()..stage.main_degree()] == *mask_slice,
         || "row layout of seed and mask".into(),
     )?;
     ensure(
@@ -172,19 +188,23 @@ pub fn witnesses<F: RsField>(prng: &mut Prng) -> Result<(), String> {
         uniforms(prng, rows * stage.aux_len),
         &mut rng,
     );
-    let extra = Row::sample(&stage, &mut rng);
-    let codewords = message.encode(&stage, Some(&extra));
-    ensure(codewords.len() == rows + 1, || "an extra row is not encoded".into())?;
-    ensure(codewords[rows] == F::encode(&extra.polynomial(), stage.domain_size), || {
-        "the extra row encoding".into()
-    })?;
-    ensure(message.encode(&stage, None).len() == rows, || "rows without an extra row".into())?;
+    let extra = zero_knowledge.then(|| Row::sample(&stage, &mut rng));
+    let codewords = message.encode(&stage, extra.as_ref());
+    if let Some(extra) = &extra {
+        ensure(codewords.len() == rows + 1, || "an extra row is not encoded".into())?;
+        ensure(codewords[rows] == F::encode(&extra.polynomial(), stage.domain_size), || {
+            "the extra row encoding".into()
+        })?;
+        ensure(message.encode(&stage, None).len() == rows, || "rows without an extra row".into())?;
+    } else {
+        ensure(codewords.len() == rows, || "baseline row count".into())?;
+    }
     let challenges: Vec<F> = uniforms(prng, folding);
     let weights = eq_table(&challenges);
     let folded = Row {
         main: fold_rows(&message.main, &weights),
         aux: fold_rows(&message.aux, &weights),
-        mask: message.mask.fold(&challenges),
+        mask: message.mask.as_ref().map(|m| m.fold(&challenges)),
         seed: fold_rows(&message.seeds, &weights),
     };
     let expected = F::encode(&folded.polynomial(), stage.domain_size);
@@ -200,9 +220,10 @@ pub fn witnesses<F: RsField>(prng: &mut Prng) -> Result<(), String> {
 const OOD_POW_BITS: u32 = 4;
 const QUERY_POW_BITS: u32 = 3;
 
-fn switch_layout(prng: &mut Prng) -> Layout {
+fn switch_layout(prng: &mut Prng, variant: Variant) -> Layout {
     let (first, second) = (prng.range(1, 3), prng.range(1, 3));
-    let num_variables = first + second + prng.range(0, 3);
+    let min_tail = usize::from(!variant.is_zero_knowledge());
+    let num_variables = first + second + prng.range(min_tail, 3);
     let queries = [prng.range(1, 12), prng.range(1, 12)];
     let main = [1usize << (num_variables - first), 1 << (num_variables - first - second)];
     let mut parameters = Parameters {
@@ -217,7 +238,7 @@ fn switch_layout(prng: &mut Prng) -> Layout {
         johnson_slack: 0.02,
     };
     parameters.stages[0].ood_pow_bits = OOD_POW_BITS;
-    let layout = Layout::new(&parameters, Variant::ZeroKnowledge).expect("the switch layout is valid");
+    let layout = Layout::new(&parameters, variant).expect("the switch layout is valid");
     assert_eq!(layout.stages.len(), 2);
     layout
 }
@@ -239,11 +260,11 @@ fn switch_instance<F: RsField, H: Hasher>(source: &Stage, error: F, prng: &mut P
     let row = Row {
         main: fold_rows(&message.main, &weights),
         aux: vec![],
-        mask: message.mask.fold(&fold_challenges),
+        mask: message.mask.as_ref().map(|m| m.fold(&fold_challenges)),
         seed: fold_rows(&message.seeds, &weights),
     };
     let point: Vec<F> = uniforms(prng, source.main_len.trailing_zeros() as usize);
-    let mask = [uniform(prng), uniform(prng)];
+    let mask = source.is_zero_knowledge().then(|| [uniform(prng), uniform(prng)]);
     let mut claim = FoldedClaim { main: eq_table(&point), aux: vec![], mask, target: F::ZERO };
     claim.target = claim.evaluate(&row) + error;
     let verifier_claim =
@@ -268,7 +289,8 @@ fn replay_switch<F: RsField, H: Hasher>(
     let root = replay.read_digest()?;
     replay.check_work(OOD_POW_BITS)?;
     let x: F = replay.challenge_field();
-    let beta: Vec<F> = replay.challenge_nonzero_vector(source.pad_len);
+    let beta: Vec<F> =
+        if source.is_zero_knowledge() { replay.challenge_nonzero_vector(source.pad_len) } else { Vec::new() };
     let answer: F = replay.read_field()?;
     replay.check_work(QUERY_POW_BITS)?;
     let positions = replay.challenge_positions(source.domain_size, source.queries);
@@ -282,8 +304,9 @@ fn expected_switch_claim<F: RsField>(
     replay: &SwitchReplay<F>,
 ) -> (Vec<F>, F) {
     let SwitchInstance { row, claim, .. } = instance;
+    let mask_slice: &[F] = claim.mask.as_ref().map_or(&[], <[F; MASK_LEN]>::as_slice);
     let zeros = vec![F::ZERO; source.seed_len + source.pad_len];
-    let mut coefficients = [&claim.main[..], &claim.aux, &claim.mask, &zeros].concat();
+    let mut coefficients = [&claim.main[..], &claim.aux, mask_slice, &zeros].concat();
     let mut target = claim.target + replay.rho * replay.answer;
     let pad_at = coefficients.len() - source.pad_len;
     add_powers(&mut coefficients[..pad_at], replay.x, replay.rho);
@@ -298,7 +321,7 @@ fn expected_switch_claim<F: RsField>(
         let mut generator = vec![F::ZERO; source.dimension()];
         add_powers(&mut generator, F::point(position), coefficient);
         let (r, rest) = generator.split_at(source.seed_len);
-        let (s, rest) = rest.split_at(MASK_LEN);
+        let (s, rest) = rest.split_at(source.mask_len);
         let (f, v) = rest.split_at(source.main_len);
         for (entry, &g) in coefficients.iter_mut().zip(f.iter().chain(v).chain(s).chain(r)) {
             *entry += g;
@@ -306,13 +329,13 @@ fn expected_switch_claim<F: RsField>(
     }
     assert_eq!(
         coefficients.len(),
-        claim.main.len() + source.aux_len + MASK_LEN + source.seed_len + source.pad_len
+        claim.main.len() + source.aux_len + source.mask_len + source.seed_len + source.pad_len
     );
     (coefficients, target)
 }
 
-pub fn code_switches<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
-    let layout = switch_layout(prng);
+pub fn code_switches<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
+    let layout = switch_layout(prng, variant);
     let (source, next) = (&layout.stages[0], &layout.stages[1]);
     let switch = CodeSwitch {
         source,
@@ -336,7 +359,8 @@ pub fn code_switches<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), Strin
     let proof = prover.finish();
     let pad: Vec<F> = Rng::from_seed(switch_seed).fields(source.pad_len);
     let row = &instance.row;
-    let carried = [&row.aux[..], &row.mask, &row.seed].concat();
+    let mask_slice: &[F] = row.mask.as_ref().map_or(&[], <[F; MASK_LEN]>::as_slice);
+    let carried = [&row.aux[..], mask_slice, &row.seed].concat();
     let (replay, next_root) = replay_switch::<F, H>(&proof, source).map_err(|e| e.to_string())?;
     let expected_answer =
         evaluate(&[&row.main[..], &carried].concat(), replay.x) + inner_product(&replay.beta, &pad);
@@ -382,11 +406,133 @@ pub fn code_switches<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), Strin
     ensure(verify(&proof[..proof.len() - 1]).is_err(), || "a truncated switch is accepted".into())
 }
 
+fn kernel_step<F: Field>(form: &[F], prng: &mut Prng) -> (usize, F, usize, F) {
+    assert!(form.len() >= 2);
+    let scale: F = nonzero(prng);
+    if form[0] == F::ZERO {
+        return (0, scale, 1, F::ZERO);
+    }
+    if form[1] == F::ZERO {
+        return (0, F::ZERO, 1, scale);
+    }
+    (0, form[1] * scale, 1, -(form[0] * scale))
+}
+
+struct BaseCaseFixture<F> {
+    parameters: Parameters,
+    stage: Stage,
+    oracle: Oracle<F>,
+    fold_challenges: Vec<F>,
+    row: Row<F>,
+    mask: Option<Row<F>>,
+    claim: ProverFoldedClaim<F>,
+    verifier_claim: VerifierFoldedClaim<F>,
+}
+
+fn base_case_fixture<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> BaseCaseFixture<F> {
+    let folding = prng.range(1, 4);
+    let mut stage = random_stage(prng, folding, variant);
+    if stage.main_len < 2 {
+        stage.main_len = 2;
+    }
+    stage.queries = prng.range(6, 12);
+    stage.domain_size = stage.domain_size.max(4 * stage.dimension());
+    let zero_knowledge = variant.is_zero_knowledge();
+    let parameters = Parameters {
+        num_variables: folding + stage.main_len.trailing_zeros() as usize,
+        stages: vec![StageParameters::new(folding, stage.domain_size, stage.queries)],
+        security_bits: 8,
+        pow_bits: prng.pick(&[0, 1, 2]),
+        base_case_pow_bits: prng.pick(&[0, 1, 2]),
+        johnson_slack: 0.02,
+    };
+    let mut rng = Rng::from_seed(prng.seed_bytes());
+    let message = Message::new(
+        &stage,
+        uniforms(prng, stage.rows() * stage.main_len),
+        uniforms(prng, stage.rows() * stage.aux_len),
+        &mut rng,
+    );
+    let mask = zero_knowledge.then(|| Row::sample(&stage, &mut rng));
+    let oracle = Oracle::commit::<H>(message.encode(&stage, mask.as_ref()));
+    let fold_challenges: Vec<F> = uniforms(prng, folding);
+    let weights = eq_table(&fold_challenges);
+    let row = Row {
+        main: fold_rows(&message.main, &weights),
+        aux: fold_rows(&message.aux, &weights),
+        mask: message.mask.as_ref().map(|m| m.fold(&fold_challenges)),
+        seed: fold_rows(&message.seeds, &weights),
+    };
+    let point: Vec<F> = uniforms(prng, stage.main_len.trailing_zeros() as usize);
+    let mask_form = zero_knowledge.then(|| [uniform(prng), uniform(prng)]);
+    let aux_form: Vec<F> = uniforms(prng, stage.aux_len);
+    let mut claim =
+        FoldedClaim { main: eq_table(&point), aux: aux_form.clone(), mask: mask_form, target: F::ZERO };
+    claim.target = claim.evaluate(&row);
+    let verifier_claim = FoldedClaim {
+        main: LinearForm::evaluation(&point),
+        aux: aux_form,
+        mask: mask_form,
+        target: claim.target,
+    };
+    assert_eq!(row.main.len(), stage.main_len);
+    BaseCaseFixture { parameters, stage, oracle, fold_challenges, row, mask, claim, verifier_claim }
+}
+
+pub fn base_cases<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
+    let fx = base_case_fixture::<F, H>(prng, variant);
+    let run_verify = |proof: &[u8]| -> zo0k::Result<()> {
+        let mut verifier = VerifierTranscript::<H>::new(b"sim-base", proof);
+        base_case::verify(
+            &mut verifier,
+            &fx.parameters,
+            &fx.stage,
+            fx.verifier_claim.clone(),
+            &fx.oracle.root(),
+            &fx.fold_challenges,
+        )?;
+        verifier.finish()
+    };
+    let mut prover = ProverTranscript::<H>::new(b"sim-base");
+    base_case::prove(
+        &mut prover,
+        &fx.parameters,
+        &fx.stage,
+        &fx.claim,
+        &fx.row,
+        fx.mask.as_ref(),
+        &fx.oracle,
+    );
+    run_verify(&prover.finish()).map_err(|e| format!("honest {variant:?} base case rejected: {e}"))?;
+
+    let mut fake_row = fx.row.clone();
+    let (i0, d0, i1, d1) = kernel_step(&fx.claim.main, prng);
+    fake_row.main[i0] += d0;
+    fake_row.main[i1] += d1;
+    assert!(fake_row != fx.row && fx.claim.evaluate(&fake_row) == fx.claim.target);
+    let mut cheater = ProverTranscript::<H>::new(b"sim-base");
+    base_case::prove(
+        &mut cheater,
+        &fx.parameters,
+        &fx.stage,
+        &fx.claim,
+        &fake_row,
+        fx.mask.as_ref(),
+        &fx.oracle,
+    );
+    ensure(matches!(run_verify(&cheater.finish()), Err(Error::InvalidProof(_))), || {
+        format!("{variant:?} base case accepted a fake disclosed row matching the linear claim")
+    })
+}
+
 fn per_types<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx) -> Result<(), Failure> {
-    ctx.check("sumcheck_output_claim_iff_input_claim", sumchecks::<F, H>)?;
-    ctx.check("sumcheck_round_polynomials", sumcheck_rounds::<F, H>)?;
-    ctx.check("witness_rows_and_encoding", witnesses::<F>)?;
-    ctx.check("code_switch_batches_equations", code_switches::<F, H>)?;
+    for variant in [Variant::ZeroKnowledge, Variant::Baseline] {
+        ctx.check("sumcheck_output_claim_iff_input_claim", |prng| sumchecks::<F, H>(prng, variant))?;
+        ctx.check("sumcheck_round_polynomials", |prng| sumcheck_rounds::<F, H>(prng, variant))?;
+        ctx.check("witness_rows_and_encoding", |prng| witnesses::<F>(prng, variant))?;
+        ctx.check("code_switch_batches_equations", |prng| code_switches::<F, H>(prng, variant))?;
+        ctx.check("base_case_binds_disclosed_row", |prng| base_cases::<F, H>(prng, variant))?;
+    }
     Ok(())
 }
 

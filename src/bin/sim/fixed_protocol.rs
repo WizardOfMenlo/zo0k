@@ -13,6 +13,7 @@ fn parameters<F: Field>(
     num_variables: usize,
     schedule: &[(usize, usize)],
     pow_bits: u32,
+    variant: Variant,
 ) -> Result<Parameters, String> {
     let mut parameters = Parameters {
         num_variables,
@@ -25,12 +26,12 @@ fn parameters<F: Field>(
         base_case_pow_bits: 0,
         johnson_slack: 0.02,
     };
-    optimize_queries(&mut parameters, Variant::ZeroKnowledge, F::SIZE).map_err(|e| e.to_string())?;
+    optimize_queries(&mut parameters, variant, F::SIZE).map_err(|e| e.to_string())?;
     Ok(parameters)
 }
 
-fn ground<F: Field>() -> Result<Parameters, String> {
-    let mut parameters = parameters::<F>(9, &[(2, 1100), (3, 300)], 3)?;
+fn ground<F: Field>(variant: Variant) -> Result<Parameters, String> {
+    let mut parameters = parameters::<F>(9, &[(2, 1100), (3, 300)], 3, variant)?;
     parameters.stages[0].sumcheck_pow_bits = 4;
     parameters.stages[0].ood_pow_bits = 2;
     parameters.stages[1].sumcheck_pow_bits = 1;
@@ -38,15 +39,20 @@ fn ground<F: Field>() -> Result<Parameters, String> {
     Ok(parameters)
 }
 
-fn schedules<F: Field>() -> Result<Vec<Parameters>, String> {
+fn schedules<F: Field>(variant: Variant) -> Result<Vec<Parameters>, String> {
+    let (tight_single, tight_multi) = if variant.is_zero_knowledge() {
+        ((5, vec![(5, 200)]), (8, vec![(1, 700), (7, 257)]))
+    } else {
+        ((5, vec![(4, 200)]), (8, vec![(1, 700), (6, 257)]))
+    };
     Ok(vec![
-        ground::<F>()?,
-        parameters::<F>(6, &[(3, 256)], 0)?,
-        parameters::<F>(5, &[(5, 200)], 4)?,
-        parameters::<F>(9, &[(2, 1100), (3, 300)], 3)?,
-        parameters::<F>(9, &[(4, 512), (2, 256)], 0)?,
-        parameters::<F>(11, &[(3, 1500), (2, 700), (1, 500), (3, 300)], 2)?,
-        parameters::<F>(8, &[(1, 700), (7, 257)], 0)?,
+        ground::<F>(variant)?,
+        parameters::<F>(6, &[(3, 256)], 0, variant)?,
+        parameters::<F>(tight_single.0, &tight_single.1, 4, variant)?,
+        parameters::<F>(9, &[(2, 1100), (3, 300)], 3, variant)?,
+        parameters::<F>(9, &[(4, 512), (2, 256)], 0, variant)?,
+        parameters::<F>(11, &[(3, 1500), (2, 700), (1, 500), (3, 300)], 2, variant)?,
+        parameters::<F>(tight_multi.0, &tight_multi.1, 0, variant)?,
     ])
 }
 
@@ -63,11 +69,11 @@ fn instance<F: RsField, H: Hasher>(
     Ok(instance)
 }
 
-fn honest_sizes<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
-    for parameters in schedules::<F>()? {
-        let analysis =
-            Analysis::new(&parameters, Variant::ZeroKnowledge, F::SIZE).map_err(|e| e.to_string())?;
-        let protocol = Protocol::<F, H>::new(parameters.clone()).map_err(|e| e.to_string())?;
+fn honest_sizes<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
+    for parameters in schedules::<F>(variant)? {
+        let analysis = Analysis::new(&parameters, variant, F::SIZE).map_err(|e| e.to_string())?;
+        let protocol =
+            Protocol::<F, H>::with_variant(parameters.clone(), variant).map_err(|e| e.to_string())?;
         let repetitions = 30;
         let mut opening_bytes = 0.0;
         for _ in 0..repetitions {
@@ -86,10 +92,11 @@ fn honest_sizes<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
     Ok(())
 }
 
-fn special_tables<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
+fn special_tables<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
     let n = 9;
     let protocol =
-        Protocol::<F, H>::new(parameters::<F>(n, &[(2, 1100), (3, 300)], 0)?).map_err(|e| e.to_string())?;
+        Protocol::<F, H>::with_variant(parameters::<F>(n, &[(2, 1100), (3, 300)], 0, variant)?, variant)
+            .map_err(|e| e.to_string())?;
     let cases: Vec<(Vec<F>, Vec<F>)> = vec![
         (vec![F::ZERO; 1 << n], uniforms(prng, n)),
         (vec![F::ONE; 1 << n], uniforms(prng, n)),
@@ -105,11 +112,14 @@ fn special_tables<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> 
     Ok(())
 }
 
-fn every_byte<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
-    let schedules =
-        [parameters::<F>(6, &[(3, 256)], 3)?, parameters::<F>(9, &[(2, 1100), (3, 300)], 3)?, ground::<F>()?];
+fn every_byte<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
+    let schedules = [
+        parameters::<F>(6, &[(3, 256)], 3, variant)?,
+        parameters::<F>(9, &[(2, 1100), (3, 300)], 3, variant)?,
+        ground::<F>(variant)?,
+    ];
     for parameters in schedules {
-        let protocol = Protocol::<F, H>::new(parameters).map_err(|e| e.to_string())?;
+        let protocol = Protocol::<F, H>::with_variant(parameters, variant).map_err(|e| e.to_string())?;
         let instance = instance(&protocol, prng)?;
         let len = instance.proof.0.len();
         let step = if len < 20_000 { 1 } else { 13 };
@@ -135,9 +145,9 @@ fn every_byte<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
     Ok(())
 }
 
-fn statement_bound<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
-    let parameters = parameters::<F>(9, &[(2, 1100), (3, 300)], 3)?;
-    let protocol = Protocol::<F, H>::new(parameters.clone()).map_err(|e| e.to_string())?;
+fn statement_bound<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
+    let parameters = parameters::<F>(9, &[(2, 1100), (3, 300)], 3, variant)?;
+    let protocol = Protocol::<F, H>::with_variant(parameters.clone(), variant).map_err(|e| e.to_string())?;
     let instance = instance(&protocol, prng)?;
     verify(&protocol, &instance).map_err(|e| e.to_string())?;
     let mut other = instance.clone();
@@ -159,8 +169,13 @@ fn statement_bound<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String>
     for (index, edit) in edits.iter().enumerate() {
         let mut changed = parameters.clone();
         edit(&mut changed);
-        let changed = Protocol::<F, H>::new(changed).map_err(|e| format!("edit {index}: {e}"))?;
+        let changed =
+            Protocol::<F, H>::with_variant(changed, variant).map_err(|e| format!("edit {index}: {e}"))?;
         rejected(&changed, &instance).map_err(|e| format!("parameter edit {index}: {e}"))?;
+    }
+    let other_variant = if variant.is_zero_knowledge() { Variant::Baseline } else { Variant::ZeroKnowledge };
+    if let Ok(other_protocol) = Protocol::<F, H>::with_variant(parameters, other_variant) {
+        rejected(&other_protocol, &instance).map_err(|e| format!("under {other_variant:?}: {e}"))?;
     }
     ensure(
         instance.proof
@@ -171,15 +186,16 @@ fn statement_bound<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String>
     )
 }
 
-fn invalid_inputs<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
-    let other_folding = parameters::<F>(6, &[(2, 256)], 0)?;
-    let parameters = parameters::<F>(6, &[(3, 256)], 0)?;
-    let protocol = Protocol::<F, H>::new(parameters.clone()).map_err(|e| e.to_string())?;
+fn invalid_inputs<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
+    let other_folding = parameters::<F>(6, &[(2, 256)], 0, variant)?;
+    let parameters = parameters::<F>(6, &[(3, 256)], 0, variant)?;
+    let protocol = Protocol::<F, H>::with_variant(parameters.clone(), variant).map_err(|e| e.to_string())?;
     let mut rng = zo0k::Rng::from_seed(prng.seed_bytes());
     ensure(matches!(protocol.commit(uniforms(prng, 63), &mut rng), Err(Error::InvalidInput(_))), || {
         "a short table".into()
     })?;
-    let (commitment, witness) = protocol.commit(uniforms(prng, 64), &mut rng).map_err(|e| e.to_string())?;
+    let table: Vec<F> = uniforms(prng, 64);
+    let (commitment, witness) = protocol.commit(table.clone(), &mut rng).map_err(|e| e.to_string())?;
     let short: Vec<F> = uniforms(prng, 5);
     ensure(
         matches!(protocol.prove(&commitment, witness, &short, &mut rng), Err(Error::InvalidInput(_))),
@@ -192,8 +208,10 @@ fn invalid_inputs<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> 
     let mut longer = parameters.clone();
     longer.stages[0].domain_size = 300;
     for other in [other_folding, parameters.clone(), longer] {
-        let other = Protocol::<F, H>::new(other).map_err(|e| e.to_string())?;
-        let (_, foreign) = other.commit(uniforms(prng, 64), &mut rng).map_err(|e| e.to_string())?;
+        let other = Protocol::<F, H>::with_variant(other, variant).map_err(|e| e.to_string())?;
+        let mut other_table = table.clone();
+        other_table[0] += F::ONE;
+        let (_, foreign) = other.commit(other_table, &mut rng).map_err(|e| e.to_string())?;
         let proved = protocol.prove(&commitment, foreign, &point, &mut rng);
         ensure(matches!(proved, Err(Error::InvalidInput(_))), || "a foreign witness".into())?;
     }
@@ -211,17 +229,19 @@ fn invalid_inputs<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> 
     for (index, edit) in edits.iter().enumerate() {
         let mut changed = parameters.clone();
         edit(&mut changed);
-        ensure(matches!(Protocol::<F, H>::new(changed), Err(Error::InvalidParameters(_))), || {
-            format!("adversarial edit {index}")
-        })?;
+        ensure(
+            matches!(Protocol::<F, H>::with_variant(changed, variant), Err(Error::InvalidParameters(_))),
+            || format!("adversarial edit {index}"),
+        )?;
     }
     Ok(())
 }
 
-fn false_claims<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
+fn false_claims<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
     for (num_variables, schedule) in [(6, vec![(3, 256)]), (9, vec![(2, 1100), (3, 300)])] {
-        let protocol = Protocol::<F, H>::new(parameters::<F>(num_variables, &schedule, 0)?)
-            .map_err(|e| e.to_string())?;
+        let protocol =
+            Protocol::<F, H>::with_variant(parameters::<F>(num_variables, &schedule, 0, variant)?, variant)
+                .map_err(|e| e.to_string())?;
         let point: Vec<F> = uniforms(prng, num_variables);
         for error in [F::ZERO, F::ONE] {
             let seed = prng.seed_bytes();
@@ -247,39 +267,69 @@ fn false_claims<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
     Ok(())
 }
 
-fn per_types<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
-    honest_sizes::<F, H>(prng).map_err(|e| format!("{}/{} honest sizes: {e}", F::NAME, H::NAME))?;
-    special_tables::<F, H>(prng).map_err(|e| format!("{}/{} special tables: {e}", F::NAME, H::NAME))?;
-    every_byte::<F, H>(prng).map_err(|e| format!("{}/{} every byte: {e}", F::NAME, H::NAME))?;
-    statement_bound::<F, H>(prng).map_err(|e| format!("{}/{} statement: {e}", F::NAME, H::NAME))?;
-    invalid_inputs::<F, H>(prng).map_err(|e| format!("{}/{} invalid inputs: {e}", F::NAME, H::NAME))?;
-    false_claims::<F, H>(prng).map_err(|e| format!("{}/{} false claims: {e}", F::NAME, H::NAME))
+fn per_types<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
+    let tag = format!("{}/{}/{variant:?}", F::NAME, H::NAME);
+    honest_sizes::<F, H>(prng, variant).map_err(|e| format!("{tag} honest sizes: {e}"))?;
+    special_tables::<F, H>(prng, variant).map_err(|e| format!("{tag} special tables: {e}"))?;
+    every_byte::<F, H>(prng, variant).map_err(|e| format!("{tag} every byte: {e}"))?;
+    statement_bound::<F, H>(prng, variant).map_err(|e| format!("{tag} statement: {e}"))?;
+    invalid_inputs::<F, H>(prng, variant).map_err(|e| format!("{tag} invalid inputs: {e}"))?;
+    false_claims::<F, H>(prng, variant).map_err(|e| format!("{tag} false claims: {e}"))
 }
 
 pub fn schedules_gf2_256_blake3() -> Result<(), String> {
-    per_types::<Gf2_256, Blake3>(&mut Prng::new(0x5eed_0101))
+    per_types::<Gf2_256, Blake3>(&mut Prng::new(0x5eed_0101), Variant::ZeroKnowledge)
 }
 
 pub fn schedules_gf2_128_blake3() -> Result<(), String> {
-    per_types::<Gf2_128, Blake3>(&mut Prng::new(0x5eed_0102))
+    per_types::<Gf2_128, Blake3>(&mut Prng::new(0x5eed_0102), Variant::ZeroKnowledge)
 }
 
 pub fn schedules_gf2_256_keccak256() -> Result<(), String> {
-    per_types::<Gf2_256, Keccak256>(&mut Prng::new(0x5eed_0103))
+    per_types::<Gf2_256, Keccak256>(&mut Prng::new(0x5eed_0103), Variant::ZeroKnowledge)
 }
 
 pub fn schedules_gf2_128_keccak256() -> Result<(), String> {
-    per_types::<Gf2_128, Keccak256>(&mut Prng::new(0x5eed_0104))
+    per_types::<Gf2_128, Keccak256>(&mut Prng::new(0x5eed_0104), Variant::ZeroKnowledge)
+}
+
+pub fn baseline_schedules_and_threads() -> Result<(), String> {
+    per_types::<Gf2_256, Blake3>(&mut Prng::new(0x5eed_0201), Variant::Baseline)?;
+    per_types::<Gf2_128, Blake3>(&mut Prng::new(0x5eed_0202), Variant::Baseline)?;
+    per_types::<Gf2_256, Keccak256>(&mut Prng::new(0x5eed_0203), Variant::Baseline)?;
+    per_types::<Gf2_128, Keccak256>(&mut Prng::new(0x5eed_0204), Variant::Baseline)?;
+    let expected = reference_proof(Variant::Baseline)?;
+    for threads in THREAD_CHOICES {
+        let _guard = ThreadsGuard::set(threads);
+        ensure(reference_proof(Variant::Baseline)? == expected, || {
+            format!("baseline {threads} threads give another proof")
+        })?;
+    }
+    let std_128 =
+        Parameters::standard_for(13, 100, Variant::Baseline, Gf2_128::SIZE).map_err(|e| e.to_string())?;
+    ensure(std_128.base_case_pow_bits == 0, || "baseline standard gf2_128 sets base_case_pow_bits".into())?;
+    let protocol =
+        Protocol::<Gf2_128, Blake3>::with_variant(std_128, Variant::Baseline).map_err(|e| e.to_string())?;
+    let mut prng = Prng::new(0x5eed_0205);
+    let inst = instance(&protocol, &mut prng)?;
+    verify(&protocol, &inst).map_err(|e| e.to_string())?;
+    serial_wide_opening(Variant::Baseline)
 }
 
 pub fn fields_and_hashes_bind() -> Result<(), String> {
     let mut prng = Prng::new(0x5eed_0105);
-    let parameters = parameters::<Gf2_256>(6, &[(3, 256)], 0)?;
+    let parameters = parameters::<Gf2_256>(6, &[(3, 256)], 0, Variant::ZeroKnowledge)?;
     let blake = Protocol::<Gf2_256, Blake3>::new(parameters.clone()).map_err(|e| e.to_string())?;
-    let keccak = Protocol::<Gf2_256, Keccak256>::new(parameters).map_err(|e| e.to_string())?;
+    let keccak = Protocol::<Gf2_256, Keccak256>::new(parameters.clone()).map_err(|e| e.to_string())?;
+    let baseline = Protocol::<Gf2_256, Blake3>::with_variant(parameters, Variant::Baseline)
+        .map_err(|e| e.to_string())?;
     let blake_instance = instance(&blake, &mut prng)?;
     verify(&blake, &blake_instance).map_err(|e| e.to_string())?;
     rejected(&keccak, &blake_instance).map_err(|e| format!("under keccak256: {e}"))?;
+    rejected(&baseline, &blake_instance).map_err(|e| format!("under baseline: {e}"))?;
+    let baseline_instance = instance(&baseline, &mut prng)?;
+    verify(&baseline, &baseline_instance).map_err(|e| e.to_string())?;
+    rejected(&blake, &baseline_instance).map_err(|e| format!("baseline under zk: {e}"))?;
     let standard = Parameters::standard(12, 100, Gf2_256::SIZE).map_err(|e| e.to_string())?;
     ensure(Protocol::<Gf2_256, Blake3>::new(standard.clone()).is_ok(), || {
         "standard parameters over gf2_256".into()
@@ -311,9 +361,10 @@ pub fn fields_and_hashes_bind() -> Result<(), String> {
     })
 }
 
-pub fn reference_proof() -> Result<Vec<u8>, String> {
-    let parameters = parameters::<Gf2_256>(9, &[(2, 1100), (3, 300)], 6)?;
-    let protocol = Protocol::<Gf2_256, Blake3>::new(parameters).map_err(|e| e.to_string())?;
+pub fn reference_proof(variant: Variant) -> Result<Vec<u8>, String> {
+    let parameters = parameters::<Gf2_256>(9, &[(2, 1100), (3, 300)], 6, variant)?;
+    let protocol =
+        Protocol::<Gf2_256, Blake3>::with_variant(parameters, variant).map_err(|e| e.to_string())?;
     let mut prng = Prng::new(0x5eed_0106);
     let table: Vec<Gf2_256> = uniforms(&mut prng, 1 << 9);
     let point: Vec<Gf2_256> = uniforms(&mut prng, 9);
@@ -324,12 +375,15 @@ pub fn reference_proof() -> Result<Vec<u8>, String> {
 }
 
 pub fn threads_agree() -> Result<(), String> {
-    let expected = reference_proof()?;
+    let expected = reference_proof(Variant::ZeroKnowledge)?;
     for threads in THREAD_CHOICES {
         let _guard = ThreadsGuard::set(threads);
-        ensure(reference_proof()? == expected, || format!("{threads} threads give another proof"))?;
+        ensure(reference_proof(Variant::ZeroKnowledge)? == expected, || {
+            format!("{threads} threads give another proof")
+        })?;
         let concurrent: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..3).map(|_| scope.spawn(reference_proof)).collect();
+            let handles: Vec<_> =
+                (0..3).map(|_| scope.spawn(|| reference_proof(Variant::ZeroKnowledge))).collect();
             let joined = handles.into_iter().map(|handle| handle.join());
             joined.map(|result| result.unwrap_or_else(|_| Err("a prover thread panics".into()))).collect()
         });
@@ -339,15 +393,16 @@ pub fn threads_agree() -> Result<(), String> {
             })?;
         }
     }
-    serial_wide_opening()
+    serial_wide_opening(Variant::ZeroKnowledge)
 }
 
-fn serial_wide_opening() -> Result<(), String> {
+fn serial_wide_opening(variant: Variant) -> Result<(), String> {
     let _guard = ThreadsGuard::set(3);
-    let mut parameters = parameters::<Gf2_256>(12, &[(8, 512)], 0)?;
+    let mut parameters = parameters::<Gf2_256>(12, &[(8, 512)], 0, variant)?;
     parameters.stages[0].queries = parameters.stages[0].queries.max(20);
     assert!(parameters.stages[0].queries * (1usize << parameters.stages[0].folding) >= 4096);
-    let protocol = Protocol::<Gf2_256, Blake3>::new(parameters).map_err(|e| e.to_string())?;
+    let protocol =
+        Protocol::<Gf2_256, Blake3>::with_variant(parameters, variant).map_err(|e| e.to_string())?;
     let mut prng = Prng::new(0x5eed_0107);
     let instance = instance(&protocol, &mut prng)?;
     verify(&protocol, &instance).map_err(|e| e.to_string())?;

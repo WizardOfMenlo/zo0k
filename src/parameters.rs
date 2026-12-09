@@ -80,6 +80,12 @@ pub enum Variant {
     Baseline,
 }
 
+impl Variant {
+    pub fn is_zero_knowledge(self) -> bool {
+        self == Self::ZeroKnowledge
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stage {
     pub folding: usize,
@@ -111,6 +117,12 @@ impl Stage {
 
     pub fn aux_degree(&self) -> usize {
         self.seed_len + self.mask_len + self.main_len
+    }
+
+    pub fn is_zero_knowledge(&self) -> bool {
+        assert!(self.mask_len == 0 || self.mask_len == MASK_LEN);
+        assert!(self.mask_len == MASK_LEN || (self.seed_len == 0 && self.aux_len == 0 && self.pad_len == 0));
+        self.mask_len == MASK_LEN
     }
 }
 
