@@ -1,6 +1,7 @@
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("zo0k supports 64-bit targets only");
 
+pub mod arch;
 pub mod base_case;
 pub mod blake3;
 pub mod claim;

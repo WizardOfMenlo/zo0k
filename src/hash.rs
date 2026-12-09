@@ -1,3 +1,6 @@
+use crate::arch::Isa;
+use crate::arch::blake3 as blake3_arch;
+use crate::arch::keccak as keccak_arch;
 use crate::field::Field;
 
 pub type Digest = [u8; DIGEST_BYTES];
@@ -32,11 +35,11 @@ impl Domain {
         key
     }
 
-    const fn key_words(self) -> [u32; 8] {
+    pub(crate) const fn key_words(self) -> [u32; 8] {
         crate::blake3::words_from_key(&self.key())
     }
 
-    const fn key_lanes(self) -> [u64; 4] {
+    pub(crate) const fn key_lanes(self) -> [u64; 4] {
         crate::keccak::lanes_from_32(&self.key())
     }
 }
@@ -141,62 +144,17 @@ impl Hasher for Blake3 {
 
     fn hash_challenge(seed: &Digest, counter: u64) -> Digest {
         const KEY: [u32; 8] = Domain::Challenge.key_words();
-        crate::blake3::hash_challenge_words(&KEY, seed, counter)
+        blake3_arch::hash_challenge_words(&KEY, seed, counter)
     }
 
     fn hash_nodes(children: &[Digest], out: &mut [Digest]) {
-        assert!(out.len() == children.len().div_ceil(2));
         const KEY: [u32; 8] = Domain::MerkleNode.key_words();
-        let (c8, c_rem8) = children.as_chunks::<16>();
-        let (o8, o_rem8) = out.split_at_mut(c8.len() * 8);
-        for (grp, dst) in c8.iter().zip(o8.as_chunks_mut::<8>().0.iter_mut()) {
-            crate::blake3::keyed_hash_parent_8x(&KEY, grp, dst);
-        }
-        let (c4, c_rem4) = c_rem8.as_chunks::<8>();
-        let (o4, o_rem4) = o_rem8.split_at_mut(c4.len() * 4);
-        for (grp, dst) in c4.iter().zip(o4.as_chunks_mut::<4>().0.iter_mut()) {
-            crate::blake3::keyed_hash_parent_4x(&KEY, grp, dst);
-        }
-        let (pairs, single) = c_rem4.as_chunks::<2>();
-        assert!(o_rem4.len() == pairs.len() + single.len());
-        for (pair, dst) in pairs.iter().zip(o_rem4.iter_mut()) {
-            let mut block = [0u8; 64];
-            block[..32].copy_from_slice(&pair[0]);
-            block[32..].copy_from_slice(&pair[1]);
-            *dst = crate::blake3::keyed_hash_block(&KEY, &block);
-        }
-        if let Some(last) = single.first() {
-            o_rem4[pairs.len()] = crate::blake3::keyed_hash_words(&KEY, last);
-        }
+        blake3_arch::hash_nodes(Isa::detect(), &KEY, children, out);
     }
 
     fn hash_equal_len_batch(domain: Domain, inputs: &[u8], input_len: usize, out: &mut [Digest]) {
-        assert!(inputs.len() == input_len * out.len());
         let key = domain.key_words();
-        let (o8, o_rem8) = out.as_chunks_mut::<8>();
-        let mut offset = 0;
-        for dst in o8 {
-            let slices = std::array::from_fn(|i| {
-                let s = offset + i * input_len;
-                &inputs[s..s + input_len]
-            });
-            crate::blake3::keyed_hash_8x(&key, slices, dst);
-            offset += 8 * input_len;
-        }
-        let (o4, o_rem4) = o_rem8.as_chunks_mut::<4>();
-        for dst in o4 {
-            let slices = std::array::from_fn(|i| {
-                let s = offset + i * input_len;
-                &inputs[s..s + input_len]
-            });
-            crate::blake3::keyed_hash_4x(&key, slices, dst);
-            offset += 4 * input_len;
-        }
-        for dst in o_rem4 {
-            *dst = crate::blake3::keyed_hash_words(&key, &inputs[offset..offset + input_len]);
-            offset += input_len;
-        }
-        assert!(offset == inputs.len());
+        blake3_arch::hash_equal_len_batch(Isa::detect(), &key, inputs, input_len, out);
     }
 
     fn hash_rows_range<F: Field>(
@@ -208,30 +166,27 @@ impl Hasher for Blake3 {
     ) {
         assert!(!rows.is_empty());
         assert!(out.len() == count);
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
-        if F::BYTES == 16 || F::BYTES == 32 {
-            const KEY: [u32; 8] = Domain::MerkleLeaf.key_words();
-            let (o8, rem8) = out.as_chunks_mut::<8>();
-            if !o8.is_empty() {
-                crate::blake3::hash_rows_8x_direct(&KEY, rows, start, o8);
-            }
-            if !rem8.is_empty() {
-                let done = o8.len() * 8;
-                crate::merkle::hash_rows_scratch::<Self, F>(rows, start + done, rem8.len(), scratch, rem8);
-            }
-            return;
+        const KEY: [u32; 8] = Domain::MerkleLeaf.key_words();
+        let done = blake3_arch::hash_rows_direct(Isa::detect(), &KEY, rows, start, out);
+        if done < count {
+            crate::merkle::hash_rows_scratch::<Self, F>(
+                rows,
+                start + done,
+                count - done,
+                scratch,
+                &mut out[done..],
+            );
         }
-        crate::merkle::hash_rows_scratch::<Self, F>(rows, start, count, scratch, out);
     }
 
     fn pow_bits(seed: &Digest, nonce: u64) -> u32 {
         const KEY: [u32; 8] = Domain::ProofOfWork.key_words();
-        crate::blake3::pow_bits_with_key_words(&KEY, seed, nonce)
+        blake3_arch::pow_bits_with_key_words(&KEY, seed, nonce)
     }
 
     fn find_pow_nonce(seed: &Digest, bits: u32, start: u64, count: usize) -> Option<u64> {
         const KEY: [u32; 8] = Domain::ProofOfWork.key_words();
-        crate::blake3::find_pow_nonce_with_key_words(&KEY, seed, bits, start, count)
+        blake3_arch::find_pow_nonce(Isa::detect(), &KEY, seed, bits, start, count)
     }
 }
 
@@ -255,48 +210,22 @@ impl Hasher for Keccak256 {
     }
 
     fn hash(domain: Domain, bytes: &[u8]) -> Digest {
-        crate::keccak::keccak256_with_key_lanes(&domain.key_lanes(), bytes)
+        keccak_arch::keccak256_with_key_lanes(Isa::detect(), &domain.key_lanes(), bytes)
     }
 
     fn hash_challenge(seed: &Digest, counter: u64) -> Digest {
         const KEY: [u64; 4] = Domain::Challenge.key_lanes();
-        crate::keccak::hash_challenge_lanes(&KEY, seed, counter)
+        keccak_arch::hash_challenge_lanes(Isa::detect(), &KEY, seed, counter)
     }
 
     fn hash_nodes(children: &[Digest], out: &mut [Digest]) {
-        assert!(out.len() == children.len().div_ceil(2));
         const KEY: [u64; 4] = Domain::MerkleNode.key_lanes();
-        let (c2, c_rem2) = children.as_chunks::<4>();
-        let (o2, o_rem2) = out.split_at_mut(c2.len() * 2);
-        for (grp, dst) in c2.iter().zip(o2.as_chunks_mut::<2>().0.iter_mut()) {
-            *dst = crate::keccak::keccak256_node_pair_2x(&KEY, grp);
-        }
-        let (pairs, single) = c_rem2.as_chunks::<2>();
-        assert!(o_rem2.len() == pairs.len() + single.len());
-        for (pair, dst) in pairs.iter().zip(o_rem2.iter_mut()) {
-            *dst = crate::keccak::keccak256_node_pair(&KEY, &pair[0], &pair[1]);
-        }
-        if let Some(last) = single.first() {
-            o_rem2[pairs.len()] = crate::keccak::keccak256_with_key_lanes(&KEY, last);
-        }
+        keccak_arch::hash_nodes(Isa::detect(), &KEY, children, out);
     }
 
     fn hash_equal_len_batch(domain: Domain, inputs: &[u8], input_len: usize, out: &mut [Digest]) {
-        assert!(inputs.len() == input_len * out.len());
         let key = domain.key_lanes();
-        let (o2, o_rem2) = out.as_chunks_mut::<2>();
-        let mut offset = 0;
-        for dst in o2 {
-            let s0 = &inputs[offset..offset + input_len];
-            let s1 = &inputs[offset + input_len..offset + 2 * input_len];
-            *dst = crate::keccak::keccak256_domain_2x(&key, s0, s1);
-            offset += 2 * input_len;
-        }
-        for dst in o_rem2 {
-            *dst = crate::keccak::keccak256_with_key_lanes(&key, &inputs[offset..offset + input_len]);
-            offset += input_len;
-        }
-        assert!(offset == inputs.len());
+        keccak_arch::hash_equal_len_batch(Isa::detect(), &key, inputs, input_len, out);
     }
 
     fn hash_rows_range<F: Field>(
@@ -308,34 +237,26 @@ impl Hasher for Keccak256 {
     ) {
         assert!(!rows.is_empty());
         assert!(out.len() == count);
-        #[cfg(all(target_arch = "aarch64", target_feature = "sha3", target_endian = "little"))]
-        if F::BYTES == 16 || F::BYTES == 32 {
-            const KEY: [u64; 4] = Domain::MerkleLeaf.key_lanes();
-            let (o3, rem3) = out.as_chunks_mut::<3>();
-            if !o3.is_empty() {
-                crate::keccak::hash_rows_3x_direct(&KEY, rows, start, o3);
-            }
-            let d3 = o3.len() * 3;
-            let (o2, rem2) = rem3.as_chunks_mut::<2>();
-            if !o2.is_empty() {
-                crate::keccak::hash_rows_2x_direct(&KEY, rows, start + d3, o2);
-            }
-            if !rem2.is_empty() {
-                let done = d3 + o2.len() * 2;
-                crate::merkle::hash_rows_scratch::<Self, F>(rows, start + done, rem2.len(), scratch, rem2);
-            }
-            return;
+        const KEY: [u64; 4] = Domain::MerkleLeaf.key_lanes();
+        let done = keccak_arch::hash_rows_direct(Isa::detect(), &KEY, rows, start, out);
+        if done < count {
+            crate::merkle::hash_rows_scratch::<Self, F>(
+                rows,
+                start + done,
+                count - done,
+                scratch,
+                &mut out[done..],
+            );
         }
-        crate::merkle::hash_rows_scratch::<Self, F>(rows, start, count, scratch, out);
     }
 
     fn pow_bits(seed: &Digest, nonce: u64) -> u32 {
         const KEY: [u64; 4] = Domain::ProofOfWork.key_lanes();
-        crate::keccak::pow_bits(&KEY, seed, nonce)
+        keccak_arch::pow_bits(Isa::detect(), &KEY, seed, nonce)
     }
 
     fn find_pow_nonce(seed: &Digest, bits: u32, start: u64, count: usize) -> Option<u64> {
         const KEY: [u64; 4] = Domain::ProofOfWork.key_lanes();
-        crate::keccak::find_pow_nonce(&KEY, seed, bits, start, count)
+        keccak_arch::find_pow_nonce(Isa::detect(), &KEY, seed, bits, start, count)
     }
 }

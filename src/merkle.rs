@@ -1,3 +1,4 @@
+use crate::arch::CacheProfile;
 use crate::error::{Error, Result};
 use crate::field::Field;
 use crate::hash::{Digest, Domain, Hasher};
@@ -14,8 +15,6 @@ const PRUNE_SKIP_NARROW: usize = 5;
 const PRUNE_SKIP_WIDE: usize = 3;
 const PRUNE_LEAF_NARROW_MAX: usize = 1024;
 const OPEN_PARALLEL_WORK_MIN: usize = 8192;
-const LEAF_TILE_MAX: usize = 8;
-const LEAF_TILE_BYTES_MAX: usize = 16384;
 
 fn subtree_piece_min(num_subtrees: usize, leaf_len_bytes: usize) -> usize {
     assert!(num_subtrees > 0 && leaf_len_bytes >= 8);
@@ -53,24 +52,19 @@ pub fn leaf_digest<H: Hasher, F: Field>(position: usize, column: impl IntoIterat
     hasher.finalize()
 }
 
-fn leaf_tile_len(leaf_len_bytes: usize) -> usize {
-    assert!(leaf_len_bytes >= 8);
-    let tile = if LEAF_TILE_MAX * leaf_len_bytes <= LEAF_TILE_BYTES_MAX { LEAF_TILE_MAX } else { 4 };
-    assert!(tile == 4 || tile == LEAF_TILE_MAX);
-    tile
-}
-
-pub(crate) fn hash_rows_scratch<H: Hasher, F: Field>(
+pub(crate) fn hash_rows_scratch_with<F: Field>(
     rows: &[Vec<F>],
     start: usize,
     count: usize,
+    profile: CacheProfile,
     scratch: &mut Vec<u8>,
     out: &mut [Digest],
+    mut hash_batch: impl FnMut(&[u8], usize, &mut [Digest]),
 ) {
     assert!(!rows.is_empty());
     assert!(out.len() == count);
     let leaf_len_bytes = 8 + rows.len() * F::BYTES;
-    let tile_cap = leaf_tile_len(leaf_len_bytes);
+    let tile_cap = profile.merkle_leaf_tile_len(leaf_len_bytes);
     let need_bytes = tile_cap * leaf_len_bytes;
     if scratch.len() < need_bytes {
         scratch.resize(need_bytes, 0);
@@ -92,15 +86,28 @@ pub(crate) fn hash_rows_scratch<H: Hasher, F: Field>(
             }
         }
         let used_bytes = batch * leaf_len_bytes;
-        H::hash_equal_len_batch(
-            Domain::MerkleLeaf,
-            &scratch[..used_bytes],
-            leaf_len_bytes,
-            &mut out[done..done + batch],
-        );
+        hash_batch(&scratch[..used_bytes], leaf_len_bytes, &mut out[done..done + batch]);
         done += batch;
     }
     assert!(done == count);
+}
+
+pub(crate) fn hash_rows_scratch<H: Hasher, F: Field>(
+    rows: &[Vec<F>],
+    start: usize,
+    count: usize,
+    scratch: &mut Vec<u8>,
+    out: &mut [Digest],
+) {
+    hash_rows_scratch_with(
+        rows,
+        start,
+        count,
+        CacheProfile::detect(),
+        scratch,
+        out,
+        |inputs, input_len, dst| H::hash_equal_len_batch(Domain::MerkleLeaf, inputs, input_len, dst),
+    );
 }
 
 fn level_lengths(len: usize, levels_count: usize) -> Vec<usize> {

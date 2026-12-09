@@ -1,5 +1,8 @@
-use crate::field::{BinaryField, Field, Gf2_128, precompute_mul_pair};
+use crate::arch::gf2;
+use crate::arch::{CacheProfile, Isa};
+use crate::field::{BinaryField, Field, Gf2_128, Gf2_256};
 use crate::parallel;
+use std::any::TypeId;
 use std::mem::MaybeUninit;
 use std::slice;
 use std::sync::OnceLock;
@@ -41,62 +44,139 @@ impl<F: BinaryField> RsField for F {
     }
 
     fn encode(coefficients: &[Self], len: usize) -> Vec<Self> {
-        encode_parts(&[coefficients], len, true)
+        encode_parts_with(&[coefficients], len, true, Isa::detect(), CacheProfile::detect())
     }
 
     fn encode_parts(parts: &[&[Self]], len: usize, allow_parallel: bool) -> Vec<Self> {
-        encode_parts(parts, len, allow_parallel)
+        encode_parts_with(parts, len, allow_parallel, Isa::detect(), CacheProfile::detect())
     }
 
     fn encode_batch<const P: usize>(rows: &[[&[Self]; P]], len: usize) -> Vec<Vec<Self>> {
-        encode_batch(rows, len)
+        encode_batch_with(rows, len, Isa::detect(), CacheProfile::detect())
     }
 
     fn evaluate_at(coefficients: &[Self], index: usize) -> Self {
-        assert!(index < MAX_DOMAIN_SIZE);
-        let x = Domain::get().point(index);
-        F::eval_horner_base(coefficients, x)
+        evaluate_at_with(coefficients, index, Isa::detect())
     }
 
     fn add_transposed_queries(dst: &mut [Self], queries: &[(usize, Self)]) {
-        add_transposed_queries(dst, queries);
+        add_transposed_queries_with(dst, queries, Isa::detect(), CacheProfile::detect());
     }
+}
+
+#[derive(Clone, Copy)]
+struct RsExec {
+    isa: Isa,
+    profile: CacheProfile,
 }
 
 const BASIS_SIZE: usize = 32;
 const PARALLEL_THRESHOLD: usize = 1 << 14;
 const MIN_PIECE: usize = 1 << 13;
-const L1_BYTES: usize = 65536;
 const RADIX8_OUTER_MIN: usize = 64;
-const SLICE_ELEMS: usize = 1 << 14;
-const SPLIT_HALF_BYTES: usize = 4 << 20;
-const FUSED64_TILE_BYTES: usize = 4096;
-const FUSED64_MIN_HALF_BYTES: usize = 2 << 20;
-const FUSED64_SPLIT_ELEMS: usize = 4096;
-const NOVEL_TILE: usize = 512;
-const POW2_FUSED64_SLICE_BYTES: usize = 16384;
 const TRANSPOSE_MIN_LEN: usize = 4096;
 const TRANSPOSE_MIN_QUERIES: usize = 12;
 
 #[inline(always)]
-fn l1_block_len<F: Field>() -> usize {
-    (L1_BYTES / F::BYTES).max(2048)
+fn is_same<A: 'static, B: 'static>() -> bool {
+    TypeId::of::<A>() == TypeId::of::<B>()
 }
 
 #[inline(always)]
-fn fused64_tile<F: Field>() -> usize {
-    (FUSED64_TILE_BYTES / F::BYTES).max(16)
+fn cast_slice<F: 'static, T: 'static>(s: &[F]) -> &[T] {
+    assert!(is_same::<F, T>());
+    unsafe { slice::from_raw_parts(s.as_ptr().cast::<T>(), s.len()) }
 }
 
 #[inline(always)]
-fn fused64_oct_stride<F: Field>(tile: usize) -> usize {
-    8 * tile + (128 / F::BYTES).max(1)
+fn cast_slice_mut<F: 'static, T: 'static>(s: &mut [F]) -> &mut [T] {
+    assert!(is_same::<F, T>());
+    unsafe { slice::from_raw_parts_mut(s.as_mut_ptr().cast::<T>(), s.len()) }
 }
 
 #[inline(always)]
-fn use_fused64<F: Field>(half: usize) -> bool {
-    let tile = fused64_tile::<F>();
-    half >= 64 * tile && half * F::BYTES >= FUSED64_MIN_HALF_BYTES
+fn cast_val<F: Copy + 'static, T: Copy + 'static>(v: F) -> T {
+    assert!(is_same::<F, T>());
+    unsafe { std::ptr::read((&v as *const F).cast::<T>()) }
+}
+
+#[inline(always)]
+fn cast_vec<F: 'static, T: 'static>(v: Vec<F>) -> Vec<T> {
+    assert!(is_same::<F, T>());
+    let mut v = std::mem::ManuallyDrop::new(v);
+    unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<T>(), v.len(), v.capacity()) }
+}
+
+pub(crate) fn evaluate_at_with<F: BinaryField>(coefficients: &[F], index: usize, isa: Isa) -> F {
+    assert!(index < MAX_DOMAIN_SIZE);
+    let x = Domain::get().point(index);
+    gf2::eval_horner_base(isa, coefficients, x)
+}
+
+pub(crate) fn encode_parts_rs<F: RsField>(
+    parts: &[&[F]],
+    len: usize,
+    allow_parallel: bool,
+    isa: Isa,
+    profile: CacheProfile,
+) -> Vec<F> {
+    if is_same::<F, Gf2_128>() {
+        let p: Vec<&[Gf2_128]> = parts.iter().map(|s| cast_slice::<F, Gf2_128>(s)).collect();
+        return cast_vec(encode_parts_with(&p, len, allow_parallel, isa, profile));
+    }
+    if is_same::<F, Gf2_256>() {
+        let p: Vec<&[Gf2_256]> = parts.iter().map(|s| cast_slice::<F, Gf2_256>(s)).collect();
+        return cast_vec(encode_parts_with(&p, len, allow_parallel, isa, profile));
+    }
+    F::encode_parts(parts, len, allow_parallel)
+}
+
+pub(crate) fn encode_batch_rs<F: RsField, const P: usize>(
+    rows: &[[&[F]; P]],
+    len: usize,
+    isa: Isa,
+    profile: CacheProfile,
+) -> Vec<Vec<F>> {
+    if is_same::<F, Gf2_128>() {
+        let r: Vec<[&[Gf2_128]; P]> =
+            rows.iter().map(|row| std::array::from_fn(|k| cast_slice::<F, Gf2_128>(row[k]))).collect();
+        return encode_batch_with(&r, len, isa, profile).into_iter().map(cast_vec).collect();
+    }
+    if is_same::<F, Gf2_256>() {
+        let r: Vec<[&[Gf2_256]; P]> =
+            rows.iter().map(|row| std::array::from_fn(|k| cast_slice::<F, Gf2_256>(row[k]))).collect();
+        return encode_batch_with(&r, len, isa, profile).into_iter().map(cast_vec).collect();
+    }
+    F::encode_batch(rows, len)
+}
+
+pub(crate) fn evaluate_at_rs<F: RsField>(coefficients: &[F], index: usize, isa: Isa) -> F {
+    if is_same::<F, Gf2_128>() {
+        return cast_val(evaluate_at_with(cast_slice::<F, Gf2_128>(coefficients), index, isa));
+    }
+    if is_same::<F, Gf2_256>() {
+        return cast_val(evaluate_at_with(cast_slice::<F, Gf2_256>(coefficients), index, isa));
+    }
+    F::evaluate_at(coefficients, index)
+}
+
+pub(crate) fn add_transposed_queries_rs<F: RsField>(
+    dst: &mut [F],
+    queries: &[(usize, F)],
+    isa: Isa,
+    profile: CacheProfile,
+) {
+    if is_same::<F, Gf2_128>() {
+        let q: Vec<(usize, Gf2_128)> = queries.iter().map(|&(p, s)| (p, cast_val(s))).collect();
+        add_transposed_queries_with(cast_slice_mut::<F, Gf2_128>(dst), &q, isa, profile);
+        return;
+    }
+    if is_same::<F, Gf2_256>() {
+        let q: Vec<(usize, Gf2_256)> = queries.iter().map(|&(p, s)| (p, cast_val(s))).collect();
+        add_transposed_queries_with(cast_slice_mut::<F, Gf2_256>(dst), &q, isa, profile);
+        return;
+    }
+    F::add_transposed_queries(dst, queries);
 }
 
 #[inline(always)]
@@ -177,7 +257,7 @@ impl Domain {
         for (s, row) in step_mul.iter_mut().enumerate() {
             for (tz, entry) in row.iter_mut().enumerate() {
                 let idx = ((2usize << tz) - 1) << (s + 1);
-                *entry = precompute_mul_pair(point_of(idx));
+                *entry = gf2::precompute_mul_pair(point_of(idx));
             }
         }
         Self { byte_tables, step_mul }
@@ -206,9 +286,9 @@ impl Domain {
         let w2_0 = self.point(start / (2 * e));
         let w1_0 = self.point(start / e);
         let pairs = [
-            precompute_mul_pair(w4),
-            precompute_mul_pair(w2_0),
-            precompute_mul_pair(w1_0),
+            gf2::precompute_mul_pair(w4),
+            gf2::precompute_mul_pair(w2_0),
+            gf2::precompute_mul_pair(w1_0),
             self.step_mul[0][0],
             self.step_mul[1][0],
         ];
@@ -246,13 +326,14 @@ fn evaluate_octants<F: BinaryField>(
     octants: usize,
     len: usize,
     allow_parallel: bool,
+    exec: RsExec,
 ) {
     assert!((1..=8).contains(&octants) && full.len() == octants * e);
     assert!(e.is_power_of_two() && start < len);
     if !allow_parallel || full.len() < 4 * PARALLEL_THRESHOLD || octants < 2 {
         for (k, chunk) in full.chunks_exact_mut(e).enumerate() {
             if start + k * e < len {
-                evaluate_full(chunk, start + k * e, len, allow_parallel);
+                evaluate_full(chunk, start + k * e, len, allow_parallel, exec);
             }
         }
         return;
@@ -260,8 +341,8 @@ fn evaluate_octants<F: BinaryField>(
     let split = octants / 2;
     let (lo, hi) = full.split_at_mut(split * e);
     parallel::join(
-        || evaluate_octants(lo, start, e, split, len, true),
-        || evaluate_octants(hi, start + split * e, e, octants - split, len, true),
+        || evaluate_octants(lo, start, e, split, len, true, exec),
+        || evaluate_octants(hi, start + split * e, e, octants - split, len, true, exec),
     );
 }
 
@@ -275,9 +356,10 @@ fn copy_half_radix8_parallel<F: BinaryField>(
     w4: u128,
     w2: [u128; 2],
     w1: [u128; 4],
+    exec: RsExec,
 ) {
     let e = novel_low.len() / 8;
-    let slice_len = SLICE_ELEMS.min(e);
+    let slice_len = exec.profile.fft_slice_elems.min(e);
     let slices = e / slice_len;
     assert!(dst.len() == octants * e && slices * slice_len == e);
     assert!((1..=8).contains(&octants));
@@ -302,7 +384,7 @@ fn copy_half_radix8_parallel<F: BinaryField>(
                     &[]
                 }
             });
-            F::copy_half_radix8_octants_uninit(low_oct, high_oct, dst_slices, w_eff, w4, w2, w1);
+            gf2::copy_half_radix8_octants_uninit(exec.isa, low_oct, high_oct, dst_slices, w_eff, w4, w2, w1);
         }
     });
 }
@@ -314,6 +396,7 @@ fn evaluate_sub_octants<F: BinaryField>(
     sub_octants: usize,
     len: usize,
     allow_parallel: bool,
+    exec: RsExec,
 ) {
     assert!((1..=64).contains(&sub_octants) && full.len() == sub_octants * e2);
     assert!(e2.is_power_of_two() && start < len);
@@ -321,7 +404,7 @@ fn evaluate_sub_octants<F: BinaryField>(
         parallel::for_each_chunk_mut(full, e2, e2, |idx, chunk| {
             let sub_start = start + idx * e2;
             if sub_start < len {
-                evaluate_full(chunk, sub_start, len, false);
+                evaluate_full(chunk, sub_start, len, false, exec);
             }
         });
         return;
@@ -329,7 +412,7 @@ fn evaluate_sub_octants<F: BinaryField>(
     for (idx, chunk) in full.chunks_exact_mut(e2).enumerate() {
         let sub_start = start + idx * e2;
         if sub_start < len {
-            evaluate_full(chunk, sub_start, len, allow_parallel);
+            evaluate_full(chunk, sub_start, len, allow_parallel, exec);
         }
     }
 }
@@ -349,6 +432,7 @@ fn copy_radix64_step1_tile<F: BinaryField>(
     a_pairs: &[(u128, u128); 5],
     a_zero: bool,
     a_raw: (u128, [u128; 2], [u128; 4]),
+    isa: Isa,
 ) {
     assert!((1..=8).contains(&octants) && off + tile <= e2);
     assert!(scratch.len() >= 8 * oct_stride && 8 * tile <= oct_stride);
@@ -356,7 +440,8 @@ fn copy_radix64_step1_tile<F: BinaryField>(
     for s in 0..8 {
         let pos = s * e2 + off;
         if pos >= novel_high.len() {
-            F::copy_radix8_strided_uninit(
+            gf2::copy_radix8_strided_uninit(
+                isa,
                 &novel_low[pos..],
                 e,
                 &mut scratch[s * tile..],
@@ -378,7 +463,8 @@ fn copy_radix64_step1_tile<F: BinaryField>(
                 *slot = &mut head[s * tile..s * tile + tile];
                 rest = tail;
             }
-            F::copy_half_radix8_octants_uninit(
+            gf2::copy_half_radix8_octants_uninit(
+                isa,
                 low_oct,
                 high_oct,
                 &mut dst_vec[..octants],
@@ -391,6 +477,7 @@ fn copy_radix64_step1_tile<F: BinaryField>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_half_fused64<F: BinaryField>(
     novel_low: &[F],
     novel_high: &[F],
@@ -399,13 +486,14 @@ fn evaluate_half_fused64<F: BinaryField>(
     half_index: usize,
     len: usize,
     allow_parallel: bool,
+    exec: RsExec,
 ) {
     let half = novel_low.len();
     let e = half / 8;
     let e2 = e / 8;
     let octants = dst.len() / e;
-    let tile = fused64_tile::<F>();
-    let oct_stride = fused64_oct_stride::<F>(tile);
+    let tile = exec.profile.fft_fused64_tile::<F>();
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(tile);
     assert!(e2 >= tile && e2.is_multiple_of(tile) && (1..=8).contains(&octants));
     assert!(dst.len() == octants * e && scratch.len() >= 8 * oct_stride);
     let start = half_index * half;
@@ -421,7 +509,8 @@ fn evaluate_half_fused64<F: BinaryField>(
         if novel_high.is_empty() {
             for s in 0..8 {
                 let pos = s * e2 + off;
-                F::copy_radix8_strided_uninit(
+                gf2::copy_radix8_strided_uninit(
+                    exec.isa,
                     &novel_low[pos..],
                     e,
                     &mut scratch[s * tile..],
@@ -434,28 +523,37 @@ fn evaluate_half_fused64<F: BinaryField>(
         } else {
             copy_radix64_step1_tile(
                 novel_low, novel_high, scratch, octants, e, e2, off, tile, oct_stride, w_eff, &a_pairs,
-                a_zero, a_raw,
+                a_zero, a_raw, exec.isa,
             );
         }
         for (k, (b_pairs, b_zero)) in b_tw.iter().enumerate().take(octants) {
             let src_k =
                 unsafe { slice::from_raw_parts(scratch.as_ptr().add(k * oct_stride).cast::<F>(), 8 * tile) };
-            F::copy_radix8_strided_uninit(src_k, tile, &mut dst[k * e + off..], e2, tile, b_pairs, *b_zero);
+            gf2::copy_radix8_strided_uninit(
+                exec.isa,
+                src_k,
+                tile,
+                &mut dst[k * e + off..],
+                e2,
+                tile,
+                b_pairs,
+                *b_zero,
+            );
         }
     }
     let full = unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<F>(), dst.len()) };
-    if !allow_parallel && use_fused64::<F>(e2) {
+    if !allow_parallel && exec.profile.fft_use_fused64::<F>(e2) {
         for (idx, chunk) in full.chunks_exact_mut(e2).enumerate() {
             let sub_start = start + idx * e2;
             if sub_start + e2 <= len {
-                radix64_in_place_with(chunk, sub_start, scratch);
-                evaluate_sub_octants(chunk, sub_start, e2 / 64, 64, len, false);
+                radix64_in_place_with(chunk, sub_start, scratch, exec);
+                evaluate_sub_octants(chunk, sub_start, e2 / 64, 64, len, false, exec);
             } else if sub_start < len {
-                evaluate_full(chunk, sub_start, len, false);
+                evaluate_full(chunk, sub_start, len, false, exec);
             }
         }
     } else {
-        evaluate_sub_octants(full, start, e2, octants * 8, len, allow_parallel);
+        evaluate_sub_octants(full, start, e2, octants * 8, len, allow_parallel, exec);
     }
 }
 
@@ -466,15 +564,16 @@ fn evaluate_half_from_novel<F: BinaryField>(
     half_index: usize,
     len: usize,
     allow_parallel: bool,
+    exec: RsExec,
 ) {
     let half = novel_low.len();
     let start = half_index * half;
     assert!(half >= 1 && half.is_power_of_two() && start < len);
     assert!(novel_high.len() <= half);
-    if !allow_parallel && use_fused64::<F>(half) {
-        let oct_stride = fused64_oct_stride::<F>(fused64_tile::<F>());
+    if !allow_parallel && exec.profile.fft_use_fused64::<F>(half) {
+        let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(exec.profile.fft_fused64_tile::<F>());
         let mut scratch = vec![MaybeUninit::uninit(); 8 * oct_stride];
-        evaluate_half_fused64(novel_low, novel_high, dst, &mut scratch, half_index, len, false);
+        evaluate_half_fused64(novel_low, novel_high, dst, &mut scratch, half_index, len, false, exec);
         return;
     }
     let domain = Domain::get();
@@ -484,13 +583,15 @@ fn evaluate_half_from_novel<F: BinaryField>(
         let octants = dst.len() / e;
         assert!(dst.len() == octants * e && (1..=8).contains(&octants));
         let (w4, w2, w1) = domain.radix8_twiddles(start, e);
-        if allow_parallel && e >= 2 * SLICE_ELEMS {
-            copy_half_radix8_parallel(novel_low, novel_high, dst, octants, w_eff, w4, w2, w1);
+        if allow_parallel && e >= 2 * exec.profile.fft_slice_elems {
+            copy_half_radix8_parallel(novel_low, novel_high, dst, octants, w_eff, w4, w2, w1, exec);
         } else {
-            F::copy_half_radix8_partial_uninit(novel_low, novel_high, dst, octants, w_eff, w4, w2, w1);
+            gf2::copy_half_radix8_partial_uninit(
+                exec.isa, novel_low, novel_high, dst, octants, w_eff, w4, w2, w1,
+            );
         }
         let full = unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<F>(), dst.len()) };
-        evaluate_octants(full, start, e, octants, len, allow_parallel);
+        evaluate_octants(full, start, e, octants, len, allow_parallel, exec);
         return;
     }
     assert_eq!(dst.len(), half);
@@ -499,16 +600,16 @@ fn evaluate_half_from_novel<F: BinaryField>(
         let w = domain.point(2 * half_index);
         let w0 = domain.point(4 * half_index);
         let p2 = domain.byte_tables[0][2];
-        F::copy_half_radix4_uninit(novel_low, novel_high, dst, w_eff, w, w0, w0 ^ p2);
+        gf2::copy_half_radix4_uninit(exec.isa, novel_low, novel_high, dst, w_eff, w, w0, w0 ^ p2);
         let full = unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<F>(), half) };
         for (k, chunk) in full.chunks_exact_mut(q).enumerate() {
-            evaluate_full(chunk, start + k * q, len, allow_parallel);
+            evaluate_full(chunk, start + k * q, len, allow_parallel, exec);
         }
         return;
     }
-    F::copy_half_uninit(novel_low, novel_high, dst, w_eff);
+    gf2::copy_half_uninit(exec.isa, novel_low, novel_high, dst, w_eff);
     let full = unsafe { slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<F>(), half) };
-    evaluate_full(full, start, len, allow_parallel);
+    evaluate_full(full, start, len, allow_parallel, exec);
 }
 
 #[inline(always)]
@@ -526,6 +627,7 @@ fn xor_block_stripe<F: Field>(
     src_idx: usize,
     stride: usize,
     len: usize,
+    isa: Isa,
 ) {
     assert_ne!(dst_idx, src_idx);
     assert!(len <= stride);
@@ -533,10 +635,10 @@ fn xor_block_stripe<F: Field>(
     let src = base + src_idx * stride;
     if dst < src {
         let (left, right) = c.split_at_mut(src);
-        F::xor_slice(&mut left[dst..dst + len], &right[..len]);
+        gf2::xor_slice(isa, &mut left[dst..dst + len], &right[..len]);
     } else {
         let (left, right) = c.split_at_mut(dst);
-        F::xor_slice(&mut right[..len], &left[src..src + len]);
+        gf2::xor_slice(isa, &mut right[..len], &left[src..src + len]);
     }
 }
 
@@ -546,26 +648,33 @@ struct RawBuf<F>(*mut F, usize);
 unsafe impl<F: Send> Send for RawBuf<F> {}
 unsafe impl<F: Send> Sync for RawBuf<F> {}
 
-fn blocks_novel_stripe_forward<F: Field>(c: &mut [F], base: usize, m: usize, stride: usize, len: usize) {
+fn blocks_novel_stripe_forward<F: Field>(
+    c: &mut [F],
+    base: usize,
+    m: usize,
+    stride: usize,
+    len: usize,
+    isa: Isa,
+) {
     assert!(m.is_power_of_two() && len > 0);
     assert!(len <= stride && base + (m - 1) * stride + len <= c.len());
     if m <= 2 {
         return;
     }
     if m == 4 {
-        xor_block_stripe(c, base, 2, 3, stride, len);
-        xor_block_stripe(c, base, 1, 2, stride, len);
+        xor_block_stripe(c, base, 2, 3, stride, len, isa);
+        xor_block_stripe(c, base, 1, 2, stride, len, isa);
         return;
     }
     if m == 8 {
-        xor_block_stripe(c, base, 2, 5, stride, len);
-        xor_block_stripe(c, base, 3, 6, stride, len);
-        xor_block_stripe(c, base, 4, 7, stride, len);
-        xor_block_stripe(c, base, 1, 4, stride, len);
-        xor_block_stripe(c, base, 2, 3, stride, len);
-        xor_block_stripe(c, base, 1, 2, stride, len);
-        xor_block_stripe(c, base, 6, 7, stride, len);
-        xor_block_stripe(c, base, 5, 6, stride, len);
+        xor_block_stripe(c, base, 2, 5, stride, len, isa);
+        xor_block_stripe(c, base, 3, 6, stride, len, isa);
+        xor_block_stripe(c, base, 4, 7, stride, len, isa);
+        xor_block_stripe(c, base, 1, 4, stride, len, isa);
+        xor_block_stripe(c, base, 2, 3, stride, len, isa);
+        xor_block_stripe(c, base, 1, 2, stride, len, isa);
+        xor_block_stripe(c, base, 6, 7, stride, len, isa);
+        xor_block_stripe(c, base, 5, 6, stride, len, isa);
         return;
     }
     let km = m.trailing_zeros() as usize;
@@ -579,43 +688,50 @@ fn blocks_novel_stripe_forward<F: Field>(c: &mut [F], base: usize, m: usize, str
         for g in 0..groups {
             let b0 = g * 2 * sh;
             for j in 0..(sh - shf) {
-                xor_block_stripe(c, base, b0 + 2 * shf + j, b0 + sh + shf + j, stride, len);
+                xor_block_stripe(c, base, b0 + 2 * shf + j, b0 + sh + shf + j, stride, len, isa);
             }
             for j in 0..shf {
-                xor_block_stripe(c, base, b0 + shf + j, b0 + sh + j, stride, len);
+                xor_block_stripe(c, base, b0 + shf + j, b0 + sh + j, stride, len, isa);
             }
         }
     }
     if mm > 2 {
         for r_idx in 0..bm {
-            blocks_novel_stripe_forward(c, base + r_idx * stride, mm, bm * stride, len);
+            blocks_novel_stripe_forward(c, base + r_idx * stride, mm, bm * stride, len, isa);
         }
     }
     for g in 0..mm {
-        blocks_novel_stripe_forward(c, base + g * bm * stride, bm, stride, len);
+        blocks_novel_stripe_forward(c, base + g * bm * stride, bm, stride, len, isa);
     }
 }
 
-fn blocks_novel_stripe_transpose<F: Field>(c: &mut [F], base: usize, m: usize, stride: usize, len: usize) {
+fn blocks_novel_stripe_transpose<F: Field>(
+    c: &mut [F],
+    base: usize,
+    m: usize,
+    stride: usize,
+    len: usize,
+    isa: Isa,
+) {
     assert!(m.is_power_of_two() && len > 0);
     assert!(len <= stride && base + (m - 1) * stride + len <= c.len());
     if m <= 2 {
         return;
     }
     if m == 4 {
-        xor_block_stripe(c, base, 2, 1, stride, len);
-        xor_block_stripe(c, base, 3, 2, stride, len);
+        xor_block_stripe(c, base, 2, 1, stride, len, isa);
+        xor_block_stripe(c, base, 3, 2, stride, len, isa);
         return;
     }
     if m == 8 {
-        xor_block_stripe(c, base, 6, 5, stride, len);
-        xor_block_stripe(c, base, 7, 6, stride, len);
-        xor_block_stripe(c, base, 2, 1, stride, len);
-        xor_block_stripe(c, base, 3, 2, stride, len);
-        xor_block_stripe(c, base, 4, 1, stride, len);
-        xor_block_stripe(c, base, 5, 2, stride, len);
-        xor_block_stripe(c, base, 6, 3, stride, len);
-        xor_block_stripe(c, base, 7, 4, stride, len);
+        xor_block_stripe(c, base, 6, 5, stride, len, isa);
+        xor_block_stripe(c, base, 7, 6, stride, len, isa);
+        xor_block_stripe(c, base, 2, 1, stride, len, isa);
+        xor_block_stripe(c, base, 3, 2, stride, len, isa);
+        xor_block_stripe(c, base, 4, 1, stride, len, isa);
+        xor_block_stripe(c, base, 5, 2, stride, len, isa);
+        xor_block_stripe(c, base, 6, 3, stride, len, isa);
+        xor_block_stripe(c, base, 7, 4, stride, len, isa);
         return;
     }
     let km = m.trailing_zeros() as usize;
@@ -623,11 +739,11 @@ fn blocks_novel_stripe_transpose<F: Field>(c: &mut [F], base: usize, m: usize, s
     let bm = 1usize << pm;
     let mm = m / bm;
     for g in 0..mm {
-        blocks_novel_stripe_transpose(c, base + g * bm * stride, bm, stride, len);
+        blocks_novel_stripe_transpose(c, base + g * bm * stride, bm, stride, len, isa);
     }
     if mm > 2 {
         for r_idx in 0..bm {
-            blocks_novel_stripe_transpose(c, base + r_idx * stride, mm, bm * stride, len);
+            blocks_novel_stripe_transpose(c, base + r_idx * stride, mm, bm * stride, len, isa);
         }
     }
     for r in 0..(km - pm) {
@@ -637,48 +753,48 @@ fn blocks_novel_stripe_transpose<F: Field>(c: &mut [F], base: usize, m: usize, s
         for g in 0..groups {
             let b0 = g * 2 * sh;
             for j in 0..shf {
-                xor_block_stripe(c, base, b0 + sh + j, b0 + shf + j, stride, len);
+                xor_block_stripe(c, base, b0 + sh + j, b0 + shf + j, stride, len, isa);
             }
             for j in 0..(sh - shf) {
-                xor_block_stripe(c, base, b0 + sh + shf + j, b0 + 2 * shf + j, stride, len);
+                xor_block_stripe(c, base, b0 + sh + shf + j, b0 + 2 * shf + j, stride, len, isa);
             }
         }
     }
 }
 
-fn xor_slice_maybe_parallel<F: Field>(dst: &mut [F], src: &[F], allow_parallel: bool) {
+fn xor_slice_maybe_parallel<F: Field>(dst: &mut [F], src: &[F], allow_parallel: bool, isa: Isa) {
     assert_eq!(dst.len(), src.len());
     if allow_parallel && dst.len() >= 4 * PARALLEL_THRESHOLD {
         parallel::for_each_piece_mut(dst, MIN_PIECE, |t0, piece| {
-            F::xor_slice(piece, &src[t0..t0 + piece.len()]);
+            gf2::xor_slice(isa, piece, &src[t0..t0 + piece.len()]);
         });
     } else {
-        F::xor_slice(dst, src);
+        gf2::xor_slice(isa, dst, src);
     }
 }
 
-fn taylor_binom_forward_from<F: Field>(c: &mut [F], r_top: usize, b: usize) {
+fn taylor_binom_forward_from<F: Field>(c: &mut [F], r_top: usize, b: usize, isa: Isa) {
     assert!(r_top < BASIS_SIZE && b >= 4 && b.is_power_of_two());
     let step_half = b << r_top;
     assert_eq!(c.len(), 2 * step_half);
     let shift = 1usize << r_top;
     let (lo, hi) = c.split_at_mut(step_half + shift);
-    F::xor_slice(&mut lo[2 * shift..], hi);
+    gf2::xor_slice(isa, &mut lo[2 * shift..], hi);
     let (lo2, hi2) = c.split_at_mut(step_half);
-    F::xor_slice(&mut lo2[shift..2 * shift], &hi2[..shift]);
+    gf2::xor_slice(isa, &mut lo2[shift..2 * shift], &hi2[..shift]);
     if r_top > 0 {
         let (left, right) = c.split_at_mut(step_half);
-        taylor_binom_forward_from(left, r_top - 1, b);
-        taylor_binom_forward_from(right, r_top - 1, b);
+        taylor_binom_forward_from(left, r_top - 1, b, isa);
+        taylor_binom_forward_from(right, r_top - 1, b, isa);
     }
 }
 
-fn taylor_binom_forward<F: Field>(c: &mut [F], k: usize, p: usize, allow_parallel: bool) {
+fn taylor_binom_forward<F: Field>(c: &mut [F], k: usize, p: usize, allow_parallel: bool, isa: Isa) {
     let b = 1usize << p;
     assert_eq!(c.len(), 1usize << k);
     assert!(p < k && b >= 4);
     if !allow_parallel {
-        taylor_binom_forward_from(c, k - p - 1, b);
+        taylor_binom_forward_from(c, k - p - 1, b, isa);
         return;
     }
     for r in (0..(k - p)).rev() {
@@ -687,20 +803,20 @@ fn taylor_binom_forward<F: Field>(c: &mut [F], k: usize, p: usize, allow_paralle
         let chunk_len = 2 * step_half;
         if c.len() >= 4 * PARALLEL_THRESHOLD && c.len() / chunk_len >= 4 {
             parallel::for_each_chunk_mut(c, chunk_len, chunk_len, |_, chunk| {
-                taylor_binom_forward_from(chunk, r, b);
+                taylor_binom_forward_from(chunk, r, b, isa);
             });
             return;
         }
         for chunk in c.chunks_exact_mut(chunk_len) {
             let (lo, hi) = chunk.split_at_mut(step_half + shift);
-            xor_slice_maybe_parallel(&mut lo[2 * shift..], hi, true);
+            xor_slice_maybe_parallel(&mut lo[2 * shift..], hi, true, isa);
             let (lo2, hi2) = chunk.split_at_mut(step_half);
-            F::xor_slice(&mut lo2[shift..2 * shift], &hi2[..shift]);
+            gf2::xor_slice(isa, &mut lo2[shift..2 * shift], &hi2[..shift]);
         }
     }
 }
 
-fn taylor_binom_transpose<F: Field>(c: &mut [F], k: usize, p: usize, allow_parallel: bool) {
+fn taylor_binom_transpose<F: Field>(c: &mut [F], k: usize, p: usize, allow_parallel: bool, isa: Isa) {
     let b = 1usize << p;
     assert_eq!(c.len(), 1usize << k);
     assert!(p < k && b >= 4);
@@ -711,25 +827,25 @@ fn taylor_binom_transpose<F: Field>(c: &mut [F], k: usize, p: usize, allow_paral
         if allow_parallel && c.len() >= 4 * PARALLEL_THRESHOLD && c.len() / chunk_len >= 4 {
             parallel::for_each_chunk_mut(c, chunk_len, chunk_len, |_, chunk| {
                 let (lo2, hi2) = chunk.split_at_mut(step_half);
-                F::xor_slice(&mut hi2[..shift], &lo2[shift..2 * shift]);
+                gf2::xor_slice(isa, &mut hi2[..shift], &lo2[shift..2 * shift]);
                 let (lo, hi) = chunk.split_at_mut(step_half + shift);
-                F::xor_slice(hi, &lo[2 * shift..]);
+                gf2::xor_slice(isa, hi, &lo[2 * shift..]);
             });
         } else {
             for chunk in c.chunks_exact_mut(chunk_len) {
                 let (lo2, hi2) = chunk.split_at_mut(step_half);
-                F::xor_slice(&mut hi2[..shift], &lo2[shift..2 * shift]);
+                gf2::xor_slice(isa, &mut hi2[..shift], &lo2[shift..2 * shift]);
                 let (lo, hi) = chunk.split_at_mut(step_half + shift);
-                xor_slice_maybe_parallel(hi, &lo[2 * shift..], allow_parallel);
+                xor_slice_maybe_parallel(hi, &lo[2 * shift..], allow_parallel, isa);
             }
         }
     }
 }
 
 #[inline(always)]
-fn to_novel_8<F: Field>(c: &mut [F; 8]) {
+fn to_novel_8<F: Field>(c: &mut [F; 8], isa: Isa) {
     let (lo, hi) = c.split_at_mut(5);
-    F::xor_slice(&mut lo[2..5], hi);
+    gf2::xor_slice(isa, &mut lo[2..5], hi);
     c[1] += c[4];
     c[2] += c[3];
     c[1] += c[2];
@@ -738,36 +854,36 @@ fn to_novel_8<F: Field>(c: &mut [F; 8]) {
 }
 
 #[inline(always)]
-fn to_novel_8_transpose<F: Field>(c: &mut [F; 8]) {
+fn to_novel_8_transpose<F: Field>(c: &mut [F; 8], isa: Isa) {
     c[6] += c[5];
     c[7] += c[6];
     c[2] += c[1];
     c[3] += c[2];
     c[4] += c[1];
     let (lo, hi) = c.split_at_mut(5);
-    F::xor_slice(hi, &lo[2..5]);
+    gf2::xor_slice(isa, hi, &lo[2..5]);
 }
 
-fn to_novel_pow2_top<F: Field>(c: &mut [F], allow_parallel: bool) -> usize {
+fn to_novel_pow2_top<F: Field>(c: &mut [F], allow_parallel: bool, exec: RsExec) -> usize {
     let n = c.len();
     assert!(n >= 16 && n.is_power_of_two());
     let k = n.trailing_zeros() as usize;
     let p = split_p(k);
     let b = 1usize << p;
     let m = n / b;
-    taylor_binom_forward(c, k, p, allow_parallel);
+    taylor_binom_forward(c, k, p, allow_parallel, exec.isa);
     if m > 2 {
-        let tile = NOVEL_TILE.min(b);
+        let tile = exec.profile.fft_novel_tile.min(b);
         let tiles = b / tile;
         assert_eq!(tiles * tile, b);
         for t in 0..tiles {
-            blocks_novel_stripe_forward(c, t * tile, m, b, tile);
+            blocks_novel_stripe_forward(c, t * tile, m, b, tile, exec.isa);
         }
     }
     b
 }
 
-fn to_novel_basis_pow2<F: Field>(c: &mut [F], allow_parallel: bool) {
+fn to_novel_basis_pow2<F: Field>(c: &mut [F], allow_parallel: bool, exec: RsExec) {
     let n = c.len();
     assert!(n >= 1 && n.is_power_of_two());
     if n <= 2 {
@@ -780,22 +896,22 @@ fn to_novel_basis_pow2<F: Field>(c: &mut [F], allow_parallel: bool) {
     }
     if n == 8 {
         let arr: &mut [F; 8] = c.try_into().expect("eight elements");
-        to_novel_8(arr);
+        to_novel_8(arr, exec.isa);
         return;
     }
-    let b = to_novel_pow2_top(c, allow_parallel);
+    let b = to_novel_pow2_top(c, allow_parallel, exec);
     if allow_parallel && n >= 2 * PARALLEL_THRESHOLD {
         parallel::for_each_chunk_mut(c, b, b, |_, chunk| {
-            to_novel_basis_pow2(chunk, false);
+            to_novel_basis_pow2(chunk, false, exec);
         });
     } else {
         for chunk in c.chunks_exact_mut(b) {
-            to_novel_basis_pow2(chunk, false);
+            to_novel_basis_pow2(chunk, false, exec);
         }
     }
 }
 
-fn to_novel_basis_pow2_transpose<F: Field>(c: &mut [F], allow_parallel: bool) {
+fn to_novel_basis_pow2_transpose<F: Field>(c: &mut [F], allow_parallel: bool, exec: RsExec) {
     let n = c.len();
     assert!(n >= 1 && n.is_power_of_two());
     if n <= 2 {
@@ -808,7 +924,7 @@ fn to_novel_basis_pow2_transpose<F: Field>(c: &mut [F], allow_parallel: bool) {
     }
     if n == 8 {
         let arr: &mut [F; 8] = c.try_into().expect("eight elements");
-        to_novel_8_transpose(arr);
+        to_novel_8_transpose(arr, exec.isa);
         return;
     }
     let k = n.trailing_zeros() as usize;
@@ -817,22 +933,22 @@ fn to_novel_basis_pow2_transpose<F: Field>(c: &mut [F], allow_parallel: bool) {
     let m = n / b;
     if allow_parallel && n >= 2 * PARALLEL_THRESHOLD {
         parallel::for_each_chunk_mut(c, b, b, |_, chunk| {
-            to_novel_basis_pow2_transpose(chunk, false);
+            to_novel_basis_pow2_transpose(chunk, false, exec);
         });
     } else {
         for chunk in c.chunks_exact_mut(b) {
-            to_novel_basis_pow2_transpose(chunk, false);
+            to_novel_basis_pow2_transpose(chunk, false, exec);
         }
     }
     if m > 2 {
-        let tile = NOVEL_TILE.min(b);
+        let tile = exec.profile.fft_novel_tile.min(b);
         let tiles = b / tile;
         assert_eq!(tiles * tile, b);
         for t in 0..tiles {
-            blocks_novel_stripe_transpose(c, t * tile, m, b, tile);
+            blocks_novel_stripe_transpose(c, t * tile, m, b, tile, exec.isa);
         }
     }
-    taylor_binom_transpose(c, k, p, allow_parallel);
+    taylor_binom_transpose(c, k, p, allow_parallel, exec.isa);
 }
 
 fn xor_offsets_range<F: Field>(
@@ -842,6 +958,7 @@ fn xor_offsets_range<F: Field>(
     half: usize,
     offsets: &[usize],
     allow_parallel: bool,
+    exec: RsExec,
 ) {
     let span = end - start;
     assert!(start >= half && span > 0);
@@ -851,7 +968,7 @@ fn xor_offsets_range<F: Field>(
             let target = &mut target[start - half + offset..][..span];
             let source = &source[..span];
             parallel::for_each_piece_mut(target, 8 * MIN_PIECE, |t0, piece| {
-                F::xor_slice(piece, &source[t0..t0 + piece.len()]);
+                gf2::xor_slice(exec.isa, piece, &source[t0..t0 + piece.len()]);
             });
         }
         return;
@@ -859,20 +976,21 @@ fn xor_offsets_range<F: Field>(
     let (target_all, source_all) = coefficients.split_at_mut(start);
     let source = &source_all[..span];
     let base = start - half;
-    let tiles = span.div_ceil(NOVEL_TILE);
+    let novel_tile = exec.profile.fft_novel_tile;
+    let tiles = span.div_ceil(novel_tile);
     for tile in 0..tiles {
-        let t0 = tile * NOVEL_TILE;
-        let t1 = (t0 + NOVEL_TILE).min(span);
+        let t0 = tile * novel_tile;
+        let t1 = (t0 + novel_tile).min(span);
         let src = &source[t0..t1];
         for &offset in offsets {
             let dst = &mut target_all[base + offset + t0..base + offset + t1];
-            F::xor_slice(dst, src);
+            gf2::xor_slice(exec.isa, dst, src);
         }
     }
-    assert!(tiles * NOVEL_TILE >= span);
+    assert!(tiles * novel_tile >= span);
 }
 
-fn novel_top_step<F: Field>(coefficients: &mut [F], half: usize, allow_parallel: bool) {
+fn novel_top_step<F: Field>(coefficients: &mut [F], half: usize, allow_parallel: bool, exec: RsExec) {
     let count = coefficients.len();
     assert!(half >= 1 && half.is_power_of_two() && count > half && count <= 2 * half);
     let offsets = novel_offsets(half.trailing_zeros() as usize);
@@ -884,34 +1002,34 @@ fn novel_top_step<F: Field>(coefficients: &mut [F], half: usize, allow_parallel:
             break;
         }
         let start = half.max(end.saturating_sub(gap));
-        xor_offsets_range(coefficients, start, end, half, offsets, allow_parallel);
+        xor_offsets_range(coefficients, start, end, half, offsets, allow_parallel, exec);
         end = start;
     }
     assert_eq!(end, half);
 }
 
-fn to_novel_basis_slice<F: Field>(coefficients: &mut [F], block: usize, allow_parallel: bool) {
+fn to_novel_basis_slice<F: Field>(coefficients: &mut [F], block: usize, allow_parallel: bool, exec: RsExec) {
     let count = coefficients.len();
     assert!(block.is_power_of_two() && count <= block);
     if block <= 2 || count <= 2 {
         return;
     }
     if count == block {
-        return to_novel_basis_pow2(coefficients, allow_parallel);
+        return to_novel_basis_pow2(coefficients, allow_parallel, exec);
     }
     let half = block / 2;
     if count <= half {
-        return to_novel_basis_slice(coefficients, half, allow_parallel);
+        return to_novel_basis_slice(coefficients, half, allow_parallel, exec);
     }
-    novel_top_step(coefficients, half, allow_parallel);
+    novel_top_step(coefficients, half, allow_parallel, exec);
     let (remainder, quotient) = coefficients.split_at_mut(half);
     if !allow_parallel || half < PARALLEL_THRESHOLD {
-        to_novel_basis_pow2(remainder, allow_parallel);
-        to_novel_basis_slice(quotient, half, allow_parallel);
+        to_novel_basis_pow2(remainder, allow_parallel, exec);
+        to_novel_basis_slice(quotient, half, allow_parallel, exec);
     } else {
         parallel::join(
-            || to_novel_basis_pow2(remainder, true),
-            || to_novel_basis_slice(quotient, half, true),
+            || to_novel_basis_pow2(remainder, true, exec),
+            || to_novel_basis_slice(quotient, half, true, exec),
         );
     }
 }
@@ -930,6 +1048,7 @@ fn prepare_novel_buffer<F: BinaryField>(
     half: usize,
     alloc_len: usize,
     allow_parallel: bool,
+    exec: RsExec,
 ) -> (Vec<F>, Vec<F>) {
     assert!(count >= 2 && half >= 1 && half.is_power_of_two());
     assert!(half <= count && count <= 2 * half && alloc_len >= count);
@@ -943,10 +1062,10 @@ fn prepare_novel_buffer<F: BinaryField>(
     assert_eq!(offset, count);
     let first_init = unsafe { slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<F>(), count) };
     if count == half {
-        to_novel_basis_pow2(first_init, allow_parallel);
+        to_novel_basis_pow2(first_init, allow_parallel, exec);
         return (values, Vec::new());
     }
-    to_novel_basis_slice(first_init, 2 * half, allow_parallel);
+    to_novel_basis_slice(first_init, 2 * half, allow_parallel, exec);
     let quotient = first_init[half..count].to_vec();
     (values, quotient)
 }
@@ -956,6 +1075,7 @@ fn prepare_novel_factored<F: BinaryField>(
     count: usize,
     half: usize,
     alloc_len: usize,
+    exec: RsExec,
 ) -> (Vec<F>, Vec<F>, usize) {
     assert!(count >= 2 && half >= 16 && half.is_power_of_two());
     assert!(half <= count && count <= 2 * half && alloc_len >= count);
@@ -969,18 +1089,23 @@ fn prepare_novel_factored<F: BinaryField>(
     assert_eq!(offset, count);
     let first_init = unsafe { slice::from_raw_parts_mut(spare.as_mut_ptr().cast::<F>(), count) };
     let quotient = if count > half {
-        novel_top_step(first_init, half, false);
+        novel_top_step(first_init, half, false, exec);
         let mut quotient = first_init[half..count].to_vec();
-        to_novel_basis_slice(&mut quotient, half, false);
+        to_novel_basis_slice(&mut quotient, half, false, exec);
         quotient
     } else {
         Vec::new()
     };
-    let inner_b = to_novel_pow2_top(&mut first_init[..half], false);
+    let inner_b = to_novel_pow2_top(&mut first_init[..half], false, exec);
     (values, quotient, inner_b)
 }
 
-fn finish_batch_novel_blocks<F: BinaryField>(buffers: &mut [Vec<F>], half: usize, inner_b: usize) {
+fn finish_batch_novel_blocks<F: BinaryField>(
+    buffers: &mut [Vec<F>],
+    half: usize,
+    inner_b: usize,
+    exec: RsExec,
+) {
     assert!(!buffers.is_empty() && inner_b >= 4 && half.is_multiple_of(inner_b));
     let per_row = half / inner_b;
     let mut tasks: Vec<&mut [F]> = Vec::with_capacity(buffers.len() * per_row);
@@ -993,12 +1118,19 @@ fn finish_batch_novel_blocks<F: BinaryField>(buffers: &mut [Vec<F>], half: usize
     assert_eq!(tasks.len(), buffers.len() * per_row);
     parallel::for_each_piece_mut(&mut tasks, 1, |_, piece| {
         for slice in piece {
-            to_novel_basis_pow2(slice, false);
+            to_novel_basis_pow2(slice, false, exec);
         }
     });
 }
 
-pub(crate) fn encode_parts<F: BinaryField>(parts: &[&[F]], len: usize, allow_parallel: bool) -> Vec<F> {
+pub(crate) fn encode_parts_with<F: BinaryField>(
+    parts: &[&[F]],
+    len: usize,
+    allow_parallel: bool,
+    isa: Isa,
+    profile: CacheProfile,
+) -> Vec<F> {
+    let exec = RsExec { isa, profile };
     let count: usize = parts.iter().map(|p| p.len()).sum();
     assert!(count <= len && len <= MAX_DOMAIN_SIZE);
     if count == 0 {
@@ -1018,29 +1150,29 @@ pub(crate) fn encode_parts<F: BinaryField>(parts: &[&[F]], len: usize, allow_par
         }
         assert_eq!(offset, len);
         unsafe { values.set_len(len) };
-        to_novel_basis_pow2(&mut values, allow_parallel);
-        evaluate_full(&mut values, 0, len, allow_parallel);
+        to_novel_basis_pow2(&mut values, allow_parallel, exec);
+        evaluate_full(&mut values, 0, len, allow_parallel, exec);
         return values;
     }
     let half = encoding_half(count, len);
     let num_halves = len.div_ceil(half);
     let (alloc_len, _) = alloc_len_for(half, num_halves, len);
-    let (mut values, quotient) = prepare_novel_buffer(parts, count, half, alloc_len, allow_parallel);
+    let (mut values, quotient) = prepare_novel_buffer(parts, count, half, alloc_len, allow_parallel, exec);
     let spare = &mut values.spare_capacity_mut()[..alloc_len];
     let (first_half, rest_halves) = spare.split_at_mut(half);
     let novel_low = unsafe { slice::from_raw_parts(first_half.as_ptr().cast::<F>(), half) };
     let inner_par = allow_parallel && num_halves < parallel::threads();
     if allow_parallel && !rest_halves.is_empty() {
         parallel::for_each_chunk_mut(rest_halves, half, MIN_PIECE.min(half), |idx, dst| {
-            evaluate_half_from_novel(novel_low, &quotient, dst, idx + 1, len, inner_par);
+            evaluate_half_from_novel(novel_low, &quotient, dst, idx + 1, len, inner_par, exec);
         });
     } else {
         for (idx, dst) in rest_halves.chunks_mut(half).enumerate() {
-            evaluate_half_from_novel(novel_low, &quotient, dst, idx + 1, len, false);
+            evaluate_half_from_novel(novel_low, &quotient, dst, idx + 1, len, false, exec);
         }
     }
     let half0 = unsafe { slice::from_raw_parts_mut(first_half.as_mut_ptr().cast::<F>(), half) };
-    evaluate_full(half0, 0, len, allow_parallel);
+    evaluate_full(half0, 0, len, allow_parallel, exec);
     assert!(values.capacity() >= len);
     unsafe { values.set_len(len) };
     values
@@ -1052,9 +1184,10 @@ fn run_half0_fused64_task<F: BinaryField>(
     slice_len: usize,
     a_tw: &([(u128, u128); 5], bool),
     b_tw: &[([(u128, u128); 5], bool); 8],
+    exec: RsExec,
 ) {
-    let tile = fused64_tile::<F>();
-    let oct_stride = fused64_oct_stride::<F>(tile);
+    let tile = exec.profile.fft_fused64_tile::<F>();
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(tile);
     assert!(slice_len.is_multiple_of(tile) && scratch.len() >= 8 * oct_stride);
     assert_eq!(subs[0][0].len(), slice_len);
     let (a_pairs, a_zero) = a_tw;
@@ -1063,7 +1196,14 @@ fn run_half0_fused64_task<F: BinaryField>(
         let local = block * tile;
         for s in 0..8 {
             let src8: [&[F]; 8] = std::array::from_fn(|k| &subs[k][s][local..local + tile]);
-            F::copy_radix8_to_strided_uninit(src8, &mut scratch[s * tile..], oct_stride, a_pairs, *a_zero);
+            gf2::copy_radix8_to_strided_uninit(
+                exec.isa,
+                src8,
+                &mut scratch[s * tile..],
+                oct_stride,
+                a_pairs,
+                *a_zero,
+            );
         }
         for (k, (b_pairs, b_zero)) in b_tw.iter().enumerate() {
             let src_k =
@@ -1079,15 +1219,20 @@ fn run_half0_fused64_task<F: BinaryField>(
                 as_uninit_slice_mut(&mut d6[local..local + tile]),
                 as_uninit_slice_mut(&mut d7[local..local + tile]),
             ];
-            F::copy_radix8_from_strided_uninit(src_k, tile, out8, b_pairs, *b_zero);
+            gf2::copy_radix8_from_strided_uninit(exec.isa, src_k, tile, out8, b_pairs, *b_zero);
         }
     }
 }
 
-fn run_sub_octant_tasks<F: BinaryField>(sub_tasks: &mut [(usize, &mut [F])], e2: usize, len: usize) {
+fn run_sub_octant_tasks<F: BinaryField>(
+    sub_tasks: &mut [(usize, &mut [F])],
+    e2: usize,
+    len: usize,
+    exec: RsExec,
+) {
     assert!(!sub_tasks.is_empty() && e2.is_power_of_two() && len > 0);
-    let oct_stride = fused64_oct_stride::<F>(fused64_tile::<F>());
-    let scratch_len = if use_fused64::<F>(e2) { 8 * oct_stride } else { 0 };
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(exec.profile.fft_fused64_tile::<F>());
+    let scratch_len = if exec.profile.fft_use_fused64::<F>(e2) { 8 * oct_stride } else { 0 };
     assert!(scratch_len == 0 || e2.is_multiple_of(64));
     parallel::for_each_piece_mut_with(
         sub_tasks,
@@ -1096,22 +1241,27 @@ fn run_sub_octant_tasks<F: BinaryField>(sub_tasks: &mut [(usize, &mut [F])], e2:
         |scratch, _, piece| {
             for (start, chunk) in piece {
                 if !scratch.is_empty() && *start + chunk.len() <= len {
-                    radix64_in_place_with(chunk, *start, scratch);
-                    evaluate_sub_octants(chunk, *start, chunk.len() / 64, 64, len, false);
+                    radix64_in_place_with(chunk, *start, scratch, exec);
+                    evaluate_sub_octants(chunk, *start, chunk.len() / 64, 64, len, false, exec);
                 } else {
-                    evaluate_full(chunk, *start, len, false);
+                    evaluate_full(chunk, *start, len, false, exec);
                 }
             }
         },
     );
 }
 
-fn evaluate_batch_half0_fused64<F: BinaryField>(buffers: &mut [Vec<F>], half: usize, len: usize) {
+fn evaluate_batch_half0_fused64<F: BinaryField>(
+    buffers: &mut [Vec<F>],
+    half: usize,
+    len: usize,
+    exec: RsExec,
+) {
     let e = half / 8;
     let e2 = e / 8;
-    let slice_len = FUSED64_SPLIT_ELEMS.min(e2);
+    let slice_len = exec.profile.fft_fused64_split_elems.min(e2);
     let slices = e2 / slice_len;
-    let oct_stride = fused64_oct_stride::<F>(fused64_tile::<F>());
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(exec.profile.fft_fused64_tile::<F>());
     assert!(!buffers.is_empty() && slices >= 1 && slices * slice_len == e2);
     assert!(half <= len && half.is_multiple_of(64));
     let domain = Domain::get();
@@ -1138,7 +1288,7 @@ fn evaluate_batch_half0_fused64<F: BinaryField>(buffers: &mut [Vec<F>], half: us
             || vec![MaybeUninit::uninit(); 8 * oct_stride],
             |scratch, _, piece| {
                 for subs in piece {
-                    run_half0_fused64_task(subs, scratch, slice_len, &a_tw, &b_tw);
+                    run_half0_fused64_task(subs, scratch, slice_len, &a_tw, &b_tw, exec);
                 }
             },
         );
@@ -1150,19 +1300,19 @@ fn evaluate_batch_half0_fused64<F: BinaryField>(buffers: &mut [Vec<F>], half: us
             sub_tasks.push((idx * e2, chunk));
         }
     }
-    run_sub_octant_tasks(&mut sub_tasks, e2, len);
+    run_sub_octant_tasks(&mut sub_tasks, e2, len, exec);
 }
 
-fn evaluate_batch_half0<F: BinaryField>(buffers: &mut [Vec<F>], half: usize, len: usize) {
+fn evaluate_batch_half0<F: BinaryField>(buffers: &mut [Vec<F>], half: usize, len: usize, exec: RsExec) {
     assert!(!buffers.is_empty() && half >= 1 && half.is_power_of_two());
-    if use_fused64::<F>(half) && half <= len {
-        return evaluate_batch_half0_fused64(buffers, half, len);
+    if exec.profile.fft_use_fused64::<F>(half) && half <= len {
+        return evaluate_batch_half0_fused64(buffers, half, len, exec);
     }
     if buffers.len() < 2 * parallel::threads() && half >= RADIX8_OUTER_MIN && half <= len {
         let e = half / 8;
         let domain = Domain::get();
         let (w4, w2, w1) = domain.radix8_twiddles(0, e);
-        let slice_len = if e >= 2 * SLICE_ELEMS { SLICE_ELEMS } else { e };
+        let slice_len = if e >= 2 * exec.profile.fft_slice_elems { exec.profile.fft_slice_elems } else { e };
         let slices_per_row = e / slice_len;
         assert_eq!(slices_per_row * slice_len, e);
         {
@@ -1177,7 +1327,7 @@ fn evaluate_batch_half0<F: BinaryField>(buffers: &mut [Vec<F>], half: usize, len
             parallel::for_each_piece_mut(&mut r8_tasks, 1, |_, piece| {
                 for task in piece {
                     let [o0, o1, o2, o3, o4, o5, o6, o7] = task;
-                    F::butterfly_radix8_octants([o0, o1, o2, o3, o4, o5, o6, o7], w4, w2, w1);
+                    gf2::butterfly_radix8_octants(exec.isa, [o0, o1, o2, o3, o4, o5, o6, o7], w4, w2, w1);
                 }
             });
         }
@@ -1190,7 +1340,7 @@ fn evaluate_batch_half0<F: BinaryField>(buffers: &mut [Vec<F>], half: usize, len
         }
         parallel::for_each_piece_mut(&mut oct_tasks, 1, |_, piece| {
             for (start, chunk) in piece {
-                evaluate_full(chunk, *start, len, false);
+                evaluate_full(chunk, *start, len, false, exec);
             }
         });
         return;
@@ -1198,7 +1348,7 @@ fn evaluate_batch_half0<F: BinaryField>(buffers: &mut [Vec<F>], half: usize, len
     parallel::for_each_piece_mut(buffers, 1, |_, piece| {
         for buf in piece {
             let h0 = unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr(), half) };
-            evaluate_full(h0, 0, len, false);
+            evaluate_full(h0, 0, len, false, exec);
         }
     });
 }
@@ -1260,12 +1410,13 @@ fn run_split_fused64_task<F: BinaryField>(
     dst_subs: &mut [[&mut [MaybeUninit<F>]; 8]],
     half: usize,
     slice_len: usize,
+    exec: RsExec,
 ) {
     let e = half / 8;
     let e2 = e / 8;
     let octants = dst_subs.len();
-    let tile = fused64_tile::<F>();
-    let oct_stride = fused64_oct_stride::<F>(tile);
+    let tile = exec.profile.fft_fused64_tile::<F>();
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(tile);
     assert!((1..=8).contains(&octants) && slice_len.is_multiple_of(tile));
     assert!(off + slice_len <= e2 && scratch.len() >= 8 * oct_stride);
     let start = half_idx * half;
@@ -1292,6 +1443,7 @@ fn run_split_fused64_task<F: BinaryField>(
             &a_pairs,
             a_zero,
             a_raw,
+            exec.isa,
         );
         for (k, sub8) in dst_subs.iter_mut().enumerate() {
             let (b_pairs, b_zero) = &b_tw[k];
@@ -1308,7 +1460,7 @@ fn run_split_fused64_task<F: BinaryField>(
                 &mut d6[local..local + tile],
                 &mut d7[local..local + tile],
             ];
-            F::copy_radix8_from_strided_uninit(src_k, tile, out8, b_pairs, *b_zero);
+            gf2::copy_radix8_from_strided_uninit(exec.isa, src_k, tile, out8, b_pairs, *b_zero);
         }
     }
 }
@@ -1319,10 +1471,11 @@ fn evaluate_batch_rest_split_fused64<F: BinaryField>(
     half: usize,
     alloc_len: usize,
     len: usize,
+    exec: RsExec,
 ) {
     let e2 = half / 64;
-    let slice_len = FUSED64_SPLIT_ELEMS.min(e2);
-    let oct_stride = fused64_oct_stride::<F>(fused64_tile::<F>());
+    let slice_len = exec.profile.fft_fused64_split_elems.min(e2);
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(exec.profile.fft_fused64_tile::<F>());
     assert!(!buffers.is_empty() && e2.is_multiple_of(slice_len));
     assert_eq!(buffers.len(), quotients.len());
     {
@@ -1350,6 +1503,7 @@ fn evaluate_batch_rest_split_fused64<F: BinaryField>(
                         dst_subs,
                         half,
                         slice_len,
+                        exec,
                     );
                 }
             },
@@ -1367,7 +1521,7 @@ fn evaluate_batch_rest_split_fused64<F: BinaryField>(
             }
         }
     }
-    run_sub_octant_tasks(&mut sub_tasks, e2, len);
+    run_sub_octant_tasks(&mut sub_tasks, e2, len, exec);
 }
 
 fn evaluate_batch_rest_split<F: BinaryField>(
@@ -1376,12 +1530,13 @@ fn evaluate_batch_rest_split<F: BinaryField>(
     half: usize,
     alloc_len: usize,
     len: usize,
+    exec: RsExec,
 ) {
-    if use_fused64::<F>(half) {
-        return evaluate_batch_rest_split_fused64(buffers, quotients, half, alloc_len, len);
+    if exec.profile.fft_use_fused64::<F>(half) {
+        return evaluate_batch_rest_split_fused64(buffers, quotients, half, alloc_len, len, exec);
     }
     let e = half / 8;
-    let slice_len = if e >= 2 * SLICE_ELEMS { SLICE_ELEMS } else { e };
+    let slice_len = if e >= 2 * exec.profile.fft_slice_elems { exec.profile.fft_slice_elems } else { e };
     let slices_per = e / slice_len;
     assert!(half >= RADIX8_OUTER_MIN && !buffers.is_empty());
     assert_eq!(slices_per * slice_len, e);
@@ -1418,7 +1573,9 @@ fn evaluate_batch_rest_split<F: BinaryField>(
                 });
                 let w_eff = domain.point(*half_idx);
                 let (w4, w2, w1) = domain.radix8_twiddles(*half_idx * half, e);
-                F::copy_half_radix8_octants_uninit(low_oct, high_oct, dst_slices, w_eff, w4, w2, w1);
+                gf2::copy_half_radix8_octants_uninit(
+                    exec.isa, low_oct, high_oct, dst_slices, w_eff, w4, w2, w1,
+                );
             }
         });
     }
@@ -1436,7 +1593,7 @@ fn evaluate_batch_rest_split<F: BinaryField>(
     }
     parallel::for_each_piece_mut(&mut oct_tasks, 1, |_, piece| {
         for (start, chunk) in piece {
-            evaluate_full(chunk, *start, len, false);
+            evaluate_full(chunk, *start, len, false, exec);
         }
     });
 }
@@ -1447,6 +1604,7 @@ fn evaluate_batch_rest_fused<F: BinaryField>(
     half: usize,
     alloc_len: usize,
     len: usize,
+    exec: RsExec,
 ) {
     let rows_len = buffers.len();
     assert_eq!(rows_len, quotients.len());
@@ -1468,8 +1626,12 @@ fn evaluate_batch_rest_fused<F: BinaryField>(
     }
     assert!(!half_tasks.is_empty());
     let novel_lows = &novel_lows;
-    let fused = use_fused64::<F>(half);
-    let scratch_len = if fused { 8 * fused64_oct_stride::<F>(fused64_tile::<F>()) } else { 0 };
+    let fused = exec.profile.fft_use_fused64::<F>(half);
+    let scratch_len = if fused {
+        8 * exec.profile.fft_fused64_oct_stride::<F>(exec.profile.fft_fused64_tile::<F>())
+    } else {
+        0
+    };
     parallel::for_each_piece_mut_with(
         &mut half_tasks,
         1,
@@ -1485,6 +1647,7 @@ fn evaluate_batch_rest_fused<F: BinaryField>(
                         *half_idx,
                         len,
                         false,
+                        exec,
                     );
                 } else {
                     evaluate_half_from_novel(
@@ -1494,6 +1657,7 @@ fn evaluate_batch_rest_fused<F: BinaryField>(
                         *half_idx,
                         len,
                         false,
+                        exec,
                     );
                 }
             }
@@ -1515,11 +1679,12 @@ fn run_pow2_fused64_slice<F: BinaryField>(
     scratch: &mut [MaybeUninit<F>],
     a_tw: &[Radix8Twiddle],
     b_tw: &[[Radix8Twiddle; 8]],
+    exec: RsExec,
 ) {
     let e = half / 8;
     let e2 = e / 8;
-    let tile = fused64_tile::<F>();
-    let oct_stride = fused64_oct_stride::<F>(tile);
+    let tile = exec.profile.fft_fused64_tile::<F>();
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(tile);
     assert!(half.is_multiple_of(64) && slice_len.is_multiple_of(tile));
     assert!(off + slice_len <= e2 && scratch.len() >= 8 * oct_stride);
     assert!(alloc_len >= (num_halves - 1) * half + last_octants * e);
@@ -1536,7 +1701,8 @@ fn run_pow2_fused64_slice<F: BinaryField>(
                 let src8: [&[F]; 8] = std::array::from_fn(|k| unsafe {
                     slice::from_raw_parts(base_ptr.add(k * e + pos), tile)
                 });
-                F::copy_radix8_to_strided_uninit(
+                gf2::copy_radix8_to_strided_uninit(
+                    exec.isa,
                     src8,
                     &mut scratch[s * tile..],
                     oct_stride,
@@ -1552,7 +1718,7 @@ fn run_pow2_fused64_slice<F: BinaryField>(
                 let dst8: [&mut [MaybeUninit<F>]; 8] = std::array::from_fn(|s| unsafe {
                     slice::from_raw_parts_mut(dst_base.add(s * e2).cast::<MaybeUninit<F>>(), tile)
                 });
-                F::copy_radix8_from_strided_uninit(src_k, tile, dst8, b_pairs, *b_zero);
+                gf2::copy_radix8_from_strided_uninit(exec.isa, src_k, tile, dst8, b_pairs, *b_zero);
             }
         }
     }
@@ -1563,6 +1729,7 @@ fn evaluate_batch_all_sub_octants<F: BinaryField>(
     e2: usize,
     alloc_len: usize,
     len: usize,
+    exec: RsExec,
 ) {
     assert!(!buffers.is_empty() && e2.is_power_of_two() && alloc_len.is_multiple_of(e2));
     assert!(alloc_len >= len);
@@ -1577,7 +1744,7 @@ fn evaluate_batch_all_sub_octants<F: BinaryField>(
             }
         }
     }
-    run_sub_octant_tasks(&mut sub_tasks, e2, len);
+    run_sub_octant_tasks(&mut sub_tasks, e2, len, exec);
 }
 
 fn evaluate_batch_pow2_fused64<F: BinaryField>(
@@ -1585,14 +1752,16 @@ fn evaluate_batch_pow2_fused64<F: BinaryField>(
     half: usize,
     alloc_len: usize,
     len: usize,
+    exec: RsExec,
 ) {
     let e = half / 8;
     let e2 = e / 8;
     let num_halves = len.div_ceil(half);
     let last_octants = (alloc_len - (num_halves - 1) * half) / e;
-    let tile = fused64_tile::<F>();
-    let oct_stride = fused64_oct_stride::<F>(tile);
-    let slice_len = (POW2_FUSED64_SLICE_BYTES / F::BYTES).max(tile).min(e2);
+    let tile = exec.profile.fft_fused64_tile::<F>();
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(tile);
+    let raw_slice = (exec.profile.fft_pow2_fused64_slice_bytes / F::BYTES).max(tile).min(e2);
+    let slice_len = 1usize << raw_slice.ilog2();
     let slices = e2 / slice_len;
     assert!(!buffers.is_empty() && num_halves >= 2 && (1..=8).contains(&last_octants));
     assert!(slices >= 1 && slices * slice_len == e2 && e2.is_multiple_of(tile));
@@ -1628,15 +1797,22 @@ fn evaluate_batch_pow2_fused64<F: BinaryField>(
                         scratch,
                         &a_tw,
                         &b_tw,
+                        exec,
                     );
                 }
             },
         );
     }
-    evaluate_batch_all_sub_octants(buffers, e2, alloc_len, len);
+    evaluate_batch_all_sub_octants(buffers, e2, alloc_len, len, exec);
 }
 
-fn encode_batch<F: BinaryField, const P: usize>(rows: &[[&[F]; P]], len: usize) -> Vec<Vec<F>> {
+pub(crate) fn encode_batch_with<F: BinaryField, const P: usize>(
+    rows: &[[&[F]; P]],
+    len: usize,
+    isa: Isa,
+    profile: CacheProfile,
+) -> Vec<Vec<F>> {
+    let exec = RsExec { isa, profile };
     assert!(!rows.is_empty() && len <= MAX_DOMAIN_SIZE);
     let count: usize = rows[0].iter().map(|part| part.len()).sum();
     let threads = parallel::threads();
@@ -1647,13 +1823,17 @@ fn encode_batch<F: BinaryField, const P: usize>(rows: &[[&[F]; P]], len: usize) 
         || rows.len() * len < 4 * PARALLEL_THRESHOLD
     {
         let allow_inner = rows.len() < threads;
-        return parallel::map_range(rows.len(), 1, |row| encode_parts(&rows[row], len, allow_inner));
+        return parallel::map_range(rows.len(), 1, |row| {
+            encode_parts_with(&rows[row], len, allow_inner, isa, profile)
+        });
     }
     let half = encoding_half(count, len);
     let num_halves = len.div_ceil(half);
     if num_halves < 2 || rows.len() * num_halves < threads {
         let allow_inner = rows.len() < threads;
-        return parallel::map_range(rows.len(), 1, |row| encode_parts(&rows[row], len, allow_inner));
+        return parallel::map_range(rows.len(), 1, |row| {
+            encode_parts_with(&rows[row], len, allow_inner, isa, profile)
+        });
     }
     let (alloc_len, _) = alloc_len_for(half, num_halves, len);
     let split_novel = half >= 2 * PARALLEL_THRESHOLD;
@@ -1662,7 +1842,7 @@ fn encode_batch<F: BinaryField, const P: usize>(rows: &[[&[F]; P]], len: usize) 
         let prepared: Vec<(Vec<F>, Vec<F>, usize)> = parallel::map_range(rows.len(), 1, |row| {
             let row_count: usize = rows[row].iter().map(|part| part.len()).sum();
             assert_eq!(row_count, count);
-            prepare_novel_factored(&rows[row], count, half, alloc_len)
+            prepare_novel_factored(&rows[row], count, half, alloc_len, exec)
         });
         inner_b = prepared[0].2;
         prepared.into_iter().map(|(v, q, _)| (v, q)).unzip()
@@ -1670,25 +1850,25 @@ fn encode_batch<F: BinaryField, const P: usize>(rows: &[[&[F]; P]], len: usize) 
         let prepared: Vec<(Vec<F>, Vec<F>)> = parallel::map_range(rows.len(), 1, |row| {
             let row_count: usize = rows[row].iter().map(|part| part.len()).sum();
             assert_eq!(row_count, count);
-            prepare_novel_buffer(&rows[row], count, half, alloc_len, false)
+            prepare_novel_buffer(&rows[row], count, half, alloc_len, false, exec)
         });
         prepared.into_iter().unzip()
     };
     if split_novel {
-        finish_batch_novel_blocks(&mut buffers, half, inner_b);
+        finish_batch_novel_blocks(&mut buffers, half, inner_b, exec);
     }
     let split_rest = rows.len() * (num_halves - 1) < 4 * threads
         && half >= RADIX8_OUTER_MIN
-        && half * F::BYTES >= SPLIT_HALF_BYTES;
-    if count == half && split_rest && use_fused64::<F>(half) {
-        evaluate_batch_pow2_fused64(&mut buffers, half, alloc_len, len);
+        && half * F::BYTES >= exec.profile.fft_split_half_bytes;
+    if count == half && split_rest && exec.profile.fft_use_fused64::<F>(half) {
+        evaluate_batch_pow2_fused64(&mut buffers, half, alloc_len, len, exec);
     } else {
         if split_rest {
-            evaluate_batch_rest_split(&mut buffers, &quotients, half, alloc_len, len);
+            evaluate_batch_rest_split(&mut buffers, &quotients, half, alloc_len, len, exec);
         } else {
-            evaluate_batch_rest_fused(&mut buffers, &quotients, half, alloc_len, len);
+            evaluate_batch_rest_fused(&mut buffers, &quotients, half, alloc_len, len, exec);
         }
-        evaluate_batch_half0(&mut buffers, half, len);
+        evaluate_batch_half0(&mut buffers, half, len, exec);
     }
     for buf in &mut buffers {
         assert!(buf.capacity() >= len);
@@ -1698,15 +1878,15 @@ fn encode_batch<F: BinaryField, const P: usize>(rows: &[[&[F]; P]], len: usize) 
     buffers
 }
 
-fn radix8_outer_at<F: BinaryField>(values: &mut [F], start: usize) {
+fn radix8_outer_at<F: BinaryField>(values: &mut [F], start: usize, isa: Isa) {
     let size = values.len();
     assert!(size >= 8 && size.is_power_of_two());
     let e = size / 8;
     let (w4, w2, w1) = Domain::get().radix8_twiddles(start, e);
-    F::butterfly_radix8_outer(values, w4, w2[0], w2[1], w1);
+    gf2::butterfly_radix8_outer(isa, values, w4, w2[0], w2[1], w1);
 }
 
-fn evaluate_radix4_one<F: BinaryField>(values: &mut [F], start: usize) {
+fn evaluate_radix4_one<F: BinaryField>(values: &mut [F], start: usize, isa: Isa) {
     let size = values.len();
     assert!(size >= 4 && size.is_power_of_two());
     let q = size / 4;
@@ -1717,16 +1897,17 @@ fn evaluate_radix4_one<F: BinaryField>(values: &mut [F], start: usize) {
     let (lo, hi) = values.split_at_mut(2 * q);
     let (v0, v1) = lo.split_at_mut(q);
     let (v2, v3) = hi.split_at_mut(q);
-    F::butterfly_radix4(v0, v1, v2, v3, w, w0, w1);
+    gf2::butterfly_radix4(isa, v0, v1, v2, v3, w, w0, w1);
 }
 
-fn evaluate_l1_pow8<F: BinaryField>(values: &mut [F], start: usize) {
+fn evaluate_l1_pow8<F: BinaryField>(values: &mut [F], start: usize, isa: Isa) {
     let size = values.len();
     assert!(size >= 8 && size.is_power_of_two());
     assert!(size.trailing_zeros().is_multiple_of(3));
     let domain = Domain::get();
     if size == 8 {
-        F::butterfly_radix8_steps(
+        gf2::butterfly_radix8_steps(
+            isa,
             values,
             domain.point(start / 4),
             domain.point(start / 2),
@@ -1736,8 +1917,9 @@ fn evaluate_l1_pow8<F: BinaryField>(values: &mut [F], start: usize) {
         return;
     }
     if size == 64 {
-        radix8_outer_at(values, start);
-        F::butterfly_radix8_steps(
+        radix8_outer_at(values, start, isa);
+        gf2::butterfly_radix8_steps(
+            isa,
             values,
             domain.point(start / 4),
             domain.point(start / 2),
@@ -1747,15 +1929,17 @@ fn evaluate_l1_pow8<F: BinaryField>(values: &mut [F], start: usize) {
         return;
     }
     if size == 512 {
-        radix8_outer_at(values, start);
-        F::butterfly_radix8_stride8(
+        radix8_outer_at(values, start, isa);
+        gf2::butterfly_radix8_stride8(
+            isa,
             values,
             domain.point(start / 32),
             domain.point(start / 16),
             domain.point(start / 8),
             &domain.step_mul,
         );
-        F::butterfly_radix8_steps(
+        gf2::butterfly_radix8_steps(
+            isa,
             values,
             domain.point(start / 4),
             domain.point(start / 2),
@@ -1764,42 +1948,44 @@ fn evaluate_l1_pow8<F: BinaryField>(values: &mut [F], start: usize) {
         );
         return;
     }
-    radix8_outer_at(values, start);
+    radix8_outer_at(values, start, isa);
     let e = size / 8;
     for (k, chunk) in values.chunks_exact_mut(e).enumerate() {
-        evaluate_l1_pow8(chunk, start + k * e);
+        evaluate_l1_pow8(chunk, start + k * e, isa);
     }
 }
 
-fn evaluate_l1<F: BinaryField>(values: &mut [F], start: usize) {
+fn evaluate_l1<F: BinaryField>(values: &mut [F], start: usize, exec: RsExec) {
     let size = values.len();
-    assert!(size >= 2 && size <= l1_block_len::<F>());
+    assert!(size >= 2 && size <= exec.profile.fft_l1_block_len::<F>());
     assert!(size.is_power_of_two());
     let domain = Domain::get();
     if size == 2 {
         let (lo, hi) = values.split_at_mut(1);
-        F::butterfly_slice(lo, hi, domain.point(start));
+        gf2::butterfly_slice(exec.isa, lo, hi, domain.point(start));
         return;
     }
     if size == 4 {
-        evaluate_radix4_one(values, start);
+        evaluate_radix4_one(values, start, exec.isa);
         return;
     }
     if size == 128 || size == 256 {
         if size == 128 {
             let (lo, hi) = values.split_at_mut(64);
-            F::butterfly_slice(lo, hi, domain.point(start / 64));
+            gf2::butterfly_slice(exec.isa, lo, hi, domain.point(start / 64));
         } else {
-            evaluate_radix4_one(values, start);
+            evaluate_radix4_one(values, start, exec.isa);
         }
-        F::butterfly_radix8_stride8(
+        gf2::butterfly_radix8_stride8(
+            exec.isa,
             values,
             domain.point(start / 32),
             domain.point(start / 16),
             domain.point(start / 8),
             &domain.step_mul,
         );
-        F::butterfly_radix8_steps(
+        gf2::butterfly_radix8_steps(
+            exec.isa,
             values,
             domain.point(start / 4),
             domain.point(start / 2),
@@ -1809,30 +1995,35 @@ fn evaluate_l1<F: BinaryField>(values: &mut [F], start: usize) {
         return;
     }
     match size.trailing_zeros() % 3 {
-        0 => evaluate_l1_pow8(values, start),
+        0 => evaluate_l1_pow8(values, start, exec.isa),
         1 => {
             let half = size / 2;
             let (lo, hi) = values.split_at_mut(half);
-            F::butterfly_slice(lo, hi, domain.point(start / half));
-            evaluate_l1_pow8(lo, start);
-            evaluate_l1_pow8(hi, start + half);
+            gf2::butterfly_slice(exec.isa, lo, hi, domain.point(start / half));
+            evaluate_l1_pow8(lo, start, exec.isa);
+            evaluate_l1_pow8(hi, start + half, exec.isa);
         }
         _ => {
             let q = size / 4;
-            evaluate_radix4_one(values, start);
+            evaluate_radix4_one(values, start, exec.isa);
             for (k, chunk) in values.chunks_exact_mut(q).enumerate() {
-                evaluate_l1_pow8(chunk, start + k * q);
+                evaluate_l1_pow8(chunk, start + k * q, exec.isa);
             }
         }
     }
 }
 
-fn radix64_in_place_with<F: BinaryField>(values: &mut [F], start: usize, scratch: &mut [MaybeUninit<F>]) {
+fn radix64_in_place_with<F: BinaryField>(
+    values: &mut [F],
+    start: usize,
+    scratch: &mut [MaybeUninit<F>],
+    exec: RsExec,
+) {
     let size = values.len();
     let e = size / 8;
     let e2 = e / 8;
-    let tile = fused64_tile::<F>();
-    let oct_stride = fused64_oct_stride::<F>(tile);
+    let tile = exec.profile.fft_fused64_tile::<F>();
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(tile);
     assert!(size.is_power_of_two() && e2 >= tile && e2.is_multiple_of(tile));
     assert!(scratch.len() >= 8 * oct_stride);
     let domain = Domain::get();
@@ -1845,7 +2036,8 @@ fn radix64_in_place_with<F: BinaryField>(values: &mut [F], start: usize, scratch
         let off = block * tile;
         for s in 0..8 {
             let pos = s * e2 + off;
-            F::copy_radix8_strided_uninit(
+            gf2::copy_radix8_strided_uninit(
+                exec.isa,
                 &values[pos..],
                 e,
                 &mut scratch[s * tile..],
@@ -1859,65 +2051,74 @@ fn radix64_in_place_with<F: BinaryField>(values: &mut [F], start: usize, scratch
             let src_k =
                 unsafe { slice::from_raw_parts(scratch.as_ptr().add(k * oct_stride).cast::<F>(), 8 * tile) };
             let dst_k = as_uninit_slice_mut(&mut values[k * e + off..]);
-            F::copy_radix8_strided_uninit(src_k, tile, dst_k, e2, tile, b_pairs, *b_zero);
+            gf2::copy_radix8_strided_uninit(exec.isa, src_k, tile, dst_k, e2, tile, b_pairs, *b_zero);
         }
     }
 }
 
-fn radix64_in_place<F: BinaryField>(values: &mut [F], start: usize) {
-    let oct_stride = fused64_oct_stride::<F>(fused64_tile::<F>());
+fn radix64_in_place<F: BinaryField>(values: &mut [F], start: usize, exec: RsExec) {
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(exec.profile.fft_fused64_tile::<F>());
     let mut scratch = vec![MaybeUninit::<F>::uninit(); 8 * oct_stride];
-    radix64_in_place_with(values, start, &mut scratch);
+    radix64_in_place_with(values, start, &mut scratch, exec);
 }
 
-fn evaluate_full<F: BinaryField>(values: &mut [F], start: usize, len: usize, allow_parallel: bool) {
+fn evaluate_full<F: BinaryField>(
+    values: &mut [F],
+    start: usize,
+    len: usize,
+    allow_parallel: bool,
+    exec: RsExec,
+) {
     let size = values.len();
     assert!(size.is_power_of_two() && start < len);
     if size == 1 {
         return;
     }
-    if size <= l1_block_len::<F>() && start + size <= len {
-        return evaluate_l1(values, start);
+    if size <= exec.profile.fft_l1_block_len::<F>() && start + size <= len {
+        return evaluate_l1(values, start, exec);
     }
-    if !allow_parallel && start + size <= len && use_fused64::<F>(size) {
-        radix64_in_place(values, start);
-        evaluate_sub_octants(values, start, size / 64, 64, len, false);
+    if !allow_parallel && start + size <= len && exec.profile.fft_use_fused64::<F>(size) {
+        radix64_in_place(values, start, exec);
+        evaluate_sub_octants(values, start, size / 64, 64, len, false, exec);
         return;
     }
     if start + size <= len && size >= RADIX8_OUTER_MIN && (!allow_parallel || size < 8 * PARALLEL_THRESHOLD) {
-        radix8_outer_at(values, start);
-        evaluate_octants(values, start, size / 8, 8, len, allow_parallel);
+        radix8_outer_at(values, start, exec.isa);
+        evaluate_octants(values, start, size / 8, 8, len, allow_parallel, exec);
         return;
     }
     let half = size / 2;
     let twiddle = Domain::get().point(start / half);
     let (low, high) = values.split_at_mut(half);
     if !allow_parallel || half < 2 * PARALLEL_THRESHOLD {
-        F::butterfly_slice(low, high, twiddle);
+        gf2::butterfly_slice(exec.isa, low, high, twiddle);
     } else {
-        parallel::for_each_pair_mut(low, high, MIN_PIECE, |l, h| F::butterfly_slice(l, h, twiddle));
+        parallel::for_each_pair_mut(low, high, MIN_PIECE, |l, h| {
+            gf2::butterfly_slice(exec.isa, l, h, twiddle)
+        });
     }
     let needs_high = start + half < len;
     if !allow_parallel || half < PARALLEL_THRESHOLD || !needs_high {
-        evaluate_full(low, start, len, allow_parallel);
+        evaluate_full(low, start, len, allow_parallel, exec);
         if needs_high {
-            evaluate_full(high, start + half, len, allow_parallel);
+            evaluate_full(high, start + half, len, allow_parallel, exec);
         }
     } else {
         parallel::join(
-            || evaluate_full(low, start, len, true),
-            || evaluate_full(high, start + half, len, true),
+            || evaluate_full(low, start, len, true, exec),
+            || evaluate_full(high, start + half, len, true, exec),
         );
     }
 }
 
-fn transpose_l1_pow8<F: BinaryField>(values: &mut [F], start: usize) {
+fn transpose_l1_pow8<F: BinaryField>(values: &mut [F], start: usize, isa: Isa) {
     let size = values.len();
     assert!(size >= 8 && size.is_power_of_two());
     assert!(size.trailing_zeros().is_multiple_of(3));
     let domain = Domain::get();
     if size == 8 {
-        F::transpose_radix8_steps(
+        gf2::transpose_radix8_steps(
+            isa,
             values,
             domain.point(start / 4),
             domain.point(start / 2),
@@ -1927,7 +2128,8 @@ fn transpose_l1_pow8<F: BinaryField>(values: &mut [F], start: usize) {
         return;
     }
     if size == 64 {
-        F::transpose_radix8_steps(
+        gf2::transpose_radix8_steps(
+            isa,
             values,
             domain.point(start / 4),
             domain.point(start / 2),
@@ -1935,18 +2137,20 @@ fn transpose_l1_pow8<F: BinaryField>(values: &mut [F], start: usize) {
             &domain.step_mul,
         );
         let (w4, w2, w1) = domain.radix8_twiddles(start, 8);
-        F::transpose_radix8_outer(values, w4, w2, w1);
+        gf2::transpose_radix8_outer(isa, values, w4, w2, w1);
         return;
     }
     if size == 512 {
-        F::transpose_radix8_steps(
+        gf2::transpose_radix8_steps(
+            isa,
             values,
             domain.point(start / 4),
             domain.point(start / 2),
             domain.point(start),
             &domain.step_mul,
         );
-        F::transpose_radix8_stride8(
+        gf2::transpose_radix8_stride8(
+            isa,
             values,
             domain.point(start / 32),
             domain.point(start / 16),
@@ -1954,24 +2158,24 @@ fn transpose_l1_pow8<F: BinaryField>(values: &mut [F], start: usize) {
             &domain.step_mul,
         );
         let (w4, w2, w1) = domain.radix8_twiddles(start, 64);
-        F::transpose_radix8_outer(values, w4, w2, w1);
+        gf2::transpose_radix8_outer(isa, values, w4, w2, w1);
         return;
     }
     let e = size / 8;
     for (k, chunk) in values.chunks_exact_mut(e).enumerate() {
-        transpose_l1_pow8(chunk, start + k * e);
+        transpose_l1_pow8(chunk, start + k * e, isa);
     }
     let (w4, w2, w1) = domain.radix8_twiddles(start, e);
-    F::transpose_radix8_outer(values, w4, w2, w1);
+    gf2::transpose_radix8_outer(isa, values, w4, w2, w1);
 }
 
-fn transpose_l1<F: BinaryField>(values: &mut [F], start: usize) {
+fn transpose_l1<F: BinaryField>(values: &mut [F], start: usize, exec: RsExec) {
     let size = values.len();
-    assert!(size >= 2 && size <= l1_block_len::<F>());
+    assert!(size >= 2 && size <= exec.profile.fft_l1_block_len::<F>());
     assert!(size.is_power_of_two());
     if size == 2 {
         let (lo, hi) = values.split_at_mut(1);
-        F::transpose_butterfly_slice(lo, hi, Domain::get().point(start));
+        gf2::transpose_butterfly_slice(exec.isa, lo, hi, Domain::get().point(start));
         return;
     }
     if size == 4 {
@@ -1982,24 +2186,24 @@ fn transpose_l1<F: BinaryField>(values: &mut [F], start: usize) {
         let (lo, hi) = values.split_at_mut(2);
         let (v0, v1) = lo.split_at_mut(1);
         let (v2, v3) = hi.split_at_mut(1);
-        F::transpose_butterfly_slice(v0, v1, w0);
-        F::transpose_butterfly_slice(v2, v3, w1);
-        F::transpose_butterfly_slice(lo, hi, w);
+        gf2::transpose_butterfly_slice(exec.isa, v0, v1, w0);
+        gf2::transpose_butterfly_slice(exec.isa, v2, v3, w1);
+        gf2::transpose_butterfly_slice(exec.isa, lo, hi, w);
         return;
     }
     match size.trailing_zeros() % 3 {
-        0 => transpose_l1_pow8(values, start),
+        0 => transpose_l1_pow8(values, start, exec.isa),
         1 => {
             let half = size / 2;
             let (lo, hi) = values.split_at_mut(half);
-            transpose_l1_pow8(lo, start);
-            transpose_l1_pow8(hi, start + half);
-            F::transpose_butterfly_slice(lo, hi, Domain::get().point(start / half));
+            transpose_l1_pow8(lo, start, exec.isa);
+            transpose_l1_pow8(hi, start + half, exec.isa);
+            gf2::transpose_butterfly_slice(exec.isa, lo, hi, Domain::get().point(start / half));
         }
         _ => {
             let q = size / 4;
             for (k, chunk) in values.chunks_exact_mut(q).enumerate() {
-                transpose_l1_pow8(chunk, start + k * q);
+                transpose_l1_pow8(chunk, start + k * q, exec.isa);
             }
             let domain = Domain::get();
             let w = domain.point(start / (2 * q));
@@ -2008,9 +2212,9 @@ fn transpose_l1<F: BinaryField>(values: &mut [F], start: usize) {
             let (lo, hi) = values.split_at_mut(2 * q);
             let (v0, v1) = lo.split_at_mut(q);
             let (v2, v3) = hi.split_at_mut(q);
-            F::transpose_butterfly_slice(v0, v1, w0);
-            F::transpose_butterfly_slice(v2, v3, w1);
-            F::transpose_butterfly_slice(lo, hi, w);
+            gf2::transpose_butterfly_slice(exec.isa, v0, v1, w0);
+            gf2::transpose_butterfly_slice(exec.isa, v2, v3, w1);
+            gf2::transpose_butterfly_slice(exec.isa, lo, hi, w);
         }
     }
 }
@@ -2022,6 +2226,7 @@ fn transpose_combine_halves<F: BinaryField>(
     has_hi: bool,
     twiddle: u128,
     allow_parallel: bool,
+    isa: Isa,
 ) -> bool {
     let half = lo.len();
     assert_eq!(half, hi.len());
@@ -2031,27 +2236,31 @@ fn transpose_combine_halves<F: BinaryField>(
         (false, false) => false,
         (true, false) => {
             if par {
-                parallel::for_each_pair_mut(lo, hi, MIN_PIECE, |l, h| F::transpose_from_low(l, h, twiddle));
+                parallel::for_each_pair_mut(lo, hi, MIN_PIECE, |l, h| {
+                    gf2::transpose_from_low(isa, l, h, twiddle)
+                });
             } else {
-                F::transpose_from_low(lo, hi, twiddle);
+                gf2::transpose_from_low(isa, lo, hi, twiddle);
             }
             true
         }
         (false, true) => {
             if par {
-                parallel::for_each_pair_mut(lo, hi, MIN_PIECE, |l, h| F::transpose_from_high(l, h, twiddle));
+                parallel::for_each_pair_mut(lo, hi, MIN_PIECE, |l, h| {
+                    gf2::transpose_from_high(isa, l, h, twiddle)
+                });
             } else {
-                F::transpose_from_high(lo, hi, twiddle);
+                gf2::transpose_from_high(isa, lo, hi, twiddle);
             }
             true
         }
         (true, true) => {
             if par {
                 parallel::for_each_pair_mut(lo, hi, MIN_PIECE, |l, h| {
-                    F::transpose_butterfly_slice(l, h, twiddle)
+                    gf2::transpose_butterfly_slice(isa, l, h, twiddle)
                 });
             } else {
-                F::transpose_butterfly_slice(lo, hi, twiddle);
+                gf2::transpose_butterfly_slice(isa, lo, hi, twiddle);
             }
             true
         }
@@ -2063,6 +2272,7 @@ fn transpose_fft_sparse<F: BinaryField>(
     start: usize,
     queries: &[(usize, F)],
     allow_parallel: bool,
+    exec: RsExec,
 ) -> bool {
     let size = out.len();
     assert!(size >= 1 && size.is_power_of_two());
@@ -2078,12 +2288,12 @@ fn transpose_fft_sparse<F: BinaryField>(
         out[0] = sum;
         return true;
     }
-    if size <= 64 || (size <= l1_block_len::<F>() && queries.len() * 8 >= size) {
+    if size <= 64 || (size <= exec.profile.fft_l1_block_len::<F>() && queries.len() * 8 >= size) {
         out.fill(F::ZERO);
         for &(pos, scale) in queries {
             out[pos - start] += scale;
         }
-        transpose_l1(out, start);
+        transpose_l1(out, start, exec);
         return true;
     }
     let half = size / 2;
@@ -2093,17 +2303,17 @@ fn transpose_fft_sparse<F: BinaryField>(
     let (has_lo, has_hi) =
         if allow_parallel && half >= PARALLEL_THRESHOLD && split > 0 && split < queries.len() {
             parallel::join(
-                || transpose_fft_sparse(lo, start, &queries[..split], true),
-                || transpose_fft_sparse(hi, mid, &queries[split..], true),
+                || transpose_fft_sparse(lo, start, &queries[..split], true, exec),
+                || transpose_fft_sparse(hi, mid, &queries[split..], true, exec),
             )
         } else {
             (
-                transpose_fft_sparse(lo, start, &queries[..split], allow_parallel),
-                transpose_fft_sparse(hi, mid, &queries[split..], allow_parallel),
+                transpose_fft_sparse(lo, start, &queries[..split], allow_parallel, exec),
+                transpose_fft_sparse(hi, mid, &queries[split..], allow_parallel, exec),
             )
         };
     let twiddle = Domain::get().point(start / half);
-    transpose_combine_halves(lo, hi, has_lo, has_hi, twiddle, allow_parallel)
+    transpose_combine_halves(lo, hi, has_lo, has_hi, twiddle, allow_parallel, exec.isa)
 }
 
 fn group_coset_ranges<F>(sorted: &[(usize, F)], n: usize) -> Vec<(usize, usize, usize)> {
@@ -2129,14 +2339,20 @@ fn group_coset_ranges<F>(sorted: &[(usize, F)], n: usize) -> Vec<(usize, usize, 
     coset_ranges
 }
 
-fn add_transposed_queries<F: BinaryField>(dst: &mut [F], queries: &[(usize, F)]) {
+pub(crate) fn add_transposed_queries_with<F: BinaryField>(
+    dst: &mut [F],
+    queries: &[(usize, F)],
+    isa: Isa,
+    profile: CacheProfile,
+) {
+    let exec = RsExec { isa, profile };
     let n = dst.len();
     if n == 0 || queries.is_empty() {
         return;
     }
     if n < TRANSPOSE_MIN_LEN || !n.is_power_of_two() || queries.len() < TRANSPOSE_MIN_QUERIES {
         for &(pos, scale) in queries {
-            F::add_powers_slice(dst, F::point(pos), scale);
+            gf2::add_powers_slice(isa, dst, F::point(pos), scale);
         }
         return;
     }
@@ -2153,11 +2369,11 @@ fn add_transposed_queries<F: BinaryField>(dst: &mut [F], queries: &[(usize, F)])
                 let (coset, s0, s1) = coset_ranges[idx];
                 if let Some((acc, scratch_slot)) = state.as_mut() {
                     let buf = scratch_slot.get_or_insert_with(|| vec![F::ZERO; n]);
-                    let _ = transpose_fft_sparse(buf, coset * n, &sorted[s0..s1], allow_inner);
-                    F::xor_slice(acc, buf);
+                    let _ = transpose_fft_sparse(buf, coset * n, &sorted[s0..s1], allow_inner, exec);
+                    gf2::xor_slice(isa, acc, buf);
                 } else {
                     let mut buf = vec![F::ZERO; n];
-                    let _ = transpose_fft_sparse(&mut buf, coset * n, &sorted[s0..s1], allow_inner);
+                    let _ = transpose_fft_sparse(&mut buf, coset * n, &sorted[s0..s1], allow_inner, exec);
                     *state = Some((buf, None));
                 }
             }
@@ -2171,19 +2387,19 @@ fn add_transposed_queries<F: BinaryField>(dst: &mut [F], queries: &[(usize, F)])
     let mut combined = partials.swap_remove(0);
     for other in &partials {
         if n < PARALLEL_THRESHOLD {
-            F::xor_slice(&mut combined, other);
+            gf2::xor_slice(isa, &mut combined, other);
         } else {
             parallel::for_each_piece_mut(&mut combined, MIN_PIECE, |start, piece| {
-                F::xor_slice(piece, &other[start..start + piece.len()]);
+                gf2::xor_slice(isa, piece, &other[start..start + piece.len()]);
             });
         }
     }
-    to_novel_basis_pow2_transpose(&mut combined, true);
+    to_novel_basis_pow2_transpose(&mut combined, true, exec);
     if n < PARALLEL_THRESHOLD {
-        F::xor_slice(dst, &combined);
+        gf2::xor_slice(isa, dst, &combined);
     } else {
         parallel::for_each_piece_mut(dst, MIN_PIECE, |start, piece| {
-            F::xor_slice(piece, &combined[start..start + piece.len()]);
+            gf2::xor_slice(isa, piece, &combined[start..start + piece.len()]);
         });
     }
     assert_eq!(combined.len(), n);

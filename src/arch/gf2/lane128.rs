@@ -1,0 +1,811 @@
+use crate::field::{Gf2_128, Gf2_256};
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+
+pub(crate) trait Lane128: Copy + 'static {
+    type V: Copy;
+    const HAS_CLMUL: bool;
+
+    unsafe fn pack_v(v: Self::V) -> Self::V;
+    unsafe fn zero() -> Self::V;
+    unsafe fn modulus() -> Self::V;
+    unsafe fn load(a: u128) -> Self::V;
+    unsafe fn store(a: Self::V) -> u128;
+    unsafe fn xor(a: Self::V, b: Self::V) -> Self::V;
+    unsafe fn xor3(a: Self::V, b: Self::V, c: Self::V) -> Self::V;
+    unsafe fn swap_lanes(a: Self::V) -> Self::V;
+    unsafe fn zip_lo(a: Self::V, b: Self::V) -> Self::V;
+    unsafe fn zip_hi(a: Self::V, b: Self::V) -> Self::V;
+    unsafe fn mul_low(a: Self::V, b: Self::V) -> Self::V;
+    unsafe fn mul_high(a: Self::V, b: Self::V) -> Self::V;
+    unsafe fn shift_up(a: Self::V) -> Self::V;
+    unsafe fn shift_down(a: Self::V) -> Self::V;
+    unsafe fn split_x7(a: Self::V) -> (Self::V, Self::V);
+    unsafe fn reduce(low: Self::V, high: Self::V) -> Self::V;
+    unsafe fn reduce_karatsuba(low_raw: Self::V, middle: Self::V, high_raw: Self::V) -> Self::V;
+    unsafe fn mul_x121(a: Self::V) -> Self::V;
+}
+
+pub(crate) trait KernelHooks<L: Lane128>: Copy + 'static {
+    unsafe fn radix8_rows_compact(
+        rows: &mut [[L::V; 8]],
+        m4: Mul128<L>,
+        m2_0: Mul128<L>,
+        m1_0: Mul128<L>,
+        p2: Mul128<L>,
+        p4: Mul128<L>,
+    );
+
+    unsafe fn radix8_rows_partial(
+        rows: &mut [[L::V; 8]],
+        m4: Mul128<L>,
+        m2_0: Mul128<L>,
+        m1_0: Mul128<L>,
+        p2: Mul128<L>,
+        p4: Mul128<L>,
+        octants: usize,
+    );
+
+    unsafe fn eval_horner_blocked_128(coefficients: &[Gf2_128], x: u128) -> Gf2_128;
+    unsafe fn eval_horner_blocked_base_256(coefficients: &[Gf2_256], x: u128) -> Gf2_256;
+    unsafe fn eval_horner_blocked_full_256(coefficients: &[Gf2_256], x: Gf2_256) -> Gf2_256;
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn copy_radix8_full_128(
+        novel_low: [&[Gf2_128]; 8],
+        novel_high: [&[Gf2_128]; 8],
+        dst: &mut [&mut [MaybeUninit<Gf2_128>]],
+        len: usize,
+        pw_eff: Mul128<L>,
+        m4: Mul128<L>,
+        m2_0: Mul128<L>,
+        m1_0: Mul128<L>,
+        p2: Mul128<L>,
+        p4: Mul128<L>,
+    );
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn copy_radix8_ragged_128(
+        novel_low: [&[Gf2_128]; 8],
+        novel_high: [&[Gf2_128]; 8],
+        dst: &mut [&mut [MaybeUninit<Gf2_128>]],
+        start: usize,
+        end: usize,
+        pw_eff: Mul128<L>,
+        tw: &[Mul128<L>; 5],
+    );
+
+    unsafe fn copy_radix8_pure_8_128(
+        novel_low: [&[Gf2_128]; 8],
+        dst: &mut [&mut [MaybeUninit<Gf2_128>]],
+        start: usize,
+        end: usize,
+        tw: &[Mul128<L>; 5],
+    );
+
+    unsafe fn copy_radix8_pure_partial_128(
+        novel_low: [&[Gf2_128]; 8],
+        dst: &mut [&mut [MaybeUninit<Gf2_128>]],
+        start: usize,
+        end: usize,
+        tw: &[Mul128<L>; 5],
+    );
+
+    unsafe fn copy_radix8_strided_8_zero_128(
+        src: &[Gf2_128],
+        src_stride: usize,
+        dst: &mut [MaybeUninit<Gf2_128>],
+        dst_stride: usize,
+        len: usize,
+        tw: &[(u128, u128); 5],
+    );
+
+    unsafe fn copy_radix8_strided_8_nonzero_128(
+        src: &[Gf2_128],
+        src_stride: usize,
+        dst: &mut [MaybeUninit<Gf2_128>],
+        dst_stride: usize,
+        len: usize,
+        tw: &[(u128, u128); 5],
+    );
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn copy_radix8_full_256(
+        novel_low: [&[Gf2_256]; 8],
+        novel_high: [&[Gf2_256]; 8],
+        dst: &mut [&mut [MaybeUninit<Gf2_256>]],
+        len: usize,
+        pw_eff: Mul128<L>,
+        m4: Mul128<L>,
+        m2_0: Mul128<L>,
+        m1_0: Mul128<L>,
+        p2: Mul128<L>,
+        p4: Mul128<L>,
+    );
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn copy_radix8_ragged_256(
+        novel_low: [&[Gf2_256]; 8],
+        novel_high: [&[Gf2_256]; 8],
+        dst: &mut [&mut [MaybeUninit<Gf2_256>]],
+        start: usize,
+        end: usize,
+        pw_eff: Mul128<L>,
+        tw: &[Mul128<L>; 5],
+    );
+
+    unsafe fn copy_radix8_pure_8_256(
+        novel_low: [&[Gf2_256]; 8],
+        dst: &mut [&mut [MaybeUninit<Gf2_256>]],
+        start: usize,
+        end: usize,
+        tw: &[Mul128<L>; 5],
+    );
+
+    unsafe fn copy_radix8_pure_partial_256(
+        novel_low: [&[Gf2_256]; 8],
+        dst: &mut [&mut [MaybeUninit<Gf2_256>]],
+        start: usize,
+        end: usize,
+        tw: &[Mul128<L>; 5],
+    );
+
+    unsafe fn copy_radix8_strided_8_zero_256(
+        src: &[Gf2_256],
+        src_stride: usize,
+        dst: &mut [MaybeUninit<Gf2_256>],
+        dst_stride: usize,
+        len: usize,
+        tw: &[(u128, u128); 5],
+    );
+
+    unsafe fn copy_radix8_strided_8_nonzero_256(
+        src: &[Gf2_256],
+        src_stride: usize,
+        dst: &mut [MaybeUninit<Gf2_256>],
+        dst_stride: usize,
+        len: usize,
+        tw: &[(u128, u128); 5],
+    );
+
+    unsafe fn radix8_stride8_chunk_256<const TRANSPOSE: bool>(
+        chunk: &mut [Gf2_256; 64],
+        twiddles: &[Mul128<L>; 5],
+    );
+}
+
+#[inline(always)]
+pub(crate) const fn precompute_mul_pair(b: u128) -> (u128, u128) {
+    let h = b >> 64;
+    let b_x64 = (b << 64) ^ h ^ (h << 1) ^ (h << 2) ^ (h << 7);
+    let lo = (b as u64 as u128) | ((b_x64 as u64 as u128) << 64);
+    let hi = (b >> 64) | (b_x64 & !((u64::MAX) as u128));
+    (lo, hi)
+}
+
+#[inline(always)]
+pub(crate) const fn twiddle_from_mul_pair(pair: (u128, u128)) -> u128 {
+    (pair.0 as u64 as u128) | ((pair.1 as u64 as u128) << 64)
+}
+
+pub(crate) struct Mul128<L: Lane128> {
+    b_lo: L::V,
+    b_hi: L::V,
+    _lane: PhantomData<L>,
+}
+
+impl<L: Lane128> Clone for Mul128<L> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Lane128> Copy for Mul128<L> {}
+
+impl<L: Lane128> Mul128<L> {
+    #[inline(always)]
+    pub(crate) unsafe fn new(b: u128) -> Self {
+        unsafe {
+            let b = L::load(b);
+            let b_x64 = L::xor(L::shift_up(b), L::mul_high(b, L::modulus()));
+            Self {
+                b_lo: L::pack_v(L::zip_lo(b, b_x64)),
+                b_hi: L::pack_v(L::zip_hi(b, b_x64)),
+                _lane: PhantomData,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn from_pair(lo: u128, hi: u128) -> Self {
+        unsafe { Self { b_lo: L::load(lo), b_hi: L::load(hi), _lane: PhantomData } }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn to_pair(self) -> (u128, u128) {
+        unsafe { (L::store(self.b_lo), L::store(self.b_hi)) }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn xor(self, other: Self) -> Self {
+        unsafe {
+            Self {
+                b_lo: L::xor(self.b_lo, other.b_lo),
+                b_hi: L::xor(self.b_hi, other.b_hi),
+                _lane: PhantomData,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn xor3(self, a: Self, b: Self) -> Self {
+        unsafe {
+            Self {
+                b_lo: L::xor3(self.b_lo, a.b_lo, b.b_lo),
+                b_hi: L::xor3(self.b_hi, a.b_hi, b.b_hi),
+                _lane: PhantomData,
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn mul_lm(self, a: L::V) -> (L::V, L::V) {
+        unsafe {
+            (
+                L::xor(L::mul_low(a, self.b_lo), L::mul_high(a, self.b_lo)),
+                L::xor(L::mul_low(a, self.b_hi), L::mul_high(a, self.b_hi)),
+            )
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn mul_v(self, a: L::V) -> L::V {
+        unsafe {
+            let (l, m) = self.mul_lm(a);
+            reduce_lm::<L>(l, m)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn mul_xor_v(self, r: L::V, a: L::V) -> L::V {
+        unsafe {
+            let l = L::xor3(r, L::mul_low(a, self.b_lo), L::mul_high(a, self.b_lo));
+            let m = L::xor(L::mul_low(a, self.b_hi), L::mul_high(a, self.b_hi));
+            reduce_lm::<L>(l, m)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn mul(self, a: u128) -> u128 {
+        unsafe { L::store(self.mul_v(L::load(a))) }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn reduce_lm<L: Lane128>(l: L::V, m: L::V) -> L::V {
+    unsafe { L::xor3(l, L::shift_up(m), L::mul_high(m, L::modulus())) }
+}
+
+pub(crate) struct Mul256<L: Lane128> {
+    c: Mul128<L>,
+    dx: Mul128<L>,
+    cd: Mul128<L>,
+}
+
+impl<L: Lane128> Clone for Mul256<L> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Lane128> Copy for Mul256<L> {}
+
+impl<L: Lane128> Mul256<L> {
+    #[inline(always)]
+    pub(crate) unsafe fn new(c: u128, d: u128) -> Self {
+        unsafe {
+            let dx = L::store(L::mul_x121(L::load(d)));
+            Self { c: Mul128::new(c), dx: Mul128::new(dx), cd: Mul128::new(c ^ d) }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) unsafe fn mul_lm_pair(self, a: L::V, b: L::V) -> ((L::V, L::V), (L::V, L::V)) {
+        unsafe {
+            let (l0, m0) = self.c.mul_lm(a);
+            let (l1, m1) = self.dx.mul_lm(b);
+            let (l2, m2) = self.cd.mul_lm(L::xor(a, b));
+            ((L::xor(l0, l1), L::xor(m0, m1)), (L::xor(l0, l2), L::xor(m0, m2)))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn mul_pair(self, a: L::V, b: L::V) -> (L::V, L::V) {
+        unsafe {
+            let ((l_lo, m_lo), (l_hi, m_hi)) = self.mul_lm_pair(a, b);
+            (reduce_lm::<L>(l_lo, m_lo), reduce_lm::<L>(l_hi, m_hi))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn mul_xor_pair(self, r0: L::V, r1: L::V, a: L::V, b: L::V) -> (L::V, L::V) {
+        unsafe {
+            let (l0, m0) = self.c.mul_lm(a);
+            let (l1, m1) = self.dx.mul_lm(b);
+            let (l2, m2) = self.cd.mul_lm(L::xor(a, b));
+            let lo = reduce_lm::<L>(L::xor3(r0, l0, l1), L::xor(m0, m1));
+            let hi = reduce_lm::<L>(L::xor3(r1, l0, l2), L::xor(m0, m2));
+            (lo, hi)
+        }
+    }
+}
+
+pub(crate) struct Acc128<L: Lane128> {
+    lo: L::V,
+    mid: L::V,
+    hi: L::V,
+    _lane: PhantomData<L>,
+}
+
+impl<L: Lane128> Clone for Acc128<L> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Lane128> Copy for Acc128<L> {}
+
+impl<L: Lane128> Acc128<L> {
+    #[inline(always)]
+    pub(crate) unsafe fn zero() -> Self {
+        unsafe { Self { lo: L::zero(), mid: L::zero(), hi: L::zero(), _lane: PhantomData } }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn precompute_aux(b: L::V) -> L::V {
+        unsafe {
+            if L::HAS_CLMUL { L::swap_lanes(b) } else { L::xor(b, L::swap_lanes(b)) }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn add_product_pre(&mut self, a: L::V, b: L::V, b_aux: L::V) {
+        unsafe {
+            self.lo = L::xor(self.lo, L::mul_low(a, b));
+            self.hi = L::xor(self.hi, L::mul_high(a, b));
+            if L::HAS_CLMUL {
+                self.mid = L::xor3(self.mid, L::mul_low(a, b_aux), L::mul_high(a, b_aux));
+            } else {
+                self.mid = L::xor(self.mid, L::mul_low(L::xor(a, L::swap_lanes(a)), b_aux));
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn add_product(&mut self, a: L::V, b: L::V) {
+        unsafe { self.add_product_pre(a, b, Self::precompute_aux(b)) };
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn merge(self, other: Self) -> Self {
+        unsafe {
+            Self {
+                lo: L::xor(self.lo, other.lo),
+                mid: L::xor(self.mid, other.mid),
+                hi: L::xor(self.hi, other.hi),
+                _lane: PhantomData,
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn resolved_mid(self) -> L::V {
+        unsafe {
+            if L::HAS_CLMUL { self.mid } else { L::xor3(self.mid, self.lo, self.hi) }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn to_wide(self) -> (L::V, L::V) {
+        unsafe {
+            let mid = self.resolved_mid();
+            (L::xor(self.lo, L::shift_up(mid)), L::xor(self.hi, L::shift_down(mid)))
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn reduce(self) -> L::V {
+        unsafe { L::reduce_karatsuba(self.lo, self.resolved_mid(), self.hi) }
+    }
+}
+
+pub(crate) struct WideAcc256<L: Lane128> {
+    ac: Acc128<L>,
+    bd: Acc128<L>,
+    cross: Acc128<L>,
+}
+
+impl<L: Lane128> Clone for WideAcc256<L> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Lane128> Copy for WideAcc256<L> {}
+
+impl<L: Lane128> WideAcc256<L> {
+    #[inline(always)]
+    pub(crate) unsafe fn zero() -> Self {
+        unsafe { Self { ac: Acc128::zero(), bd: Acc128::zero(), cross: Acc128::zero() } }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn add_product(&mut self, x: Gf2_256, y: Gf2_256) {
+        unsafe {
+            let (a, b) = (L::load(x.0), L::load(x.1));
+            let (c, d) = (L::load(y.0), L::load(y.1));
+            self.ac.add_product(a, c);
+            self.bd.add_product(b, d);
+            self.cross.add_product(L::xor(a, b), L::xor(c, d));
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn add_product_v(&mut self, a: L::V, b: L::V, c: L::V, d: L::V) {
+        unsafe {
+            self.ac.add_product(a, c);
+            self.bd.add_product(b, d);
+            self.cross.add_product(L::xor(a, b), L::xor(c, d));
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn merge(self, other: Self) -> Self {
+        unsafe {
+            Self {
+                ac: self.ac.merge(other.ac),
+                bd: self.bd.merge(other.bd),
+                cross: self.cross.merge(other.cross),
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn finish(self) -> Gf2_256 {
+        unsafe {
+            let (lo, hi) = reduce_256::<L>(self.ac.to_wide(), self.bd.to_wide(), self.cross.to_wide());
+            Gf2_256(L::store(lo), L::store(hi))
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn mul_wide<L: Lane128>(a: L::V, b: L::V) -> (L::V, L::V) {
+    unsafe {
+        let low = L::mul_low(a, b);
+        let high = L::mul_high(a, b);
+        let middle = if L::HAS_CLMUL {
+            let bs = L::swap_lanes(b);
+            L::xor(L::mul_low(a, bs), L::mul_high(a, bs))
+        } else {
+            L::xor3(L::mul_low(L::xor(a, L::swap_lanes(a)), L::xor(b, L::swap_lanes(b))), low, high)
+        };
+        (L::xor(low, L::shift_up(middle)), L::xor(high, L::shift_down(middle)))
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn reduce_256<L: Lane128>(
+    ac: (L::V, L::V),
+    bd: (L::V, L::V),
+    cross: (L::V, L::V),
+) -> (L::V, L::V) {
+    unsafe {
+        let (bd0_lo, bd0_hi) = L::split_x7(bd.0);
+        let low = L::reduce(L::xor(ac.0, bd0_lo), L::xor3(ac.1, bd0_hi, L::mul_x121(bd.1)));
+        let high = L::reduce(L::xor(ac.0, cross.0), L::xor(ac.1, cross.1));
+        (low, high)
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn mul_128<L: Lane128>(a: u128, b: u128) -> u128 {
+    unsafe {
+        let (a, b) = (L::load(a), L::load(b));
+        let low_raw = L::mul_low(a, b);
+        let high_raw = L::mul_high(a, b);
+        let middle = if L::HAS_CLMUL {
+            let bs = L::swap_lanes(b);
+            L::xor(L::mul_low(a, bs), L::mul_high(a, bs))
+        } else {
+            L::xor3(L::mul_low(L::xor(a, L::swap_lanes(a)), L::xor(b, L::swap_lanes(b))), low_raw, high_raw)
+        };
+        L::store(L::reduce_karatsuba(low_raw, middle, high_raw))
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn square_128<L: Lane128>(a: u128) -> u128 {
+    unsafe {
+        let a = L::load(a);
+        L::store(L::reduce(L::mul_low(a, a), L::mul_high(a, a)))
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn mul_256<L: Lane128>(lhs: Gf2_256, rhs: Gf2_256) -> Gf2_256 {
+    unsafe {
+        let (a, b, c, d) = (L::load(lhs.0), L::load(lhs.1), L::load(rhs.0), L::load(rhs.1));
+        let ac = mul_wide::<L>(a, c);
+        let bd = mul_wide::<L>(b, d);
+        let cross = mul_wide::<L>(L::xor(a, b), L::xor(c, d));
+        let (lo, hi) = reduce_256::<L>(ac, bd, cross);
+        Gf2_256(L::store(lo), L::store(hi))
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn square_256<L: Lane128>(x: Gf2_256) -> Gf2_256 {
+    unsafe {
+        if x.1 == 0 {
+            return Gf2_256(square_128::<L>(x.0), 0);
+        }
+        let a = square_128::<L>(x.0);
+        let b = square_128::<L>(x.1);
+        Gf2_256(L::store(L::xor(L::load(a), L::mul_x121(L::load(b)))), b)
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn mul_base_256<L: Lane128>(x: Gf2_256, w: u128) -> Gf2_256 {
+    unsafe {
+        let p = Mul128::<L>::new(w);
+        Gf2_256(p.mul(x.0), p.mul(x.1))
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn butterfly_step_v<L: Lane128>(r: L::V, q: L::V, p: Mul128<L>) -> (L::V, L::V) {
+    unsafe {
+        let nr = p.mul_xor_v(r, q);
+        (nr, L::xor(q, nr))
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn transpose_butterfly_step_v<L: Lane128>(
+    u: L::V,
+    v: L::V,
+    p: Mul128<L>,
+) -> (L::V, L::V) {
+    unsafe {
+        let nu = L::xor(u, v);
+        (nu, p.mul_xor_v(v, nu))
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn radix8_8lanes_zero_prefix<L: Lane128>(
+    v: &mut [L::V; 8],
+    m2_1: Mul128<L>,
+    m1_1: Mul128<L>,
+    m1_2: Mul128<L>,
+    m1_3: Mul128<L>,
+) {
+    unsafe {
+        for j in 0..4 {
+            v[j + 4] = L::xor(v[j + 4], v[j]);
+        }
+        for j in 0..2 {
+            v[j + 2] = L::xor(v[j + 2], v[j]);
+            (v[j + 4], v[j + 6]) = butterfly_step_v(v[j + 4], v[j + 6], m2_1);
+        }
+        v[1] = L::xor(v[1], v[0]);
+        (v[2], v[3]) = butterfly_step_v(v[2], v[3], m1_1);
+        (v[4], v[5]) = butterfly_step_v(v[4], v[5], m1_2);
+        (v[6], v[7]) = butterfly_step_v(v[6], v[7], m1_3);
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn radix8_8lanes_partial<L: Lane128>(
+    v: &mut [L::V; 8],
+    m4: Mul128<L>,
+    m2_0: Mul128<L>,
+    m1_0: Mul128<L>,
+    p2: Mul128<L>,
+    p4: Mul128<L>,
+    octants: usize,
+) {
+    assert!((1..=8).contains(&octants));
+    unsafe {
+        if octants <= 4 {
+            for j in 0..4 {
+                v[j] = m4.mul_xor_v(v[j], v[j + 4]);
+            }
+        } else {
+            for j in 0..4 {
+                (v[j], v[j + 4]) = butterfly_step_v(v[j], v[j + 4], m4);
+            }
+        }
+        if octants <= 2 {
+            for j in 0..2 {
+                v[j] = m2_0.mul_xor_v(v[j], v[j + 2]);
+            }
+        } else {
+            for j in 0..2 {
+                (v[j], v[j + 2]) = butterfly_step_v(v[j], v[j + 2], m2_0);
+            }
+        }
+        if octants > 4 {
+            let m2_1 = m2_0.xor(p2);
+            if octants <= 6 {
+                for j in 0..2 {
+                    v[j + 4] = m2_1.mul_xor_v(v[j + 4], v[j + 6]);
+                }
+            } else {
+                for j in 0..2 {
+                    (v[j + 4], v[j + 6]) = butterfly_step_v(v[j + 4], v[j + 6], m2_1);
+                }
+            }
+        }
+        let m1 = [m1_0, m1_0.xor(p2), m1_0.xor(p4), m1_0.xor3(p2, p4)];
+        let pairs = octants.div_ceil(2);
+        assert!((1..=4).contains(&pairs));
+        for j in 0..pairs {
+            if 2 * j + 1 < octants {
+                (v[2 * j], v[2 * j + 1]) = butterfly_step_v(v[2 * j], v[2 * j + 1], m1[j]);
+            } else {
+                v[2 * j] = m1[j].mul_xor_v(v[2 * j], v[2 * j + 1]);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn radix8_8lanes_twiddles<L: Lane128>(
+    v: &mut [L::V; 8],
+    m4: Mul128<L>,
+    m2: [Mul128<L>; 2],
+    m1: [Mul128<L>; 4],
+) {
+    unsafe {
+        for j in 0..4 {
+            (v[j], v[j + 4]) = butterfly_step_v(v[j], v[j + 4], m4);
+        }
+        for j in 0..2 {
+            (v[j], v[j + 2]) = butterfly_step_v(v[j], v[j + 2], m2[0]);
+            (v[j + 4], v[j + 6]) = butterfly_step_v(v[j + 4], v[j + 6], m2[1]);
+        }
+        for j in 0..4 {
+            (v[2 * j], v[2 * j + 1]) = butterfly_step_v(v[2 * j], v[2 * j + 1], m1[j]);
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn transpose_radix8_8lanes_twiddles<L: Lane128>(
+    v: &mut [L::V; 8],
+    m4: Mul128<L>,
+    m2: [Mul128<L>; 2],
+    m1: [Mul128<L>; 4],
+) {
+    unsafe {
+        for j in 0..4 {
+            (v[2 * j], v[2 * j + 1]) = transpose_butterfly_step_v(v[2 * j], v[2 * j + 1], m1[j]);
+        }
+        for j in 0..2 {
+            (v[j], v[j + 2]) = transpose_butterfly_step_v(v[j], v[j + 2], m2[0]);
+            (v[j + 4], v[j + 6]) = transpose_butterfly_step_v(v[j + 4], v[j + 6], m2[1]);
+        }
+        for j in 0..4 {
+            (v[j], v[j + 4]) = transpose_butterfly_step_v(v[j], v[j + 4], m4);
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn radix8_rows_compact_body<L: Lane128>(
+    rows: &mut [[L::V; 8]],
+    m4: Mul128<L>,
+    m2_0: Mul128<L>,
+    m1_0: Mul128<L>,
+    p2: Mul128<L>,
+    p4: Mul128<L>,
+) {
+    let len = rows.len();
+    assert!(len >= 1);
+    unsafe {
+        let m2_1 = m2_0.xor(p2);
+        let m1_1 = m1_0.xor(p2);
+        let m1_2 = m1_0.xor(p4);
+        let m1_3 = m1_1.xor(p4);
+        let m2 = [m2_0, m2_1];
+        let m1 = [m1_0, m1_1, m1_2, m1_3];
+        for row in rows.iter_mut() {
+            radix8_8lanes_twiddles(row, m4, m2, m1);
+        }
+    }
+    assert_eq!(rows.len(), len);
+}
+
+#[inline(always)]
+pub(crate) unsafe fn radix8_rows_partial_body<L: Lane128>(
+    rows: &mut [[L::V; 8]],
+    m4: Mul128<L>,
+    m2_0: Mul128<L>,
+    m1_0: Mul128<L>,
+    p2: Mul128<L>,
+    p4: Mul128<L>,
+    octants: usize,
+) {
+    let len = rows.len();
+    assert!(len >= 1 && (1..=8).contains(&octants));
+    unsafe {
+        for row in rows.iter_mut() {
+            radix8_8lanes_partial(row, m4, m2_0, m1_0, p2, p4, octants);
+        }
+    }
+    assert_eq!(rows.len(), len);
+}
+
+#[inline(always)]
+pub(crate) unsafe fn radix8_8lanes_compact<L: Lane128>(
+    v: &mut [L::V; 8],
+    m4: Mul128<L>,
+    m2_0: Mul128<L>,
+    m1_0: Mul128<L>,
+    p2: Mul128<L>,
+    p4: Mul128<L>,
+) {
+    unsafe {
+        for j in 0..4 {
+            (v[j], v[j + 4]) = butterfly_step_v(v[j], v[j + 4], m4);
+        }
+        let m2_1 = m2_0.xor(p2);
+        for j in 0..2 {
+            (v[j], v[j + 2]) = butterfly_step_v(v[j], v[j + 2], m2_0);
+            (v[j + 4], v[j + 6]) = butterfly_step_v(v[j + 4], v[j + 6], m2_1);
+        }
+        (v[0], v[1]) = butterfly_step_v(v[0], v[1], m1_0);
+        let m1_1 = m1_0.xor(p2);
+        (v[2], v[3]) = butterfly_step_v(v[2], v[3], m1_1);
+        let m1_3 = m1_1.xor(p4);
+        (v[6], v[7]) = butterfly_step_v(v[6], v[7], m1_3);
+        let m1_2 = m1_0.xor(p4);
+        (v[4], v[5]) = butterfly_step_v(v[4], v[5], m1_2);
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn transpose_radix8_8lanes_compact<L: Lane128>(
+    v: &mut [L::V; 8],
+    m4: Mul128<L>,
+    m2_0: Mul128<L>,
+    m1_0: Mul128<L>,
+    p2: Mul128<L>,
+    p4: Mul128<L>,
+) {
+    unsafe {
+        (v[0], v[1]) = transpose_butterfly_step_v(v[0], v[1], m1_0);
+        let m1_1 = m1_0.xor(p2);
+        (v[2], v[3]) = transpose_butterfly_step_v(v[2], v[3], m1_1);
+        let m1_3 = m1_1.xor(p4);
+        (v[6], v[7]) = transpose_butterfly_step_v(v[6], v[7], m1_3);
+        let m1_2 = m1_0.xor(p4);
+        (v[4], v[5]) = transpose_butterfly_step_v(v[4], v[5], m1_2);
+        let m2_1 = m2_0.xor(p2);
+        for j in 0..2 {
+            (v[j], v[j + 2]) = transpose_butterfly_step_v(v[j], v[j + 2], m2_0);
+            (v[j + 4], v[j + 6]) = transpose_butterfly_step_v(v[j + 4], v[j + 6], m2_1);
+        }
+        for j in 0..4 {
+            (v[j], v[j + 4]) = transpose_butterfly_step_v(v[j], v[j + 4], m4);
+        }
+    }
+}
