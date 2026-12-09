@@ -303,6 +303,86 @@ fn encoding_shapes<F: RsField>() -> Result<(), String> {
     Ok(())
 }
 
+fn encode_batch_matches<F: RsField>(
+    prng: &mut Prng,
+    rows_count: usize,
+    count: usize,
+    len: usize,
+) -> Result<(), String> {
+    assert!(rows_count >= 1 && count >= 1 && count <= len);
+    let rows: Vec<Vec<F>> = (0..rows_count).map(|_| uniforms(prng, count)).collect();
+    let parts: Vec<[&[F]; 1]> = rows.iter().map(|row| [row.as_slice()]).collect();
+    let encoded = F::encode_batch(&parts, len);
+    ensure(encoded.len() == rows_count, || {
+        format!("{}: encode_batch returned {} rows for {rows_count}", F::NAME, encoded.len())
+    })?;
+    let serial_first = zo0k::parallel::with_single_thread(|| F::encode(&rows[0], len));
+    ensure(encoded[0] == serial_first, || {
+        format!("{}: batch row 0 differs from serial encode for count {count} len {len}", F::NAME)
+    })?;
+    let mut first_positions: Vec<usize> = [0, 1, count / 2, count - 1, count, count + 1, len - 2, len - 1]
+        .into_iter()
+        .filter(|&pos| pos < len)
+        .collect();
+    for _ in 0..4 {
+        first_positions.push(prng.below(len));
+    }
+    for &index in &first_positions {
+        let expected = horner(&rows[0], F::point(index));
+        ensure(encoded[0][index] == expected, || {
+            format!("{}: batch row 0 count {count} len {len} index {index}", F::NAME)
+        })?;
+    }
+    for (row_idx, (coeffs, codeword)) in rows.iter().zip(&encoded).enumerate().skip(1) {
+        ensure(codeword.len() == len, || {
+            format!("{}: row {row_idx} length {} != {len}", F::NAME, codeword.len())
+        })?;
+        for index in [0, count.min(len - 1), len - 1, prng.below(len)] {
+            let expected = horner(coeffs, F::point(index));
+            ensure(codeword[index] == expected, || {
+                format!("{}: batch row {row_idx} count {count} len {len} index {index}", F::NAME)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn batch_pow2_for_field<F: RsField>() -> Result<(), String> {
+    let mut prng = Prng::new(0x5eed_0021);
+    let threads = zo0k::parallel::threads();
+    let rows_split = threads.div_ceil(2).max(2);
+    let rows_many = threads.max(2);
+    let split_half = (4 << 20) / F::BYTES;
+    let fused_half = (2 << 20) / F::BYTES;
+    assert!(split_half.is_power_of_two() && fused_half.is_power_of_two());
+    let cases = [
+        (4, 64, 64),
+        (2, 4096, 4096),
+        (rows_many, 1024, 4096),
+        (rows_split, fused_half, 3 * fused_half + fused_half / 4 + 19),
+        (rows_split, fused_half + 19, 3 * fused_half + 73),
+        (rows_split, split_half, 2 * split_half + split_half / 2 + 137),
+        (rows_split, split_half, 3 * split_half),
+    ];
+    for (rows_count, count, len) in cases {
+        encode_batch_matches::<F>(&mut prng, rows_count, count, len)?;
+    }
+    let coeffs: Vec<F> = uniforms(&mut prng, fused_half);
+    let exact = zo0k::parallel::with_single_thread(|| F::encode(&coeffs, fused_half));
+    ensure(exact.len() == fused_half, || format!("{}: exact pow2 encode length", F::NAME))?;
+    for index in [0, 1, fused_half / 2, fused_half - 1] {
+        ensure(exact[index] == horner(&coeffs, F::point(index)), || {
+            format!("{}: exact pow2 serial index {index}", F::NAME)
+        })?;
+    }
+    Ok(())
+}
+
+pub fn batch_pow2_encodings() -> Result<(), String> {
+    batch_pow2_for_field::<Gf2_256>()?;
+    batch_pow2_for_field::<Gf2_128>()
+}
+
 pub fn encodings() -> Result<(), String> {
     encoding_shapes::<Gf2_128>()?;
     encoding_shapes::<Gf2_256>()?;

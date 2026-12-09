@@ -45,6 +45,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("polynomial_large_tables", algebra::large_polynomials),
         ("reed_solomon_cantor_basis", algebra::cantor_basis),
         ("reed_solomon_shapes_and_blocks", algebra::encodings),
+        ("reed_solomon_batch_pow2", algebra::batch_pow2_encodings),
         ("zero_knowledge_rank_conditions", zk::zero_knowledge_fixed),
         ("parameters_recorded_layout", fixed::recorded_layout),
         ("parameters_invalid_rejected", fixed::invalid_parameters),
