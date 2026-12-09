@@ -1,3 +1,5 @@
+use crate::arch::kernels;
+use crate::backend::Cpu;
 use crate::claim::{
     self, Claim, EqFoldedClaim, FoldedClaim, MainCoefficients, PowerRow, ProverClaim, ProverFoldedClaim,
     VerifierClaim, VerifierFoldedClaim,
@@ -7,13 +9,13 @@ use crate::field::Field;
 use crate::hash::{Digest, Hasher};
 use crate::oracle::{Opening, Oracle};
 use crate::parameters::{MASK_LEN, Stage};
-use crate::polynomial::{eq_table, evaluate, inner_product};
 use crate::reed_solomon::RsField;
 use crate::rng::Rng;
 use crate::transcript::{Challenges, ProverTranscript, VerifierTranscript};
 use crate::witness::{Message, Row, Witness};
 
 pub struct CodeSwitch<'a> {
+    pub cpu: &'a Cpu,
     pub source: &'a Stage,
     pub next: &'a Stage,
     pub next_is_last: bool,
@@ -86,6 +88,7 @@ impl CodeSwitch<'_> {
         oracle: &Oracle<F>,
         rng: &mut Rng,
     ) -> (OpenedSwitch<F>, Witness<F>) {
+        let cpu = self.cpu;
         let zero_knowledge = self.source.is_zero_knowledge();
         assert_eq!(zero_knowledge, self.next.is_zero_knowledge());
         assert!(self.source.main_len.is_power_of_two());
@@ -106,29 +109,30 @@ impl CodeSwitch<'_> {
             (Vec::new(), 0)
         };
         let message = Message::new(self.next, row.main, next_aux, rng);
-        let witness = Witness::commit::<H>(self.next, message, self.next_is_last, rng);
+        let witness = Witness::commit::<H>(cpu, self.next, message, self.next_is_last, rng);
         transcript.send_digest(&witness.oracle.root());
 
-        transcript.prove_work(self.ood_pow_bits);
+        transcript.prove_work(cpu, self.ood_pow_bits);
         let ood_point = transcript.challenge_field();
         let (pad_coefficients, ood_answer) = if zero_knowledge {
             let pad_coefficients = transcript.challenge_nonzero_vector(self.source.pad_len);
-            let main_eval = evaluate(&witness.message.main, ood_point);
-            let carried_eval = F::eval_horner_slice(&witness.message.aux[..carried_len], ood_point);
-            let pad_eval = inner_product(&pad_coefficients, &witness.message.aux[carried_len..]);
+            let main_eval = cpu.evaluate(&witness.message.main, ood_point);
+            let carried_eval =
+                kernels::eval_horner(cpu.isa(), &witness.message.aux[..carried_len], ood_point);
+            let pad_eval = cpu.inner_product(&pad_coefficients, &witness.message.aux[carried_len..]);
             let ood_answer = main_eval
                 + square_pow2(ood_point, self.source.main_len.trailing_zeros()) * carried_eval
                 + pad_eval;
             (pad_coefficients, ood_answer)
         } else {
-            (Vec::new(), evaluate(&witness.message.main, ood_point))
+            (Vec::new(), cpu.evaluate(&witness.message.main, ood_point))
         };
         transcript.send_field(ood_answer);
 
-        transcript.prove_work(self.query_pow_bits);
+        transcript.prove_work(cpu, self.query_pow_bits);
         let positions = transcript.challenge_positions(self.source.domain_size, self.source.queries);
         let batching = transcript.challenge_field();
-        let opening = oracle.open(transcript, &positions, self.source.rows());
+        let opening = oracle.open(cpu, transcript, &positions, self.source.rows());
 
         let challenges = SwitchChallenges { ood_point, pad_coefficients, positions, batching };
         (OpenedSwitch { challenges, ood_answer, opening }, witness)
@@ -173,6 +177,7 @@ impl CodeSwitch<'_> {
         let positions = transcript.challenge_positions(self.source.domain_size, self.source.queries);
         let batching = transcript.challenge_field();
         let opening = Opening::read(
+            self.cpu,
             transcript,
             root,
             self.source.domain_size,
@@ -199,10 +204,10 @@ impl CodeSwitch<'_> {
         let mut main_rows = Vec::with_capacity(1 + queries.len());
         main_rows.push((PowerRow { scale: ood_coeff, base: challenges.ood_point }, None));
         target += ood_coeff * ood_answer;
-        let weights = eq_table(fold_challenges);
+        let weights = self.cpu.eq_table(fold_challenges);
         for (position, coefficient, column) in queries {
             main_rows.push((PowerRow { scale: coefficient, base: F::point(position) }, Some(position)));
-            target += coefficient * F::inner_product_slice(column, &weights);
+            target += coefficient * kernels::inner_product(self.cpu.isa(), column, &weights);
         }
         assert!(!main_rows.is_empty());
         ClaimParts { aux: Vec::new(), main_rows, target }
@@ -224,6 +229,7 @@ impl CodeSwitch<'_> {
             return self.build_baseline_rows(target, opened, fold_challenges);
         };
         let (challenges, ood_answer, opening) = opened;
+        let isa = self.cpu.isa();
         assert_eq!(source.mask_len, MASK_LEN);
         assert!(source.main_len.is_power_of_two());
         let mask_at = source.aux_len;
@@ -240,14 +246,14 @@ impl CodeSwitch<'_> {
         let queries = merged_queries(&challenges.positions, ood_coeff, opening);
         let mut main_rows = Vec::with_capacity(1 + queries.len());
         main_rows.push((PowerRow { scale: ood_coeff, base: x }, None));
-        F::add_powers_slice(&mut aux[..pad_at], x, ood_coeff * square_pow2(x, main_log));
-        F::add_scaled_slice(&mut aux[pad_at..], &challenges.pad_coefficients, ood_coeff);
+        kernels::add_powers_slice(isa, &mut aux[..pad_at], x, ood_coeff * square_pow2(x, main_log));
+        kernels::add_scaled_slice(isa, &mut aux[pad_at..], &challenges.pad_coefficients, ood_coeff);
         target += ood_coeff * ood_answer;
 
-        let weights = eq_table(fold_challenges);
+        let weights = self.cpu.eq_table(fold_challenges);
         for (position, coefficient, column) in queries {
             let z = F::point(position);
-            F::add_powers_slice(&mut aux[seed_at..pad_at], z, coefficient);
+            kernels::add_powers_slice(isa, &mut aux[seed_at..pad_at], z, coefficient);
             let after_seed = coefficient * z.pow(source.seed_len as u64);
             aux[mask_at] += after_seed;
             let after_mask_one = after_seed * z;
@@ -256,9 +262,9 @@ impl CodeSwitch<'_> {
             main_rows.push((PowerRow { scale: after_mask, base: z }, Some(position)));
             if mask_at > 0 {
                 let aux_scale = after_mask * square_pow2(z, main_log);
-                F::add_powers_slice(&mut aux[..mask_at], z, aux_scale);
+                kernels::add_powers_slice(isa, &mut aux[..mask_at], z, aux_scale);
             }
-            target += coefficient * F::inner_product_slice(column, &weights);
+            target += coefficient * kernels::inner_product(isa, column, &weights);
         }
         ClaimParts { aux, main_rows, target }
     }
@@ -279,7 +285,7 @@ impl CodeSwitch<'_> {
             (challenges, ood_answer, opening),
             fold_challenges,
         );
-        main.add_power_rows_positioned(&parts.main_rows);
+        main.add_power_rows_positioned(self.cpu, &parts.main_rows);
         Claim { main, aux: parts.aux, target: parts.target }
     }
 
@@ -298,8 +304,13 @@ impl CodeSwitch<'_> {
             (&opened.challenges, opened.ood_answer, &opened.opening),
             fold_challenges,
         );
-        let (main, round0) =
-            claim::materialize_and_round_from_eq(&claim.eq, claim.scale, &parts.main_rows, next_main);
+        let (main, round0) = claim::materialize_and_round_from_eq(
+            self.cpu,
+            &claim.eq,
+            claim.scale,
+            &parts.main_rows,
+            next_main,
+        );
         assert_eq!(main.len(), next_main.len());
         (Claim { main, aux: parts.aux, target: parts.target }, round0)
     }
@@ -321,7 +332,8 @@ impl CodeSwitch<'_> {
             (&opened.challenges, opened.ood_answer, &opened.opening),
             fold_challenges,
         );
-        let round0 = claim::scale_add_powers_and_round(&mut main, main_scale, &parts.main_rows, next_main);
+        let round0 =
+            claim::scale_add_powers_and_round(self.cpu, &mut main, main_scale, &parts.main_rows, next_main);
         assert_eq!(main.len(), next_main.len());
         (Claim { main, aux: parts.aux, target: parts.target }, round0)
     }

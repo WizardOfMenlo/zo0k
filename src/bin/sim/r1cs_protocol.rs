@@ -15,7 +15,7 @@ use zo0k::transcript::{Challenges, ProverTranscript};
 use zo0k::tuning::optimize_queries;
 use zo0k::witness::{Message, Row};
 use zo0k::{
-    Blake3, Error, Field, Gf2_128, Gf2_256, Hasher, Keccak256, Proof, Protocol, Rng, RsField, base_case,
+    Blake3, Cpu, Error, Field, Gf2_128, Gf2_256, Hasher, Keccak256, Proof, Protocol, Rng, RsField, base_case,
     sumcheck,
 };
 
@@ -461,6 +461,7 @@ enum CheatMode<F> {
 }
 
 fn commit_stage<F: RsField, H: Hasher>(
+    cpu: &Cpu,
     stage: &Stage,
     message: Message<F>,
     is_last: bool,
@@ -468,9 +469,9 @@ fn commit_stage<F: RsField, H: Hasher>(
 ) -> (Message<F>, Oracle<F>, Option<Row<F>>) {
     let has_mask = is_last && stage.is_zero_knowledge();
     let mask = has_mask.then(|| Row::sample(stage, rng));
-    let rows = message.encode(stage, mask.as_ref());
+    let rows = message.encode(cpu, stage, mask.as_ref());
     assert_eq!(rows.len(), stage.rows() + usize::from(has_mask));
-    let oracle = Oracle::commit::<H>(rows);
+    let oracle = Oracle::commit::<H>(cpu, rows);
     (message, oracle, mask)
 }
 
@@ -724,17 +725,19 @@ fn independent_open_stages<F: RsField, H: Hasher>(
 ) {
     let (layout, parameters) = (protocol.layout(), protocol.parameters());
     let stages = &layout.stages;
+    let cpu = &Cpu::detect();
     assert_eq!(stages.len(), parameters.stages.len());
     for (index, stage) in stages.iter().enumerate() {
         let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = parameters.stages[index];
         let (folded, row, challenges) =
-            sumcheck::prove(transcript, claim, message, stage.folding, sumcheck_pow_bits);
+            sumcheck::prove(cpu, transcript, claim, message, stage.folding, sumcheck_pow_bits);
         let Some(next) = stages.get(index + 1) else {
-            base_case::prove(transcript, parameters, stage, &folded, &row, base_mask.as_ref(), &oracle);
+            base_case::prove(cpu, transcript, parameters, stage, &folded, &row, base_mask.as_ref(), &oracle);
             break;
         };
         let next_is_last = index + 2 == stages.len();
         let switch = CodeSwitch {
+            cpu,
             source: stage,
             next,
             next_is_last,
@@ -750,7 +753,7 @@ fn independent_open_stages<F: RsField, H: Hasher>(
         let mut replay = Rng::from_seed(switch_seed);
         let pad: Vec<F> = replay.fields(stage.pad_len);
         let next_msg = Message::new(next, main, [&carried[..], &pad].concat(), &mut replay);
-        (message, oracle, base_mask) = commit_stage::<F, H>(next, next_msg, next_is_last, &mut replay);
+        (message, oracle, base_mask) = commit_stage::<F, H>(cpu, next, next_msg, next_is_last, &mut replay);
         claim = next_claim;
     }
 }
@@ -781,6 +784,7 @@ fn independent_baseline_r1cs_prove<F: RsField, H: Hasher>(
     let mut rng = Rng::from_seed(seed);
     let stages = &protocol.layout().stages;
     let (message, oracle, base_mask) = commit_stage::<F, H>(
+        &Cpu::detect(),
         &stages[0],
         Message::new(&stages[0], table, Vec::new(), &mut rng),
         stages.len() == 1,
@@ -831,6 +835,7 @@ fn independent_r1cs_prove<F: RsField, H: Hasher>(
     }
     let stages = &protocol.layout().stages;
     let (message, oracle, base_mask) = commit_stage::<F, H>(
+        &Cpu::detect(),
         &stages[0],
         Message::new(&stages[0], table, Vec::new(), &mut rng),
         stages.len() == 1,
@@ -1019,8 +1024,10 @@ fn run_seed<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx, variant: Variant
     let n = sampled.instance.num_variables_for(variant);
     let params =
         ctx.check("r1cs_generate_parameters", |prng| generate_r1cs_parameters::<F>(prng, n, variant))?;
+    let cpu = ctx.cpu;
     let protocol = ctx.check("r1cs_protocol_new", |_| {
-        Protocol::<F, H>::with_variant(params.clone(), variant).map_err(|e| e.to_string())
+        let protocol = Protocol::<F, H>::with_variant(params.clone(), variant).map_err(|e| e.to_string())?;
+        Ok(protocol.with_cpu(cpu))
     })?;
     let seed = ctx.prng.seed_bytes();
     let proof = ctx.check("r1cs_completeness", |_| {

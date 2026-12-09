@@ -1,4 +1,5 @@
-use crate::arch::CacheProfile;
+use crate::arch::{CacheProfile, Isa, kernels};
+use crate::backend::Cpu;
 use crate::error::{Error, Result};
 use crate::field::Field;
 use crate::hash::{Digest, Domain, Hasher};
@@ -92,24 +93,6 @@ pub(crate) fn hash_rows_scratch_with<F: Field>(
     assert!(done == count);
 }
 
-pub(crate) fn hash_rows_scratch<H: Hasher, F: Field>(
-    rows: &[Vec<F>],
-    start: usize,
-    count: usize,
-    scratch: &mut Vec<u8>,
-    out: &mut [Digest],
-) {
-    hash_rows_scratch_with(
-        rows,
-        start,
-        count,
-        CacheProfile::detect(),
-        scratch,
-        out,
-        |inputs, input_len, dst| H::hash_equal_len_batch(Domain::MerkleLeaf, inputs, input_len, dst),
-    );
-}
-
 fn level_lengths(len: usize, levels_count: usize) -> Vec<usize> {
     assert!(len > 0);
     assert!(levels_count >= 1);
@@ -144,7 +127,9 @@ fn write_disjoint(dst: RawMut, start: usize, limit: usize, src: &[Digest]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_subtree_from_depth<H: Hasher>(
+    isa: Isa,
     subtree: usize,
     mut cur_len: usize,
     first_depth: usize,
@@ -161,12 +146,12 @@ fn build_subtree_from_depth<H: Hasher>(
         let start = subtree << shift;
         let (dst, limit) = ptrs[depth + 1];
         if depth % 2 == 0 {
-            H::hash_nodes(&buf_a[..cur_len], &mut buf_b[..next_len]);
+            kernels::hash_nodes::<H>(isa, &buf_a[..cur_len], &mut buf_b[..next_len]);
             if depth + 1 >= write_first_depth {
                 write_disjoint(dst, start, limit, &buf_b[..next_len]);
             }
         } else {
-            H::hash_nodes(&buf_b[..cur_len], &mut buf_a[..next_len]);
+            kernels::hash_nodes::<H>(isa, &buf_b[..cur_len], &mut buf_a[..next_len]);
             if depth + 1 >= write_first_depth {
                 write_disjoint(dst, start, limit, &buf_a[..next_len]);
             }
@@ -176,24 +161,24 @@ fn build_subtree_from_depth<H: Hasher>(
     assert!(cur_len == 1);
 }
 
-fn hash_level<H: Hasher>(below: &[Digest]) -> Vec<Digest> {
+fn hash_level<H: Hasher>(isa: Isa, below: &[Digest]) -> Vec<Digest> {
     assert!(below.len() > 1);
     let out_len = below.len().div_ceil(2);
     let mut level = vec![[0u8; 32]; out_len];
     if below.len() < PARALLEL_THRESHOLD {
-        H::hash_nodes(below, &mut level);
+        kernels::hash_nodes::<H>(isa, below, &mut level);
         return level;
     }
     parallel::for_each_piece_mut(&mut level, 1 << 8, |start, out_slice| {
         let child_start = start * 2;
         let child_end = ((start + out_slice.len()) * 2).min(below.len());
-        H::hash_nodes(&below[child_start..child_end], out_slice);
+        kernels::hash_nodes::<H>(isa, &below[child_start..child_end], out_slice);
     });
     assert!(level.len() == out_len);
     level
 }
 
-fn append_subtree_pass<H: Hasher>(levels: &mut Vec<Vec<Digest>>) {
+fn append_subtree_pass<H: Hasher>(isa: Isa, levels: &mut Vec<Vec<Digest>>) {
     let base_idx = levels.len() - 1;
     let len = levels[base_idx].len();
     assert!(len >= SUBTREE_LEAVES * 2);
@@ -217,10 +202,10 @@ fn append_subtree_pass<H: Hasher>(levels: &mut Vec<Vec<Digest>>) {
             let end = ((subtree + 1) << SUBTREE_HEIGHT).min(len);
             let cur_len = end - start;
             let next_len = cur_len.div_ceil(2);
-            H::hash_nodes(&below_ref[start..end], &mut buf_b[..next_len]);
+            kernels::hash_nodes::<H>(isa, &below_ref[start..end], &mut buf_b[..next_len]);
             let dst_start = subtree << (SUBTREE_HEIGHT - 1);
             write_disjoint(ptrs[1].0, dst_start, ptrs[1].1, &buf_b[..next_len]);
-            build_subtree_from_depth::<H>(subtree, next_len, 1, &mut buf_a, &mut buf_b, &ptrs, 1);
+            build_subtree_from_depth::<H>(isa, subtree, next_len, 1, &mut buf_a, &mut buf_b, &ptrs, 1);
         }
     });
     for (level, &n) in levels[base_idx + 1..].iter_mut().zip(&lens[1..]) {
@@ -229,20 +214,20 @@ fn append_subtree_pass<H: Hasher>(levels: &mut Vec<Vec<Digest>>) {
     assert!(levels.last().expect("new top level").len() == lens[SUBTREE_HEIGHT]);
 }
 
-fn finish_levels<H: Hasher>(levels: &mut Vec<Vec<Digest>>) {
+fn finish_levels<H: Hasher>(isa: Isa, levels: &mut Vec<Vec<Digest>>) {
     assert!(!levels.is_empty());
     for _ in 0..8 {
         if levels.last().expect("at least one level").len() < SUBTREE_LEAVES * 2 {
             break;
         }
-        append_subtree_pass::<H>(levels);
+        append_subtree_pass::<H>(isa, levels);
     }
     for _ in 0..64 {
         let below_len = levels.last().expect("at least one level").len();
         if below_len <= 1 {
             break;
         }
-        let level = hash_level::<H>(levels.last().expect("at least one level"));
+        let level = hash_level::<H>(isa, levels.last().expect("at least one level"));
         levels.push(level);
     }
     assert!(levels.last().expect("root level exists").len() == 1);
@@ -254,6 +239,7 @@ struct LocalSubtree {
 }
 
 fn build_local_tree<H: Hasher, F: Field>(
+    cpu: &Cpu,
     rows: &[Vec<F>],
     block: usize,
     skip_levels: usize,
@@ -274,13 +260,13 @@ fn build_local_tree<H: Hasher, F: Field>(
         total += w;
     }
     let mut nodes = vec![[0u8; 32]; total];
-    H::hash_rows_range(rows, start, cur_len, scratch, &mut nodes[..cur_len]);
+    kernels::hash_rows::<H, F>(cpu.isa(), cpu.profile(), rows, start, scratch, &mut nodes[..cur_len]);
     for depth in 1..skip_levels {
         let prev_off = offsets[depth - 1];
         let next_off = offsets[depth];
         let next_len = cur_len.div_ceil(2);
         let (head, tail) = nodes.split_at_mut(next_off);
-        H::hash_nodes(&head[prev_off..prev_off + cur_len], &mut tail[..next_len]);
+        kernels::hash_nodes::<H>(cpu.isa(), &head[prev_off..prev_off + cur_len], &mut tail[..next_len]);
         cur_len = next_len;
     }
     assert!(nodes.len() == total);
@@ -294,25 +280,26 @@ pub struct MerkleTree {
 }
 
 impl MerkleTree {
-    pub fn new<H: Hasher>(leaves: Vec<Digest>) -> Self {
+    pub fn new<H: Hasher>(cpu: &Cpu, leaves: Vec<Digest>) -> Self {
         assert!(!leaves.is_empty());
         let num_leaves = leaves.len();
         let mut levels = vec![leaves];
-        finish_levels::<H>(&mut levels);
+        finish_levels::<H>(cpu.isa(), &mut levels);
         assert!(levels[0].len() == num_leaves);
         Self { levels, num_leaves, skip_levels: 0 }
     }
 
-    pub(crate) fn from_rows<H: Hasher, F: Field>(rows: &[Vec<F>]) -> Self {
+    pub(crate) fn from_rows<H: Hasher, F: Field>(cpu: &Cpu, rows: &[Vec<F>]) -> Self {
         assert!(!rows.is_empty());
         let len = rows[0].len();
         assert!(len > 0);
         assert!(rows.iter().all(|row| row.len() == len));
+        let (isa, profile) = (cpu.isa(), cpu.profile());
         if len < SUBTREE_LEAVES * 2 {
             let mut leaves = vec![[0u8; 32]; len];
             let mut scratch = Vec::new();
-            H::hash_rows_range(rows, 0, len, &mut scratch, &mut leaves);
-            return Self::new::<H>(leaves);
+            kernels::hash_rows::<H, F>(isa, profile, rows, 0, &mut scratch, &mut leaves);
+            return Self::new::<H>(cpu, leaves);
         }
         let leaf_len_bytes = 8 + rows.len() * F::BYTES;
         let skip_levels = choose_skip_levels(len, leaf_len_bytes);
@@ -334,11 +321,12 @@ impl MerkleTree {
                 let start = subtree << SUBTREE_HEIGHT;
                 let end = ((subtree + 1) << SUBTREE_HEIGHT).min(len);
                 let cur_len = end - start;
-                H::hash_rows_range(rows, start, cur_len, &mut scratch, &mut buf_a[..cur_len]);
+                kernels::hash_rows::<H, F>(isa, profile, rows, start, &mut scratch, &mut buf_a[..cur_len]);
                 if skip_levels == 0 {
                     write_disjoint(ptrs[0].0, start, ptrs[0].1, &buf_a[..cur_len]);
                 }
                 build_subtree_from_depth::<H>(
+                    isa,
                     subtree,
                     cur_len,
                     0,
@@ -352,7 +340,7 @@ impl MerkleTree {
         for (level, &n) in levels.iter_mut().zip(&lens[skip_levels..]) {
             unsafe { level.set_len(n) };
         }
-        finish_levels::<H>(&mut levels);
+        finish_levels::<H>(isa, &mut levels);
         Self { levels, num_leaves: len, skip_levels }
     }
 
@@ -376,6 +364,7 @@ impl MerkleTree {
 
     pub(crate) fn open_with_rows<H: Hasher, F: Field>(
         &self,
+        cpu: &Cpu,
         rows: &[Vec<F>],
         positions: &[usize],
     ) -> Vec<Digest> {
@@ -391,13 +380,13 @@ impl MerkleTree {
         let local_trees: Vec<LocalSubtree> = if work >= OPEN_PARALLEL_WORK_MIN {
             parallel::map(&blocks, |&block| {
                 let mut scratch = Vec::new();
-                build_local_tree::<H, F>(rows, block, k, self.num_leaves, &mut scratch)
+                build_local_tree::<H, F>(cpu, rows, block, k, self.num_leaves, &mut scratch)
             })
         } else {
             let mut scratch = Vec::new();
             blocks
                 .iter()
-                .map(|&block| build_local_tree::<H, F>(rows, block, k, self.num_leaves, &mut scratch))
+                .map(|&block| build_local_tree::<H, F>(cpu, rows, block, k, self.num_leaves, &mut scratch))
                 .collect()
         };
         let mut opening = Vec::new();
@@ -430,6 +419,7 @@ impl MerkleTree {
 }
 
 pub fn root_from_opening<H: Hasher>(
+    cpu: &Cpu,
     num_leaves: usize,
     leaves: &[(usize, Digest)],
     mut next_digest: impl FnMut() -> Result<Digest>,
@@ -481,7 +471,7 @@ pub fn root_from_opening<H: Hasher>(
         }
         assert!(next_known.len() == pairs.len().div_ceil(2));
         next_digests.resize(next_known.len(), [0u8; 32]);
-        H::hash_nodes(&pairs, &mut next_digests);
+        kernels::hash_nodes::<H>(cpu.isa(), &pairs, &mut next_digests);
         std::mem::swap(&mut known, &mut next_known);
         std::mem::swap(&mut digests, &mut next_digests);
         width = width.div_ceil(2);

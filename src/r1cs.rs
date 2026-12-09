@@ -5,10 +5,9 @@ use std::sync::Arc;
 use crate::hash::Domain;
 use crate::parallel;
 use crate::parameters::MAX_NUM_VARIABLES;
-use crate::polynomial::{eq_table, fold};
 use crate::transcript::{Challenges, ProverTranscript, VerifierTranscript};
 use crate::{
-    Blake3, Commitment, Digest, Error, Field, Hasher, Keccak256, Proof, Protocol, Result, Rng, RsField,
+    Blake3, Commitment, Cpu, Digest, Error, Field, Hasher, Keccak256, Proof, Protocol, Result, Rng, RsField,
     Variant,
 };
 
@@ -84,12 +83,13 @@ enum EqEvaluator<'a, F> {
 
 impl<'a, F: Field> EqEvaluator<'a, F> {
     fn new(point: &'a [F], queries: usize) -> Self {
+        let cpu = Cpu::detect();
         let bits = point.len();
         assert!(bits < usize::BITS as usize);
         if bits <= DIRECT_EQ_BITS_MAX {
             let table_len = 1usize << bits;
             if queries.saturating_mul(bits) > 2 * table_len {
-                let table = eq_table(point);
+                let table = cpu.eq_table(point);
                 assert_eq!(table.len(), table_len);
                 return Self::Table(table);
             }
@@ -100,8 +100,8 @@ impl<'a, F: Field> EqEvaluator<'a, F> {
         let setup_cost = (1usize << lo_bits) + (1usize << hi_bits);
         if queries.saturating_mul(bits - 1) > 2 * setup_cost {
             let (hi_point, lo_point) = point.split_at(hi_bits);
-            let hi = eq_table(hi_point);
-            let lo = eq_table(lo_point);
+            let hi = cpu.eq_table(hi_point);
+            let lo = cpu.eq_table(lo_point);
             assert_eq!(hi.len(), 1usize << hi_bits);
             assert_eq!(lo.len(), 1usize << lo_bits);
             return Self::Split { hi, lo, lo_bits, lo_mask: (1usize << lo_bits) - 1 };
@@ -327,12 +327,12 @@ impl<F: Field> R1cs<F> {
         Ok(WitnessMatrixEvaluation { identity: Arc::clone(&query.identity), value })
     }
 
-    fn build_linear_claim(&self, reduced: &ReducedClaim<F>, variant: Variant) -> (Vec<F>, F) {
+    fn build_linear_claim(&self, cpu: &Cpu, reduced: &ReducedClaim<F>, variant: Variant) -> (Vec<F>, F) {
         assert_eq!(reduced.alpha.len(), self.rounds);
         assert_eq!(reduced.mask_value.is_some(), variant.is_zero_knowledge());
         let commitment_len = self.commitment_len_for(variant);
         assert!(self.witness_len <= commitment_len);
-        let weights = eq_table(&reduced.alpha);
+        let weights = cpu.eq_table(&reduced.alpha);
         assert_eq!(weights.len(), 2 * self.half_len);
         let compute_public = || {
             std::array::from_fn(|index| {
@@ -1045,25 +1045,31 @@ fn folding_round<F: Field>(
     [base[0], base[1], base[2], base[3], F::ZERO, F::ZERO]
 }
 
-fn fold_reduction_tables<F: Field>(products: &mut [Vec<F>; MATRIX_COUNT], equality: &mut Vec<F>, point: F) {
+fn fold_reduction_tables<F: Field>(
+    cpu: &Cpu,
+    products: &mut [Vec<F>; MATRIX_COUNT],
+    equality: &mut Vec<F>,
+    point: F,
+) {
     let len = equality.len();
     assert!(len.is_multiple_of(2));
     assert!(products.iter().all(|product| product.len() == len));
     let [a, b, c] = products;
     if (2 * PARALLEL_ROUND_THRESHOLD..2 * PARALLEL_FOLD_MAX).contains(&len) {
         parallel::join(
-            || parallel::join(|| fold(a, point), || fold(b, point)),
-            || parallel::join(|| fold(c, point), || fold(equality, point)),
+            || parallel::join(|| cpu.fold(a, point), || cpu.fold(b, point)),
+            || parallel::join(|| cpu.fold(c, point), || cpu.fold(equality, point)),
         );
     } else {
-        fold(a, point);
-        fold(b, point);
-        fold(c, point);
-        fold(equality, point);
+        cpu.fold(a, point);
+        cpu.fold(b, point);
+        cpu.fold(c, point);
+        cpu.fold(equality, point);
     }
 }
 
 fn prove_reduction<F: Field, H: Hasher>(
+    cpu: &Cpu,
     transcript: &mut ProverTranscript<H>,
     mut products: [Vec<F>; MATRIX_COUNT],
     inner_masks: [F; MATRIX_COUNT],
@@ -1074,7 +1080,7 @@ fn prove_reduction<F: Field, H: Hasher>(
     transcript.send_field(round_boolean_sum(&polynomial));
     let eta: F = transcript.challenge_field();
     let beta: Vec<F> = transcript.challenge_fields(rounds);
-    let mut equality = eq_table(&beta);
+    let mut equality = cpu.eq_table(&beta);
     let mut alpha = Vec::with_capacity(rounds);
     let mut target = F::ZERO;
     for index in 0..rounds {
@@ -1089,7 +1095,7 @@ fn prove_reduction<F: Field, H: Hasher>(
         let point = round_challenge(transcript, index + 1 == rounds)?;
         alpha.push(point);
         target = round_evaluate(&polynomial, point);
-        fold_reduction_tables(&mut products, &mut equality, point);
+        fold_reduction_tables(cpu, &mut products, &mut equality, point);
     }
     assert_eq!(equality.len(), 1);
     assert!(products.iter().all(|product| product.len() == 1));
@@ -1100,6 +1106,7 @@ fn prove_reduction<F: Field, H: Hasher>(
 }
 
 fn prove_baseline_reduction<F: Field, H: Hasher>(
+    cpu: &Cpu,
     transcript: &mut ProverTranscript<H>,
     mut products: [Vec<F>; MATRIX_COUNT],
     rounds: usize,
@@ -1107,14 +1114,14 @@ fn prove_baseline_reduction<F: Field, H: Hasher>(
     assert!(rounds >= 1);
     assert!(products.iter().all(|product| product.len() == 1usize << rounds));
     let beta: Vec<F> = transcript.challenge_fields(rounds);
-    let mut equality = eq_table(&beta);
+    let mut equality = cpu.eq_table(&beta);
     let mut alpha = Vec::with_capacity(rounds);
     for index in 0..rounds {
         let polynomial = folding_round_baseline(&products, &equality, index == 0);
         transcript.send_fields(&polynomial);
         let point: F = transcript.challenge_field();
         alpha.push(point);
-        fold_reduction_tables(&mut products, &mut equality, point);
+        fold_reduction_tables(cpu, &mut products, &mut equality, point);
     }
     assert_eq!(equality.len(), 1);
     assert!(products.iter().all(|product| product.len() == 1));
@@ -1132,6 +1139,7 @@ pub fn prove<F: RsField, H: Hasher>(
     let statement = statement(instance, protocol)?;
     let products = instance.products(witness)?;
     let variant = protocol.variant();
+    let cpu = protocol.cpu();
     if !variant.is_zero_knowledge() {
         let mut table = vec![F::ZERO; instance.baseline_commitment_len];
         assert!(witness.len() <= table.len());
@@ -1139,8 +1147,8 @@ pub fn prove<F: RsField, H: Hasher>(
         let (commitment, committed_witness) = protocol.commit(table, rng)?;
         let mut transcript = ProverTranscript::new(&statement);
         transcript.send_digest(&commitment.0);
-        let reduced = prove_baseline_reduction(&mut transcript, products, instance.rounds);
-        let (coefficients, target) = instance.build_linear_claim(&reduced, variant);
+        let reduced = prove_baseline_reduction(cpu, &mut transcript, products, instance.rounds);
+        let (coefficients, target) = instance.build_linear_claim(cpu, &reduced, variant);
         return protocol.prove_linear_in_transcript(transcript, committed_witness, coefficients, target, rng);
     }
     let inner_masks: [F; MATRIX_COUNT] = std::array::from_fn(|_| rng.field());
@@ -1159,8 +1167,8 @@ pub fn prove<F: RsField, H: Hasher>(
     let (commitment, committed_witness) = protocol.commit(table, rng)?;
     let mut transcript = ProverTranscript::new(&statement);
     transcript.send_digest(&commitment.0);
-    let reduced = prove_reduction(&mut transcript, products, inner_masks, &outer_masks)?;
-    let (coefficients, target) = instance.build_linear_claim(&reduced, variant);
+    let reduced = prove_reduction(cpu, &mut transcript, products, inner_masks, &outer_masks)?;
+    let (coefficients, target) = instance.build_linear_claim(cpu, &reduced, variant);
     protocol.prove_linear_in_transcript(transcript, committed_witness, coefficients, target, rng)
 }
 

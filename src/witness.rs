@@ -1,3 +1,5 @@
+use crate::arch::kernels;
+use crate::backend::Cpu;
 use crate::field::Field;
 use crate::hash::Hasher;
 use crate::mask::Mask;
@@ -29,14 +31,14 @@ impl<F: Field> Row<F> {
         row
     }
 
-    pub fn add_scaled(&self, other: &Self, scale: F) -> Self {
+    pub fn add_scaled(&self, cpu: &Cpu, other: &Self, scale: F) -> Self {
         assert_eq!(self.main.len(), other.main.len());
         assert_eq!(self.aux.len(), other.aux.len());
         assert_eq!(self.seed.len(), other.seed.len());
         assert_eq!(self.mask.is_some(), other.mask.is_some());
         let combine = |a: &[F], b: &[F]| -> Vec<F> {
             let mut out = a.to_vec();
-            F::add_scaled_slice(&mut out, b, scale);
+            kernels::add_scaled_slice(cpu.isa(), &mut out, b, scale);
             out
         };
         let mask = match (self.mask, other.mask) {
@@ -94,7 +96,7 @@ impl<F: RsField> Message<F> {
         Self { main, aux, mask, seeds }
     }
 
-    pub fn encode(&self, stage: &Stage, extra_row: Option<&Row<F>>) -> Vec<Vec<F>> {
+    pub fn encode(&self, cpu: &Cpu, stage: &Stage, extra_row: Option<&Row<F>>) -> Vec<Vec<F>> {
         let rows = stage.rows();
         let total_rows = rows + usize::from(extra_row.is_some());
         assert!(rows >= 1 && total_rows >= rows);
@@ -105,7 +107,7 @@ impl<F: RsField> Message<F> {
             let width = stage.main_len;
             let row_parts: Vec<[&[F]; 1]> =
                 (0..rows).map(|row| [&self.main[row * width..(row + 1) * width]]).collect();
-            let encoded = F::encode_batch(&row_parts, stage.domain_size);
+            let encoded = kernels::encode_batch(cpu.isa(), cpu.profile(), &row_parts, stage.domain_size);
             assert_eq!(encoded.len(), rows);
             return encoded;
         };
@@ -127,7 +129,7 @@ impl<F: RsField> Message<F> {
             let extra_mask = extra.mask.as_ref().expect("zero-knowledge extra row carries a mask");
             row_parts.push([&extra.seed[..], &extra_mask[..], &extra.main[..], &extra.aux[..]]);
         }
-        let encoded = F::encode_batch(&row_parts, stage.domain_size);
+        let encoded = kernels::encode_batch(cpu.isa(), cpu.profile(), &row_parts, stage.domain_size);
         assert_eq!(encoded.len(), total_rows);
         encoded
     }
@@ -153,6 +155,7 @@ impl<F: RsField> Witness<F> {
     }
 
     pub(crate) fn commit<H: Hasher>(
+        cpu: &Cpu,
         stage: &Stage,
         message: Message<F>,
         is_last: bool,
@@ -160,8 +163,8 @@ impl<F: RsField> Witness<F> {
     ) -> Self {
         let has_mask = is_last && stage.is_zero_knowledge();
         let base_case_mask = has_mask.then(|| Row::sample(stage, rng));
-        let rows = message.encode(stage, base_case_mask.as_ref());
+        let rows = message.encode(cpu, stage, base_case_mask.as_ref());
         assert_eq!(rows.len(), stage.rows() + usize::from(has_mask));
-        Self { oracle: Oracle::commit::<H>(rows), message, base_case_mask }
+        Self { oracle: Oracle::commit::<H>(cpu, rows), message, base_case_mask }
     }
 }

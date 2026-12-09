@@ -1,6 +1,8 @@
+use crate::arch::{Isa, kernels};
+use crate::backend::Cpu;
 use crate::claim::{
     Claim, EqFactor, EqFoldedClaim, FoldedClaim, ProverClaim, ProverFoldedClaim, VerifierClaim,
-    VerifierFoldedClaim, l1_tile_len,
+    VerifierFoldedClaim,
 };
 use crate::error::{Error, Result};
 use crate::field::Field;
@@ -8,33 +10,25 @@ use crate::hash::Hasher;
 use crate::mask;
 use crate::parallel;
 use crate::parameters::Variant;
-use crate::polynomial::{eq_table, fold, fold_rows, round_coefficients};
 use crate::transcript::{Challenges, ProverTranscript, VerifierTranscript};
 use crate::witness::{Message, Row};
 use std::mem::MaybeUninit;
 
 const PARALLEL_THRESHOLD: usize = 1 << 12;
 const PIECE_MIN: usize = 1 << 11;
-const FUSED_TILE_BYTES: usize = 8192;
-const FUSED_TILE_MAX: usize = 512;
-
-const fn fused_tile_len<F: Field>() -> usize {
-    let elems = FUSED_TILE_BYTES / F::BYTES;
-    if elems > FUSED_TILE_MAX {
-        FUSED_TILE_MAX
-    } else if elems < 64 {
-        64
-    } else {
-        elems
-    }
-}
 
 fn evaluate_round<F: Field>(target: F, constant: F, quadratic: F, challenge: F) -> F {
     let linear = target - F::from_integer(2) * constant - quadratic;
     constant + (linear + quadratic * challenge) * challenge
 }
 
-pub(crate) fn row_inner_products_factored<F: Field>(table: &[F], eq: &EqFactor<F>, rows: usize) -> Vec<F> {
+pub(crate) fn row_inner_products_factored<F: Field>(
+    cpu: &Cpu,
+    table: &[F],
+    eq: &EqFactor<F>,
+    rows: usize,
+) -> Vec<F> {
+    let isa = cpu.isa();
     let tile_len = eq.lo.len();
     let tiles_per_row = eq.hi.len();
     let width = tile_len * tiles_per_row;
@@ -47,7 +41,7 @@ pub(crate) fn row_inner_products_factored<F: Field>(table: &[F], eq: &EqFactor<F
             let row = &table[r * width..(r + 1) * width];
             let mut sum = F::ZERO;
             for (t, &w) in eq.hi.iter().enumerate() {
-                sum += w * F::inner_product_slice(&eq.lo, &row[t * tile_len..(t + 1) * tile_len]);
+                sum += w * kernels::inner_product(isa, &eq.lo, &row[t * tile_len..(t + 1) * tile_len]);
             }
             *dot = sum;
         }
@@ -63,7 +57,7 @@ pub(crate) fn row_inner_products_factored<F: Field>(table: &[F], eq: &EqFactor<F
                 let r = g / tiles_per_row;
                 let t = g % tiles_per_row;
                 let off = g * tile_len;
-                dots[r] += eq.hi[t] * F::inner_product_slice(&eq.lo, &table[off..off + tile_len]);
+                dots[r] += eq.hi[t] * kernels::inner_product(isa, &eq.lo, &table[off..off + tile_len]);
             }
         },
     );
@@ -77,60 +71,58 @@ pub(crate) fn row_inner_products_factored<F: Field>(table: &[F], eq: &EqFactor<F
 }
 
 fn fold_rows_tile_uninit<F: Field>(
+    isa: Isa,
     table: &[F],
     weights: &[F],
-    width: usize,
     offset: usize,
     out_tile: &mut [MaybeUninit<F>],
 ) {
     let rows = weights.len();
     let len = out_tile.len();
-    assert!(rows >= 1 && offset + len <= width);
-    assert_eq!(table.len(), rows * width);
+    assert!(rows >= 1 && table.len().is_multiple_of(rows));
+    let width = table.len() / rows;
+    assert!(offset + len <= width);
     let stop = offset + len;
+    let row_tile = |row: usize| &table[row * width + offset..row * width + stop];
     let start_row = if rows >= 4 && rows.is_multiple_of(4) {
         for slot in out_tile.iter_mut() {
             slot.write(F::ZERO);
         }
         0
     } else {
-        F::scale_to_uninit(out_tile, &table[offset..stop], weights[0]);
+        kernels::scale_to_uninit(isa, out_tile, row_tile(0), weights[0]);
         1
     };
     let out: &mut [F] = unsafe { std::slice::from_raw_parts_mut(out_tile.as_mut_ptr().cast(), len) };
     let groups = (rows - start_row) / 4;
     for group in 0..groups {
         let r = start_row + group * 4;
-        F::add_scaled_4_slice(
+        kernels::add_scaled_4_slice(
+            isa,
             out,
-            &table[r * width + offset..r * width + stop],
-            weights[r],
-            &table[(r + 1) * width + offset..(r + 1) * width + stop],
-            weights[r + 1],
-            &table[(r + 2) * width + offset..(r + 2) * width + stop],
-            weights[r + 2],
-            &table[(r + 3) * width + offset..(r + 3) * width + stop],
-            weights[r + 3],
+            [row_tile(r), row_tile(r + 1), row_tile(r + 2), row_tile(r + 3)],
+            [weights[r], weights[r + 1], weights[r + 2], weights[r + 3]],
         );
     }
-    for row in (start_row + groups * 4)..rows {
-        F::add_scaled_slice(out, &table[row * width + offset..row * width + stop], weights[row]);
+    for (row, &weight) in weights.iter().enumerate().skip(start_row + groups * 4) {
+        kernels::add_scaled_slice(isa, out, row_tile(row), weight);
     }
 }
 
-fn fold_rows_parallel<F: Field>(table: &[F], weights: &[F]) -> Vec<F> {
+fn fold_rows_parallel<F: Field>(cpu: &Cpu, table: &[F], weights: &[F]) -> Vec<F> {
     assert!(!weights.is_empty());
     assert!(table.len().is_multiple_of(weights.len()));
     let width = table.len() / weights.len();
     if width == 0 {
         return Vec::new();
     }
-    let tile_len = l1_tile_len::<F>();
+    let isa = cpu.isa();
+    let tile_len = cpu.profile().claim_tile_len::<F>();
     let mut folded: Vec<F> = Vec::with_capacity(width);
     let spare = &mut folded.spare_capacity_mut()[..width];
     let process = |piece_start: usize, piece: &mut [MaybeUninit<F>]| {
         for (index, tile) in piece.chunks_mut(tile_len).enumerate() {
-            fold_rows_tile_uninit(table, weights, width, piece_start + index * tile_len, tile);
+            fold_rows_tile_uninit(isa, table, weights, piece_start + index * tile_len, tile);
         }
     };
     if table.len() < PARALLEL_THRESHOLD || width < PIECE_MIN {
@@ -143,15 +135,16 @@ fn fold_rows_parallel<F: Field>(table: &[F], weights: &[F]) -> Vec<F> {
     folded
 }
 
-fn fused_fold_and_round<F: Field>(a: &mut Vec<F>, b: &mut Vec<F>, challenge: F) -> (F, F) {
+fn fused_fold_and_round<F: Field>(cpu: &Cpu, a: &mut Vec<F>, b: &mut Vec<F>, challenge: F) -> (F, F) {
     assert_eq!(a.len(), b.len());
     assert!(a.len().is_multiple_of(4));
     if a.is_empty() {
         return (F::ZERO, F::ZERO);
     }
+    let isa = cpu.isa();
     let half = a.len() / 2;
     let quarter = half / 2;
-    let tile = fused_tile_len::<F>();
+    let tile = cpu.profile().sumcheck_fused_tile_len::<F>();
     let (a_dst, a_src) = a.split_at_mut(half);
     let (b_dst, b_src) = b.split_at_mut(half);
     let (a0, a1) = a_dst.split_at_mut(quarter);
@@ -165,11 +158,12 @@ fn fused_fold_and_round<F: Field>(a: &mut Vec<F>, b: &mut Vec<F>, challenge: F) 
             while offset < len {
                 let stop = (offset + tile).min(len);
                 let src = start + offset..start + stop;
-                F::fold_slice(&mut s_a0[offset..stop], &a2[src.clone()], challenge);
-                F::fold_slice(&mut s_a1[offset..stop], &a3[src.clone()], challenge);
-                F::fold_slice(&mut s_b0[offset..stop], &b2[src.clone()], challenge);
-                F::fold_slice(&mut s_b1[offset..stop], &b3[src], challenge);
-                let (tc, tq) = F::round_coefficients_slice(
+                kernels::fold_slice(isa, &mut s_a0[offset..stop], &a2[src.clone()], challenge);
+                kernels::fold_slice(isa, &mut s_a1[offset..stop], &a3[src.clone()], challenge);
+                kernels::fold_slice(isa, &mut s_b0[offset..stop], &b2[src.clone()], challenge);
+                kernels::fold_slice(isa, &mut s_b1[offset..stop], &b3[src], challenge);
+                let (tc, tq) = kernels::round_coefficients(
+                    isa,
                     &s_a0[offset..stop],
                     &s_a1[offset..stop],
                     &s_b0[offset..stop],
@@ -194,14 +188,21 @@ fn fused_fold_and_round<F: Field>(a: &mut Vec<F>, b: &mut Vec<F>, challenge: F) 
     result
 }
 
-fn fold_pair<F: Field>(form: &mut Vec<F>, values: &mut Vec<F>, challenge: F, scale_form: Option<F>) {
+fn fold_pair<F: Field>(
+    cpu: &Cpu,
+    form: &mut Vec<F>,
+    values: &mut Vec<F>,
+    challenge: F,
+    scale_form: Option<F>,
+) {
     assert_eq!(form.len(), values.len());
     assert!(form.len().is_multiple_of(2));
     if form.is_empty() {
         return;
     }
+    let isa = cpu.isa();
     let half = form.len() / 2;
-    let tile = fused_tile_len::<F>();
+    let tile = cpu.profile().sumcheck_fused_tile_len::<F>();
     let (f_lo, f_hi) = form.split_at_mut(half);
     let (v_lo, v_hi) = values.split_at_mut(half);
     let f_hi = &*f_hi;
@@ -212,11 +213,11 @@ fn fold_pair<F: Field>(form: &mut Vec<F>, values: &mut Vec<F>, challenge: F, sca
         while offset < len {
             let stop = (offset + tile).min(len);
             let src = start + offset..start + stop;
-            F::fold_slice(&mut fl[offset..stop], &f_hi[src.clone()], challenge);
+            kernels::fold_slice(isa, &mut fl[offset..stop], &f_hi[src.clone()], challenge);
             if let Some(batching) = scale_form {
-                F::scale_slice(&mut fl[offset..stop], batching);
+                kernels::scale_slice(isa, &mut fl[offset..stop], batching);
             }
-            F::fold_slice(&mut vl[offset..stop], &v_hi[src], challenge);
+            kernels::fold_slice(isa, &mut vl[offset..stop], &v_hi[src], challenge);
             offset = stop;
         }
     };
@@ -263,6 +264,7 @@ fn combine_round<F: Field>(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
+    cpu: &Cpu,
     transcript: &mut ProverTranscript<H>,
     mut eq_prefix: Vec<F>,
     eq_suffix: EqFactor<F>,
@@ -282,25 +284,25 @@ pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
     let (mut mask_sumcheck, batching, mut target) = start_mask(transcript, mask.as_ref(), target_value);
     let mut challenges = Vec::with_capacity(folding);
     for _ in 0..folding {
-        let (main_constant, main_quadratic) = round_coefficients(&eq_prefix, &row_dots);
+        let (main_constant, main_quadratic) = cpu.round_coefficients(&eq_prefix, &row_dots);
         let (constant, quadratic) =
             combine_round(mask_sumcheck.as_ref(), main_constant, main_quadratic, batching);
         transcript.send_fields(&[constant, quadratic]);
 
-        transcript.prove_work(pow_bits);
+        transcript.prove_work(cpu, pow_bits);
         let challenge = transcript.challenge_field();
         target = evaluate_round(target, constant, quadratic, challenge);
         if let Some(sumcheck) = mask_sumcheck.as_mut() {
             sumcheck.bind(challenge);
         }
-        fold(&mut eq_prefix, challenge);
-        fold(&mut row_dots, challenge);
+        cpu.fold(&mut eq_prefix, challenge);
+        cpu.fold(&mut row_dots, challenge);
         challenges.push(challenge);
     }
 
     assert_eq!(eq_prefix.len(), 1);
-    let weights = eq_table(&challenges);
-    let folded_main = fold_rows_parallel(&main, &weights);
+    let weights = cpu.eq_table(&challenges);
+    let folded_main = fold_rows_parallel(cpu, &main, &weights);
     let folded_claim = EqFoldedClaim {
         eq: eq_suffix,
         scale: eq_prefix[0] * batching,
@@ -311,12 +313,14 @@ pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
         main: folded_main,
         aux: Vec::new(),
         mask: mask.as_ref().map(|mask| mask.fold(&challenges)),
-        seed: fold_rows(&seeds, &weights),
+        seed: cpu.fold_rows(&seeds, &weights),
     };
     (folded_claim, folded_row, challenges, main)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_inner<F: Field, H: Hasher>(
+    cpu: &Cpu,
     transcript: &mut ProverTranscript<H>,
     claim: ProverClaim<F>,
     message: Message<F>,
@@ -334,8 +338,8 @@ pub(crate) fn prove_inner<F: Field, H: Hasher>(
     let (mut mask_sumcheck, batching, mut target) = start_mask(transcript, mask.as_ref(), target);
     let mut challenges = Vec::with_capacity(folding);
     let (mut main_constant, mut main_quadratic) =
-        precomputed_main_r0.unwrap_or_else(|| round_coefficients(&main_form, &main));
-    let (mut aux_constant, mut aux_quadratic) = round_coefficients(&aux_form, &aux);
+        precomputed_main_r0.unwrap_or_else(|| cpu.round_coefficients(&main_form, &main));
+    let (mut aux_constant, mut aux_quadratic) = cpu.round_coefficients(&aux_form, &aux);
     for round in 0..folding {
         let (constant, quadratic) = combine_round(
             mask_sumcheck.as_ref(),
@@ -345,20 +349,20 @@ pub(crate) fn prove_inner<F: Field, H: Hasher>(
         );
         transcript.send_fields(&[constant, quadratic]);
 
-        transcript.prove_work(pow_bits);
+        transcript.prove_work(cpu, pow_bits);
         let challenge = transcript.challenge_field();
         target = evaluate_round(target, constant, quadratic, challenge);
         if let Some(sumcheck) = mask_sumcheck.as_mut() {
             sumcheck.bind(challenge);
         }
         if round + 1 < folding {
-            (main_constant, main_quadratic) = fused_fold_and_round(&mut main_form, &mut main, challenge);
-            (aux_constant, aux_quadratic) = fused_fold_and_round(&mut aux_form, &mut aux, challenge);
+            (main_constant, main_quadratic) = fused_fold_and_round(cpu, &mut main_form, &mut main, challenge);
+            (aux_constant, aux_quadratic) = fused_fold_and_round(cpu, &mut aux_form, &mut aux, challenge);
         } else {
             let main_scale = (scale_final_main && batching != F::ONE).then_some(batching);
             let aux_scale = (batching != F::ONE).then_some(batching);
-            fold_pair(&mut main_form, &mut main, challenge, main_scale);
-            fold_pair(&mut aux_form, &mut aux, challenge, aux_scale);
+            fold_pair(cpu, &mut main_form, &mut main, challenge, main_scale);
+            fold_pair(cpu, &mut aux_form, &mut aux, challenge, aux_scale);
         }
         challenges.push(challenge);
     }
@@ -373,13 +377,14 @@ pub(crate) fn prove_inner<F: Field, H: Hasher>(
         main,
         aux,
         mask: mask.as_ref().map(|mask| mask.fold(&challenges)),
-        seed: fold_rows(&seeds, &eq_table(&challenges)),
+        seed: cpu.fold_rows(&seeds, &cpu.eq_table(&challenges)),
     };
     let deferred_scale = if scale_final_main { F::ONE } else { batching };
     (folded_claim, deferred_scale, folded_row, challenges)
 }
 
 pub fn prove<F: Field, H: Hasher>(
+    cpu: &Cpu,
     transcript: &mut ProverTranscript<H>,
     claim: ProverClaim<F>,
     message: Message<F>,
@@ -387,7 +392,7 @@ pub fn prove<F: Field, H: Hasher>(
     pow_bits: u32,
 ) -> (ProverFoldedClaim<F>, Row<F>, Vec<F>) {
     let (folded_claim, _, folded_row, challenges) =
-        prove_inner(transcript, claim, message, folding, pow_bits, None, true);
+        prove_inner(cpu, transcript, claim, message, folding, pow_bits, None, true);
     (folded_claim, folded_row, challenges)
 }
 
@@ -402,17 +407,19 @@ fn read_field_pair<F: Field, H: Hasher>(transcript: &mut VerifierTranscript<H>) 
 }
 
 pub fn verify<F: Field, H: Hasher>(
+    cpu: &Cpu,
     transcript: &mut VerifierTranscript<H>,
     claim: VerifierClaim<F>,
     folding: usize,
     pow_bits: u32,
     variant: Variant,
 ) -> Result<(VerifierFoldedClaim<F>, Vec<F>)> {
-    let (folded, challenges, _) = verify_with_batching(transcript, claim, folding, pow_bits, variant)?;
+    let (folded, challenges, _) = verify_with_batching(cpu, transcript, claim, folding, pow_bits, variant)?;
     Ok((folded, challenges))
 }
 
 pub(crate) fn verify_with_batching<F: Field, H: Hasher>(
+    cpu: &Cpu,
     transcript: &mut VerifierTranscript<H>,
     claim: VerifierClaim<F>,
     folding: usize,
@@ -441,13 +448,13 @@ pub(crate) fn verify_with_batching<F: Field, H: Hasher>(
     let aux = if aux.is_empty() {
         Vec::new()
     } else {
-        let mut weights = eq_table(&challenges);
+        let mut weights = cpu.eq_table(&challenges);
         if zero_knowledge {
             for weight in &mut weights {
                 *weight *= batching;
             }
         }
-        fold_rows(&aux, &weights)
+        cpu.fold_rows(&aux, &weights)
     };
     assert_eq!(challenges.len(), folding);
     let mask = zero_knowledge.then(|| mask::linear_form(&challenges));

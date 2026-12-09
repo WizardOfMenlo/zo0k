@@ -1,3 +1,5 @@
+use crate::arch::{Isa, kernels};
+use crate::backend::Cpu;
 use crate::error::{Error, Result};
 use crate::field::Field;
 use crate::hash::{DIGEST_BYTES, Digest, Domain, Hasher};
@@ -146,7 +148,7 @@ pub trait Challenges {
     }
 }
 
-fn search_nonce_window<H: Hasher>(seed: &Digest, bits: u32, start: u64, span: u64) -> Option<u64> {
+fn search_nonce_window<H: Hasher>(isa: Isa, seed: &Digest, bits: u32, start: u64, span: u64) -> Option<u64> {
     assert!(bits > 0 && bits <= 64);
     assert!(span > 0 && span <= POW_WINDOW_NONCES);
     let chunk = (H::POW_CHUNK_NONCES as u64).max(1);
@@ -156,7 +158,7 @@ fn search_nonce_window<H: Hasher>(seed: &Digest, bits: u32, start: u64, span: u6
         let steps = span.div_ceil(chunk);
         for _ in 0..steps {
             let count = (span - off).min(chunk) as usize;
-            if let Some(nonce) = H::find_pow_nonce(seed, bits, start + off, count) {
+            if let Some(nonce) = kernels::find_pow_nonce::<H>(isa, seed, bits, start + off, count) {
                 return Some(nonce);
             }
             off += count as u64;
@@ -173,7 +175,7 @@ fn search_nonce_window<H: Hasher>(seed: &Digest, bits: u32, start: u64, span: u6
                 break;
             }
             let count = (span - off).min(chunk) as usize;
-            if let Some(nonce) = H::find_pow_nonce(seed, bits, start + off, count) {
+            if let Some(nonce) = kernels::find_pow_nonce::<H>(isa, seed, bits, start + off, count) {
                 best_off.0.fetch_min(nonce - start, Ordering::Relaxed);
                 break;
             }
@@ -183,14 +185,14 @@ fn search_nonce_window<H: Hasher>(seed: &Digest, bits: u32, start: u64, span: u6
     (found_off < span).then(|| start + found_off)
 }
 
-fn search_nonce<H: Hasher>(seed: &Digest, bits: u32) -> u64 {
+fn search_nonce<H: Hasher>(isa: Isa, seed: &Digest, bits: u32) -> u64 {
     assert!(bits <= 64, "a proof-of-work hash has 64 bits");
     if bits == 0 {
         return 0;
     }
     let mut start = 0u64;
     if bits <= POW_SEQUENTIAL_BITS_MAX {
-        if let Some(nonce) = H::find_pow_nonce(seed, bits, 0, POW_SEQUENTIAL_PREFIX) {
+        if let Some(nonce) = kernels::find_pow_nonce::<H>(isa, seed, bits, 0, POW_SEQUENTIAL_PREFIX) {
             return nonce;
         }
         start = POW_SEQUENTIAL_PREFIX as u64;
@@ -200,13 +202,13 @@ fn search_nonce<H: Hasher>(seed: &Digest, bits: u32) -> u64 {
         let remaining = u64::MAX - start;
         let span = if remaining >= POW_WINDOW_NONCES { POW_WINDOW_NONCES } else { remaining };
         if span > 0
-            && let Some(nonce) = search_nonce_window::<H>(seed, bits, start, span)
+            && let Some(nonce) = search_nonce_window::<H>(isa, seed, bits, start, span)
         {
-            assert!(H::pow_bits(seed, nonce) >= bits);
+            assert!(kernels::pow_bits::<H>(isa, seed, nonce) >= bits);
             return nonce;
         }
         if remaining < POW_WINDOW_NONCES {
-            if H::pow_bits(seed, u64::MAX) >= bits {
+            if kernels::pow_bits::<H>(isa, seed, u64::MAX) >= bits {
                 return u64::MAX;
             }
             break;
@@ -250,13 +252,13 @@ impl<H: Hasher> ProverTranscript<H> {
         assert!(self.proof.len() == start + len_bytes);
     }
 
-    pub fn prove_work(&mut self, bits: u32) {
+    pub fn prove_work(&mut self, cpu: &Cpu, bits: u32) {
         if bits == 0 {
             return;
         }
         let mut seed = [0; DIGEST_BYTES];
         self.sponge.squeeze().fill(&mut seed);
-        self.send_bytes(&search_nonce::<H>(&seed, bits).to_le_bytes());
+        self.send_bytes(&search_nonce::<H>(cpu.isa(), &seed, bits).to_le_bytes());
     }
 
     pub fn finish(self) -> Vec<u8> {

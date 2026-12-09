@@ -51,7 +51,12 @@ pub(crate) fn mul_128_scalar(a: u128, b: u128) -> u128 {
         unsafe { lane128::mul_128::<x86_64::SsePclmulLane>(a, b) }
     }
     #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "aes"),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            target_feature = "aes"
+        ),
         all(target_arch = "x86_64", target_feature = "pclmulqdq"),
     )))]
     {
@@ -86,7 +91,12 @@ pub(crate) fn square_128_scalar(a: u128) -> u128 {
         unsafe { lane128::square_128::<x86_64::SsePclmulLane>(a) }
     }
     #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "aes"),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            target_feature = "aes"
+        ),
         all(target_arch = "x86_64", target_feature = "pclmulqdq"),
     )))]
     {
@@ -121,7 +131,12 @@ pub(crate) fn mul_256_scalar(lhs: Gf2_256, rhs: Gf2_256) -> Gf2_256 {
         unsafe { lane128::mul_256::<x86_64::SsePclmulLane>(lhs, rhs) }
     }
     #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "aes"),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            target_feature = "aes"
+        ),
         all(target_arch = "x86_64", target_feature = "pclmulqdq"),
     )))]
     {
@@ -156,7 +171,12 @@ pub(crate) fn square_256_scalar(x: Gf2_256) -> Gf2_256 {
         unsafe { lane128::square_256::<x86_64::SsePclmulLane>(x) }
     }
     #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "aes"),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            target_feature = "aes"
+        ),
         all(target_arch = "x86_64", target_feature = "pclmulqdq"),
     )))]
     {
@@ -191,7 +211,12 @@ pub(crate) fn mul_base_256_scalar(x: Gf2_256, w: u128) -> Gf2_256 {
         unsafe { lane128::mul_base_256::<x86_64::SsePclmulLane>(x, w) }
     }
     #[cfg(not(any(
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "aes"),
+        all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            target_feature = "aes"
+        ),
         all(target_arch = "x86_64", target_feature = "pclmulqdq"),
     )))]
     {
@@ -389,7 +414,17 @@ pub(crate) mod gf2_128 {
         tw: &[(u128, u128); 5],
         zero_prefix: bool,
     ) {
-        dispatch_gf2!(isa, copy_radix8_strided_uninit_128, src, src_stride, dst, dst_stride, len, tw, zero_prefix)
+        dispatch_gf2!(
+            isa,
+            copy_radix8_strided_uninit_128,
+            src,
+            src_stride,
+            dst,
+            dst_stride,
+            len,
+            tw,
+            zero_prefix
+        )
     }
 
     #[inline(always)]
@@ -717,7 +752,17 @@ pub(crate) mod gf2_256 {
         tw: &[(u128, u128); 5],
         zero_prefix: bool,
     ) {
-        dispatch_gf2!(isa, copy_radix8_strided_uninit_256, src, src_stride, dst, dst_stride, len, tw, zero_prefix)
+        dispatch_gf2!(
+            isa,
+            copy_radix8_strided_uninit_256,
+            src,
+            src_stride,
+            dst,
+            dst_stride,
+            len,
+            tw,
+            zero_prefix
+        )
     }
 
     #[inline(always)]
@@ -1507,11 +1552,23 @@ pub(crate) fn copy_half_uninit<F: BinaryField>(
     w_eff: u128,
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::copy_half_uninit(isa, cast_slice(novel_low), cast_slice(novel_high), cast_uninit_mut(dst), w_eff);
+        gf2_128::copy_half_uninit(
+            isa,
+            cast_slice(novel_low),
+            cast_slice(novel_high),
+            cast_uninit_mut(dst),
+            w_eff,
+        );
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::copy_half_uninit(isa, cast_slice(novel_low), cast_slice(novel_high), cast_uninit_mut(dst), w_eff);
+        gf2_256::copy_half_uninit(
+            isa,
+            cast_slice(novel_low),
+            cast_slice(novel_high),
+            cast_uninit_mut(dst),
+            w_eff,
+        );
         return;
     }
     generic::copy_half_uninit(novel_low, novel_high, dst, w_eff);

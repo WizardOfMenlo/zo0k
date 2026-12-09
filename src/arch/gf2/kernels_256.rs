@@ -100,10 +100,7 @@ unsafe fn eval_horner_4way_base<L: Lane128>(coefficients: &[Gf2_256], x: u128) -
 }
 
 #[inline(always)]
-pub(crate) unsafe fn eval_horner_blocked_base_body<L: Lane128>(
-    coefficients: &[Gf2_256],
-    x: u128,
-) -> Gf2_256 {
+pub(crate) unsafe fn eval_horner_blocked_base_body<L: Lane128>(coefficients: &[Gf2_256], x: u128) -> Gf2_256 {
     const BLOCK: usize = 32;
     let len = coefficients.len();
     assert!(len >= 2 * BLOCK);
@@ -1674,11 +1671,7 @@ pub(crate) unsafe fn transpose_butterfly_slice<L: Lane128>(
 }
 
 #[inline(always)]
-pub(crate) unsafe fn transpose_from_low<L: Lane128>(
-    low: &[Gf2_256],
-    high: &mut [Gf2_256],
-    twiddle: u128,
-) {
+pub(crate) unsafe fn transpose_from_low<L: Lane128>(low: &[Gf2_256], high: &mut [Gf2_256], twiddle: u128) {
     let len = low.len();
     assert_eq!(len, high.len());
     if twiddle == 0 {

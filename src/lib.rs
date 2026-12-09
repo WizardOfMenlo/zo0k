@@ -2,6 +2,7 @@
 compile_error!("zo0k supports 64-bit targets only");
 
 pub mod arch;
+pub mod backend;
 pub mod base_case;
 pub mod blake3;
 pub mod claim;
@@ -28,6 +29,7 @@ pub mod transcript;
 pub mod tuning;
 pub mod witness;
 
+pub use backend::Cpu;
 pub use error::{Error, Result};
 pub use field::{Field, FieldSize, Gf2_128, Gf2_256};
 pub use hash::{Blake3, Digest, Hasher, Keccak256};
@@ -58,6 +60,7 @@ pub(crate) struct DeferredLinearCheck<F> {
 pub struct Protocol<F, H> {
     parameters: Parameters,
     layout: Layout,
+    cpu: Cpu,
     types: PhantomData<fn() -> (F, H)>,
 }
 
@@ -70,7 +73,16 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         let layout = Layout::new(&parameters, variant)?;
         soundness::analyze(&layout, &parameters, F::BITS)?;
         assert_eq!(layout.variant, variant);
-        Ok(Self { parameters, layout, types: PhantomData })
+        Ok(Self { parameters, layout, cpu: Cpu::detect(), types: PhantomData })
+    }
+
+    pub fn with_cpu(mut self, cpu: Cpu) -> Self {
+        self.cpu = cpu;
+        self
+    }
+
+    pub fn cpu(&self) -> &Cpu {
+        &self.cpu
     }
 
     pub fn parameters(&self) -> &Parameters {
@@ -109,7 +121,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         }
         let first = &self.layout.stages[0];
         let message = Message::new(first, table, Vec::new(), rng);
-        let witness = Witness::commit::<H>(first, message, self.layout.stages.len() == 1, rng);
+        let witness = Witness::commit::<H>(&self.cpu, first, message, self.layout.stages.len() == 1, rng);
         Ok((Commitment(witness.oracle.root()), witness))
     }
 
@@ -129,14 +141,15 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         let mask_eval = mask.map(|mask| {
             let claim_mask = folded_claim.mask.as_ref().expect("zero-knowledge claim carries a mask");
             let row_mask = mask.mask.as_ref().expect("zero-knowledge mask carries a mask");
-            folded_claim.scale * folded_claim.eq.inner_product(&mask.main)
-                + polynomial::inner_product(claim_mask, row_mask)
+            folded_claim.scale * folded_claim.eq.inner_product(&self.cpu, &mask.main)
+                + self.cpu.inner_product(claim_mask, row_mask)
         });
         let (_, proof) = parallel::join(
             || drop(spent_main),
             || {
                 match (mask, mask_eval) {
                     (Some(mask), Some(mask_eval)) => base_case::prove_with_mask_eval(
+                        &self.cpu,
                         &mut transcript,
                         &self.parameters,
                         first,
@@ -145,9 +158,14 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
                         mask,
                         oracle,
                     ),
-                    (None, None) => {
-                        base_case::prove_baseline(&mut transcript, &self.parameters, first, row, oracle)
-                    }
+                    (None, None) => base_case::prove_baseline(
+                        &self.cpu,
+                        &mut transcript,
+                        &self.parameters,
+                        first,
+                        row,
+                        oracle,
+                    ),
                     _ => unreachable!("mask and mask_eval match"),
                 }
                 Proof(transcript.finish())
@@ -174,14 +192,17 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         }
         let first = &stages[0];
         let (prefix, suffix) = point.split_at(first.folding);
-        let eq_prefix = polynomial::eq_table(prefix);
-        let eq_suffix = EqFactor::new(suffix);
-        let row_dots = sumcheck::row_inner_products_factored(&witness.message.main, &eq_suffix, first.rows());
-        let value = polynomial::inner_product(&eq_prefix, &row_dots);
+        let cpu = &self.cpu;
+        let eq_prefix = cpu.eq_table(prefix);
+        let eq_suffix = EqFactor::new(cpu, suffix);
+        let row_dots =
+            sumcheck::row_inner_products_factored(cpu, &witness.message.main, &eq_suffix, first.rows());
+        let value = cpu.inner_product(&eq_prefix, &row_dots);
         let mut transcript = ProverTranscript::new(&self.statement(commitment, point, value));
         let Witness { message, oracle, base_case_mask } = witness;
         let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = self.parameters.stages[0];
         let (folded_claim, row, challenges, spent_main) = sumcheck::prove_evaluation(
+            cpu,
             &mut transcript,
             eq_prefix,
             eq_suffix,
@@ -203,6 +224,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
             return Ok((value, proof));
         };
         let switch = CodeSwitch {
+            cpu,
             source: first,
             next,
             next_is_last: stages.len() == 2,
@@ -241,7 +263,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         }
         assert_eq!(coeffs.len(), witness.message.main.len());
         assert!(witness.message.aux.is_empty());
-        let round0 = polynomial::round_coefficients(&coeffs, &witness.message.main);
+        let round0 = self.cpu.round_coefficients(&coeffs, &witness.message.main);
         let claim = ProverClaim { main: coeffs, aux: Vec::new(), target };
         Ok(self.prove_remaining(transcript, claim, round0, witness, 0, rng))
     }
@@ -262,15 +284,16 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         let mask_eval = base_case_mask.map(|mask| {
             let claim_mask = folded_claim.mask.as_ref().expect("zero-knowledge claim carries a mask");
             let row_mask = mask.mask.as_ref().expect("zero-knowledge mask carries a mask");
-            main_scale * polynomial::inner_product(&folded_claim.main, &mask.main)
-                + polynomial::inner_product(&folded_claim.aux, &mask.aux)
-                + polynomial::inner_product(claim_mask, row_mask)
+            main_scale * self.cpu.inner_product(&folded_claim.main, &mask.main)
+                + self.cpu.inner_product(&folded_claim.aux, &mask.aux)
+                + self.cpu.inner_product(claim_mask, row_mask)
         });
         let (_, proof) = parallel::join(
             || drop(folded_claim),
             || {
                 match (base_case_mask, mask_eval) {
                     (Some(mask), Some(mask_eval)) => base_case::prove_with_mask_eval(
+                        &self.cpu,
                         &mut transcript,
                         &self.parameters,
                         stage,
@@ -279,9 +302,14 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
                         mask,
                         oracle,
                     ),
-                    (None, None) => {
-                        base_case::prove_baseline(&mut transcript, &self.parameters, stage, row, oracle)
-                    }
+                    (None, None) => base_case::prove_baseline(
+                        &self.cpu,
+                        &mut transcript,
+                        &self.parameters,
+                        stage,
+                        row,
+                        oracle,
+                    ),
                     _ => unreachable!("mask and mask_eval match"),
                 }
                 Proof(transcript.finish())
@@ -306,7 +334,9 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         let stage = &stages[stage_index];
         let Witness { message, oracle, base_case_mask } = witness;
         let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = parameters.stages[stage_index];
+        let cpu = &self.cpu;
         let (folded_claim, main_scale, row, challenges) = sumcheck::prove_inner(
+            cpu,
             &mut transcript,
             claim,
             message,
@@ -328,7 +358,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         };
         let next_is_last = stage_index + 2 == stages.len();
         let query_pow_bits = parameters.pow_bits;
-        let switch = CodeSwitch { source: stage, next, next_is_last, ood_pow_bits, query_pow_bits };
+        let switch = CodeSwitch { cpu, source: stage, next, next_is_last, ood_pow_bits, query_pow_bits };
         let (opened, next_witness) = switch.commit_and_open(&mut transcript, row, &oracle, rng);
         let (_, proof) = parallel::join(
             || drop(oracle),
@@ -383,6 +413,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         mut claim: VerifierClaim<F>,
         defer_initial_form: bool,
     ) -> Result<Option<DeferredLinearCheck<F>>> {
+        let cpu = &self.cpu;
         let parameters = &self.parameters;
         let stages = &self.layout.stages;
         assert_eq!(stages.len(), parameters.stages.len());
@@ -392,6 +423,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         for (index, stage) in stages.iter().enumerate() {
             let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = parameters.stages[index];
             let (folded_claim, challenges, batching) = sumcheck::verify_with_batching(
+                cpu,
                 &mut transcript,
                 claim,
                 stage.folding,
@@ -405,6 +437,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
             let Some(next) = stages.get(index + 1) else {
                 if defer_initial_form {
                     let (disclosed_main, required) = base_case::verify_deferred(
+                        cpu,
                         &mut transcript,
                         parameters,
                         stage,
@@ -424,13 +457,13 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
                         required,
                     }));
                 }
-                base_case::verify(&mut transcript, parameters, stage, folded_claim, &root, &challenges)?;
+                base_case::verify(cpu, &mut transcript, parameters, stage, folded_claim, &root, &challenges)?;
                 transcript.finish()?;
                 return Ok(None);
             };
             let next_is_last = index + 2 == stages.len();
             let query_pow_bits = parameters.pow_bits;
-            let switch = CodeSwitch { source: stage, next, next_is_last, ood_pow_bits, query_pow_bits };
+            let switch = CodeSwitch { cpu, source: stage, next, next_is_last, ood_pow_bits, query_pow_bits };
             (claim, root) = switch.verify(&mut transcript, folded_claim, &root, &challenges)?;
         }
         Err(Error::InvalidProof("missing the final zo0k stage"))

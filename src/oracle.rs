@@ -1,3 +1,5 @@
+use crate::arch::{Isa, kernels};
+use crate::backend::Cpu;
 use crate::error::{Error, Result};
 use crate::field::Field;
 use crate::hash::{Digest, Domain, Hasher};
@@ -15,11 +17,11 @@ pub struct Oracle<F> {
 }
 
 impl<F: Field> Oracle<F> {
-    pub fn commit<H: Hasher>(rows: Vec<Vec<F>>) -> Self {
+    pub fn commit<H: Hasher>(cpu: &Cpu, rows: Vec<Vec<F>>) -> Self {
         assert!(!rows.is_empty());
         let len = rows[0].len();
         assert!(rows.iter().all(|row| row.len() == len));
-        let tree = MerkleTree::from_rows::<H, F>(&rows);
+        let tree = MerkleTree::from_rows::<H, F>(cpu, &rows);
         Self { tree, rows }
     }
 
@@ -33,6 +35,7 @@ impl<F: Field> Oracle<F> {
 
     pub fn open<H: Hasher>(
         &self,
+        cpu: &Cpu,
         transcript: &mut ProverTranscript<H>,
         positions: &[usize],
         width: usize,
@@ -45,7 +48,7 @@ impl<F: Field> Oracle<F> {
         for column in &columns {
             transcript.send_fields(column);
         }
-        for digest in self.tree.open_with_rows::<H, F>(&self.rows, &positions) {
+        for digest in self.tree.open_with_rows::<H, F>(cpu, &self.rows, &positions) {
             transcript.send_digest(&digest);
         }
         Opening { positions, columns }
@@ -58,6 +61,7 @@ pub struct Opening<F> {
 }
 
 fn hash_leaf_slice<H: Hasher, F: Field>(
+    isa: Isa,
     positions: &[usize],
     columns: &[Vec<F>],
     rests: &[Vec<F>],
@@ -103,7 +107,8 @@ fn hash_leaf_slice<H: Hasher, F: Field>(
             assert!(offset == base + leaf_len_bytes);
         }
         let used_bytes = batch * leaf_len_bytes;
-        H::hash_equal_len_batch(
+        kernels::hash_equal_len_batch::<H>(
+            isa,
             Domain::MerkleLeaf,
             &scratch[..used_bytes],
             leaf_len_bytes,
@@ -120,6 +125,7 @@ fn hash_leaf_slice<H: Hasher, F: Field>(
 
 impl<F: Field> Opening<F> {
     pub fn read<H: Hasher>(
+        cpu: &Cpu,
         transcript: &mut VerifierTranscript<H>,
         root: &Digest,
         len: usize,
@@ -127,6 +133,7 @@ impl<F: Field> Opening<F> {
         width: usize,
         complete: impl Fn(usize, &[F]) -> Vec<F> + Sync,
     ) -> Result<Self> {
+        let isa = cpu.isa();
         let positions = distinct(positions);
         let columns = positions.iter().map(|_| transcript.read_fields(width)).collect::<Result<Vec<_>>>()?;
         let rests: Vec<Vec<F>> = if positions.len() * width < PARALLEL_THRESHOLD {
@@ -135,10 +142,11 @@ impl<F: Field> Opening<F> {
             parallel::map_range(positions.len(), 1, |index| complete(positions[index], &columns[index]))
         };
         let leaves: Vec<(usize, Digest)> = if positions.len() * width < PARALLEL_THRESHOLD {
-            hash_leaf_slice::<H, F>(&positions, &columns, &rests, width)
+            hash_leaf_slice::<H, F>(isa, &positions, &columns, &rests, width)
         } else {
             let pieces = parallel::map_pieces(positions.len(), PARALLEL_LEAF_MIN, |range| {
                 hash_leaf_slice::<H, F>(
+                    isa,
                     &positions[range.clone()],
                     &columns[range.clone()],
                     &rests[range],
@@ -151,7 +159,7 @@ impl<F: Field> Opening<F> {
             }
             flat
         };
-        let computed = merkle::root_from_opening::<H>(len, &leaves, || transcript.read_digest())?;
+        let computed = merkle::root_from_opening::<H>(cpu, len, &leaves, || transcript.read_digest())?;
         if computed != *root {
             return Err(Error::InvalidProof("an opening does not match its commitment"));
         }

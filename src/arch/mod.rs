@@ -1,6 +1,7 @@
 pub(crate) mod blake3;
 pub(crate) mod gf2;
 pub(crate) mod keccak;
+pub mod kernels;
 
 use crate::field::Field;
 use std::sync::OnceLock;
@@ -172,6 +173,12 @@ fn detect_runtime() -> Isa {
     Isa::Portable
 }
 
+const _: () = assert!(
+    CacheProfile::APPLE_SILICON.is_valid()
+        && CacheProfile::ARM64_GENERIC.is_valid()
+        && CacheProfile::X86_64.is_valid()
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheProfile {
     pub name: &'static str,
@@ -239,6 +246,23 @@ impl CacheProfile {
     };
 
     pub const PRESETS: [Self; 3] = [Self::APPLE_SILICON, Self::ARM64_GENERIC, Self::X86_64];
+
+    pub const fn is_valid(&self) -> bool {
+        let fft_blocks = self.fft_l1_bytes >= 1024
+            && self.fft_l1_bytes.is_power_of_two()
+            && self.fft_fused64_tile_bytes >= 256
+            && self.fft_fused64_tile_bytes.is_power_of_two();
+        let fft_slices = self.fft_fused64_split_elems >= self.fft_fused64_tile_bytes
+            && self.fft_fused64_split_elems.is_power_of_two()
+            && self.fft_novel_tile.is_power_of_two()
+            && self.fft_slice_elems.is_power_of_two();
+        let tiles = self.claim_tile_bytes >= 1024
+            && self.claim_tile_bytes.is_power_of_two()
+            && self.sumcheck_fused_tile_bytes >= 1024
+            && self.fold_rows_tile_bytes >= 1024
+            && self.merkle_leaf_tile_bytes_max >= 1024;
+        fft_blocks && fft_slices && tiles
+    }
 
     #[inline(always)]
     pub const fn detect() -> Self {

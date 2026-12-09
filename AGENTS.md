@@ -66,15 +66,29 @@ zero knowledge. The simulator exists to catch exactly that.
 
 - **Proofs are byte-reproducible.** For a fixed `Rng::from_seed`, proof
   bytes are a function of the statement and the seed only, whatever the thread
-  count. Do not change the proof format or the transcript order unless you mean
-  to. If you do, mirror the change in `src/bin/sim/composed.rs` (an independent
+  count, the ISA tier and the cache profile. Do not change the proof format or
+  the transcript order unless you mean to. If you do, mirror the change in `src/bin/sim/composed.rs` (an independent
   composed prover). The sim reports when the two are out of step.
 - **Known-answer vectors are the only guard against a wrong but
   self-consistent hash.** Never weaken or regenerate `src/bin/sim/vectors.rs`
   from the code under test.
-- **The sim uses pub internals.** These are claim, code_switch, mask, witness,
-  sumcheck, base_case, oracle, merkle, transcript, parallel, blake3, keccak and
-  json. If you rename one or narrow its visibility, update the sim.
+- **The sim uses pub internals.** These are arch, claim, code_switch, mask,
+  witness, sumcheck, base_case, oracle, merkle, transcript, parallel, blake3,
+  keccak and json. If you rename one or narrow its visibility, update the sim.
+- **Every ISA tier computes the same thing.** A build runs only the best tier
+  the machine has, so a bug in any other tier is invisible to the protocol
+  checks. `src/bin/sim/isa.rs` runs every kernel of `zo0k::arch::kernels` on
+  every tier of `Isa::available()` against scalar references. A new kernel or
+  a new tier is not done until that module reaches it on every tier.
+- **Bulk work runs on the protocol's `Cpu`.** A `Protocol` carries a `Cpu`
+  (`src/backend.rs`): an ISA tier and a cache profile. A function that runs a
+  bulk kernel takes `cpu: &Cpu` and calls `arch::kernels` with `cpu.isa()` and
+  `cpu.profile()`. Field arithmetic is exact, so a call that runs on the
+  detected tier instead gives the same bytes, and no run of the code can see
+  it. `src/bin/sim/confined.rs` reads the sources and rejects such a call. The
+  sim draws the `Cpu` of every seed from the seed, and
+  `protocol_proofs_independent_of_cpu` requires the same proof bytes on every
+  tier and profile.
 - **Paper outputs must match.** `paper/scaling-tables.tex` and
   `paper/frontiers.csv` must equal the output of `zo0k paper`, which the sim
   checks.
@@ -96,6 +110,8 @@ zero knowledge. The simulator exists to catch exactly that.
 | Query counts and proof-of-work tuning | `tuning` |
 | Fields | `field` |
 | Hashes | `hash`, `blake3`, `keccak` |
+| ISA tiers, cache profiles, per-ISA kernels | `arch` |
+| The `Cpu` a protocol runs on | `backend` |
 | Parallelism, JSON, entropy | `parallel`, `json`, `entropy` |
 | Protocol composition | `lib.rs` |
 | CLI | `src/bin/zo0k/` |

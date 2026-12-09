@@ -1,14 +1,13 @@
 use crate::fields::{nonzero, uniform, uniforms};
+use crate::isa::on_every_cpu;
 use crate::prng::Prng;
 use crate::report::{Ctx, Failure, ensure};
 use zo0k::claim::{LinearForm, MainCoefficients, PowerRow, ProverClaim, VerifierClaim};
 use zo0k::field::BinaryField;
 use zo0k::mask::{Mask, linear_form};
 use zo0k::parameters::MASK_LEN;
-use zo0k::polynomial::{
-    add_powers, eq_table, evaluate, evaluate_multilinear, fold, fold_rows, inner_product, round_coefficients,
-};
-use zo0k::{Field, Gf2_128, Gf2_256, Rng, RsField};
+use zo0k::polynomial::{add_powers, eq_table, fold, fold_rows, inner_product};
+use zo0k::{Cpu, Field, Gf2_128, Gf2_256, Rng, RsField};
 
 pub fn bits<F: Field>(index: usize, count: usize) -> Vec<F> {
     assert!(count < usize::BITS as usize);
@@ -59,10 +58,10 @@ fn naive_inner_product<F: Field>(a: &[F], b: &[F]) -> F {
     sum
 }
 
-pub fn polynomials<F: Field>(prng: &mut Prng) -> Result<(), String> {
+pub fn polynomials<F: Field>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     let k = prng.range(0, 10);
     let point: Vec<F> = uniforms(prng, k);
-    let table = eq_table(&point);
+    let table = cpu.eq_table(&point);
     ensure(table.len() == 1 << k, || format!("eq table of {k} variables has {} entries", table.len()))?;
     ensure(table.iter().sum::<F>() == F::ONE, || format!("eq table of {k} variables does not sum to one"))?;
     let indices: Vec<usize> =
@@ -70,106 +69,132 @@ pub fn polynomials<F: Field>(prng: &mut Prng) -> Result<(), String> {
     for &index in &indices {
         ensure(table[index] == naive_eq(&point, index), || format!("eq table entry {index} of {k}"))?;
     }
-    ensure(eq_table(&bits::<F>(indices[0], k))[indices[0]] == F::ONE, || "eq table at a vertex".into())?;
+    ensure(cpu.eq_table(&bits::<F>(indices[0], k))[indices[0]] == F::ONE, || "eq table at a vertex".into())?;
     let log = prng.range(1, 10);
     let table: Vec<F> = uniforms(prng, 1 << log);
     let point: Vec<F> = uniforms(prng, log);
     let naive = naive_multilinear(&table, &point);
-    ensure(evaluate_multilinear(&table, &point) == naive, || {
+    ensure(cpu.evaluate_multilinear(&table, &point) == naive, || {
         format!("multilinear evaluation of {log} variables")
     })?;
-    ensure(inner_product(&table, &eq_table(&point)) == naive, || {
+    ensure(cpu.inner_product(&table, &cpu.eq_table(&point)) == naive, || {
         format!("eq inner product of {log} variables")
     })?;
     let index = prng.below(1 << log);
-    ensure(evaluate_multilinear(&table, &bits(index, log)) == table[index], || {
+    ensure(cpu.evaluate_multilinear(&table, &bits(index, log)) == table[index], || {
         format!("evaluation at vertex {index}")
     })?;
     let (mut high, mut low) = (table.clone(), table.clone());
-    fold(&mut high, F::ONE);
-    fold(&mut low, F::ZERO);
+    cpu.fold(&mut high, F::ONE);
+    cpu.fold(&mut low, F::ZERO);
     ensure(high == table[1 << (log - 1)..] && low == table[..1 << (log - 1)], || "folding at 0 or 1".into())?;
     let challenge = uniform::<F>(prng);
     let mut folded = table.clone();
-    fold(&mut folded, challenge);
+    cpu.fold(&mut folded, challenge);
     let mut rest = point.clone();
     rest[0] = challenge;
     ensure(naive_multilinear(&folded, &rest[1..]) == naive_multilinear(&table, &rest), || {
         "folding fixes the first variable".into()
     })?;
-    univariate::<F>(prng)
+    univariate::<F>(cpu, prng)
 }
 
-fn univariate<F: Field>(prng: &mut Prng) -> Result<(), String> {
+fn univariate<F: Field>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     let (k, width) = (prng.range(0, 4), prng.range(1, 6));
     let table: Vec<F> = uniforms(prng, width << k);
     let challenges: Vec<F> = uniforms(prng, k);
     let mut folded = table.clone();
     for &challenge in &challenges {
-        fold(&mut folded, challenge);
+        cpu.fold(&mut folded, challenge);
     }
-    ensure(fold_rows(&table, &eq_table(&challenges)) == folded, || format!("fold_rows of {k} x {width}"))?;
+    ensure(cpu.fold_rows(&table, &cpu.eq_table(&challenges)) == folded, || {
+        format!("fold_rows of {k} x {width}")
+    })?;
     let len = 2 << prng.range(0, 8);
     let (mut a, mut b): (Vec<F>, Vec<F>) = (uniforms(prng, len), uniforms(prng, len));
-    ensure(inner_product(&a, &b) == naive_inner_product(&a, &b), || format!("inner product of {len}"))?;
-    let (constant, quadratic) = round_coefficients(&a, &b);
-    let linear = inner_product(&a, &b) - constant - constant - quadratic;
+    ensure(cpu.inner_product(&a, &b) == naive_inner_product(&a, &b), || format!("inner product of {len}"))?;
+    let (constant, quadratic) = cpu.round_coefficients(&a, &b);
+    let linear = cpu.inner_product(&a, &b) - constant - constant - quadratic;
     let x: F = uniform(prng);
-    fold(&mut a, x);
-    fold(&mut b, x);
-    ensure(inner_product(&a, &b) == constant + linear * x + quadratic * x * x, || {
+    cpu.fold(&mut a, x);
+    cpu.fold(&mut b, x);
+    ensure(cpu.inner_product(&a, &b) == constant + linear * x + quadratic * x * x, || {
         format!("round coefficients of {len}")
     })?;
     let count = prng.range(0, 12);
     let (coefficients, x, scale): (Vec<F>, F, F) = (uniforms(prng, count), uniform(prng), uniform(prng));
-    ensure(evaluate(&coefficients, x) == horner(&coefficients, x), || {
+    ensure(cpu.evaluate(&coefficients, x) == horner(&coefficients, x), || {
         format!("evaluation of degree {count}")
     })?;
     let mut powers = vec![F::ZERO; count];
-    add_powers(&mut powers, x, scale);
-    ensure(inner_product(&coefficients, &powers) == horner(&coefficients, x) * scale, || "add_powers".into())
+    cpu.add_powers(&mut powers, x, scale);
+    ensure(cpu.inner_product(&coefficients, &powers) == horner(&coefficients, x) * scale, || {
+        "add_powers".into()
+    })
 }
 
 pub fn large_polynomials() -> Result<(), String> {
+    on_every_cpu(large_polynomials_on)
+}
+
+fn large_polynomials_on(cpu: &Cpu) -> Result<(), String> {
     type F = Gf2_256;
     let mut prng = Prng::new(0x5eed_0001);
     let k = 16;
     let point: Vec<F> = uniforms(&mut prng, k);
-    let table = eq_table(&point);
+    let table = cpu.eq_table(&point);
     ensure(table.iter().sum::<F>() == F::ONE, || "a large eq table does not sum to one".into())?;
     for index in [0, 1, 12345, (1 << k) / 3, (1 << k) - 1] {
         ensure(table[index] == naive_eq(&point, index), || format!("large eq table entry {index}"))?;
     }
     let values: Vec<F> = uniforms(&mut prng, 1 << k);
     let expected = naive_inner_product(&values, &table);
-    ensure(inner_product(&values, &table) == expected, || "a large inner product".into())?;
-    ensure(evaluate_multilinear(&values, &point) == expected, || "a large multilinear evaluation".into())?;
-    let (constant, quadratic) = round_coefficients(&values, &table);
+    ensure(cpu.inner_product(&values, &table) == expected, || "a large inner product".into())?;
+    ensure(cpu.evaluate_multilinear(&values, &point) == expected, || {
+        "a large multilinear evaluation".into()
+    })?;
+    let (constant, quadratic) = cpu.round_coefficients(&values, &table);
     let half = 1 << (k - 1);
     let naive_constant = naive_inner_product(&values[..half], &table[..half]);
     let differences = |v: &[F]| -> Vec<F> { (0..half).map(|i| v[half + i] - v[i]).collect() };
     let naive_quadratic = naive_inner_product(&differences(&values), &differences(&table));
     ensure((constant, quadratic) == (naive_constant, naive_quadratic), || "large round coefficients".into())?;
     let mut folded = values.clone();
-    fold(&mut folded, point[0]);
-    ensure(naive_inner_product(&folded, &eq_table(&point[1..])) == expected, || "a large fold".into())?;
-    large_power_rows(&mut prng)
+    cpu.fold(&mut folded, point[0]);
+    ensure(naive_inner_product(&folded, &cpu.eq_table(&point[1..])) == expected, || "a large fold".into())?;
+    large_power_rows(cpu, &mut prng)?;
+    large_fold_rows(cpu, &mut prng)
 }
 
-fn large_power_rows(prng: &mut Prng) -> Result<(), String> {
+fn large_fold_rows(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
+    type F = Gf2_128;
+    for (rows, width) in [(5, 3001), (4, 1 << 15), (3, (1 << 15) + 77)] {
+        let table: Vec<F> = uniforms(prng, rows * width);
+        let weights: Vec<F> = uniforms(prng, rows);
+        let folded = cpu.fold_rows(&table, &weights);
+        let column = |index: usize| {
+            (0..rows).fold(F::ZERO, |sum, row| sum + table[row * width + index] * weights[row])
+        };
+        let agree = folded.len() == width && (0..width).all(|index| folded[index] == column(index));
+        ensure(agree, || format!("{rows} rows of {width} symbols fold differently"))?;
+    }
+    Ok(())
+}
+
+fn large_power_rows(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     type F = Gf2_128;
     let n = 12;
     let point: Vec<F> = uniforms(prng, n);
     let rows: Vec<PowerRow<F>> =
         (0..3).map(|_| PowerRow { scale: uniform(prng), base: uniform(prng) }).collect();
-    let mut dense = eq_table(&point);
-    dense.add_power_rows(&rows);
+    let mut dense = cpu.eq_table(&point);
+    dense.add_power_rows(cpu, &rows);
     let mut form = LinearForm::evaluation(&point);
-    form.add_power_rows(&rows);
-    ensure(form.to_dense() == dense, || "power rows over several blocks differ".into())?;
-    let mut literal = eq_table(&point);
+    form.add_power_rows(cpu, &rows);
+    ensure(form.to_dense(cpu) == dense, || "power rows over several blocks differ".into())?;
+    let mut literal = cpu.eq_table(&point);
     for row in &rows {
-        add_powers(&mut literal, row.base, row.scale);
+        cpu.add_powers(&mut literal, row.base, row.scale);
     }
     ensure(dense == literal, || "power rows over several blocks differ from add_powers".into())
 }
@@ -502,21 +527,21 @@ fn mask_map_is_onto<F: Field>(prng: &mut Prng, k: usize) -> Result<(), String> {
     Ok(())
 }
 
-pub fn claims<F: RsField>(prng: &mut Prng) -> Result<(), String> {
+pub fn claims<F: RsField>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     let num_variables = prng.range(1, 10);
     let point: Vec<F> = uniforms(prng, num_variables);
     let mut form = LinearForm::evaluation(&point);
     let mut dense = eq_table(&point);
-    ensure(form.to_dense() == dense, || "the evaluation form differs from the eq table".into())?;
+    ensure(form.to_dense(cpu) == dense, || "the evaluation form differs from the eq table".into())?;
     let rows: Vec<PowerRow<F>> = (0..prng.range(0, 5))
         .map(|i| PowerRow {
             scale: uniform(prng),
             base: if i % 2 == 0 { uniform(prng) } else { F::point(prng.below(1 << 20)) },
         })
         .collect();
-    form.add_power_rows(&rows);
-    dense.add_power_rows(&rows);
-    ensure(form.to_dense() == dense, || format!("power rows differ on {num_variables} variables"))?;
+    form.add_power_rows(cpu, &rows);
+    dense.add_power_rows(cpu, &rows);
+    ensure(form.to_dense(cpu) == dense, || format!("power rows differ on {num_variables} variables"))?;
     let mut literal = eq_table(&point);
     for row in &rows {
         add_powers(&mut literal, row.base, row.scale);
@@ -528,30 +553,30 @@ pub fn claims<F: RsField>(prng: &mut Prng) -> Result<(), String> {
     for &challenge in &challenges {
         fold(&mut dense, challenge);
     }
-    ensure(form.to_dense() == dense, || {
+    ensure(form.to_dense(cpu) == dense, || {
         format!("fixing {} variables differs from folding", challenges.len())
     })?;
     let factor: F = uniform(prng);
     form.scale(factor);
     dense.iter_mut().for_each(|entry| *entry *= factor);
     let some = prng.range(0, rows.len());
-    form.add_power_rows(&rows[..some]);
-    dense.add_power_rows(&rows[..some]);
-    ensure(form.to_dense() == dense, || "scaling and more power rows".into())?;
+    form.add_power_rows(cpu, &rows[..some]);
+    dense.add_power_rows(cpu, &rows[..some]);
+    ensure(form.to_dense(cpu) == dense, || "scaling and more power rows".into())?;
     let rest = num_variables - challenges.len();
     form.fix(&uniforms::<F>(prng, rest));
-    ensure(form.to_dense().len() == 1, || "a fully fixed form is not a scalar".into())?;
-    honest_claim::<F>(prng)
+    ensure(form.to_dense(cpu).len() == 1, || "a fully fixed form is not a scalar".into())?;
+    honest_claim::<F>(cpu, prng)
 }
 
-fn honest_claim<F: RsField>(prng: &mut Prng) -> Result<(), String> {
+fn honest_claim<F: RsField>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     let n = prng.range(0, 8);
     let (table, point): (Vec<F>, Vec<F>) = (uniforms(prng, 1 << n), uniforms(prng, n));
     let value = naive_multilinear(&table, &point);
-    let prover = ProverClaim::evaluation(&point, value);
+    let prover = ProverClaim::evaluation(cpu, &point, value);
     let verifier = VerifierClaim::evaluation(&point, value);
     ensure(inner_product(&prover.main, &table) == value, || "the evaluation claim does not hold".into())?;
-    ensure(verifier.main.to_dense() == prover.main && verifier.target == value, || {
+    ensure(verifier.main.to_dense(cpu) == prover.main && verifier.target == value, || {
         "the claims differ".into()
     })?;
     let wrong = value + nonzero::<F>(prng);
@@ -559,10 +584,11 @@ fn honest_claim<F: RsField>(prng: &mut Prng) -> Result<(), String> {
 }
 
 fn per_field<F: RsField + BinaryField>(ctx: &mut Ctx) -> Result<(), Failure> {
-    ctx.check("polynomial_identities", polynomials::<F>)?;
+    let cpu = ctx.cpu;
+    ctx.check("polynomial_identities", |prng| polynomials::<F>(&cpu, prng))?;
     ctx.check("reed_solomon_encoding", reed_solomon::<F>)?;
     ctx.check("mask_rows_fold_and_sumcheck", masks::<F>)?;
-    ctx.check("claim_representations_agree", claims::<F>)?;
+    ctx.check("claim_representations_agree", |prng| claims::<F>(&cpu, prng))?;
     Ok(())
 }
 

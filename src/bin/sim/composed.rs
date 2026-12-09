@@ -6,7 +6,7 @@ use zo0k::parameters::{Layout, Parameters, Stage, StageParameters, Variant};
 use zo0k::polynomial::inner_product;
 use zo0k::transcript::{Challenges, ProverTranscript, VerifierTranscript};
 use zo0k::witness::{Message, Row};
-use zo0k::{Commitment, Field, Hasher, Proof, Rng, RsField, base_case, sumcheck};
+use zo0k::{Commitment, Cpu, Field, Hasher, Proof, Rng, RsField, base_case, sumcheck};
 
 use crate::primitives::missing_siblings;
 
@@ -46,6 +46,7 @@ struct StageWitness<F> {
 }
 
 fn commit_stage<F: RsField, H: Hasher>(
+    cpu: &Cpu,
     stage: &Stage,
     message: Message<F>,
     is_last: bool,
@@ -53,14 +54,15 @@ fn commit_stage<F: RsField, H: Hasher>(
 ) -> StageWitness<F> {
     let has_mask = is_last && stage.is_zero_knowledge();
     let mask = has_mask.then(|| Row::sample(stage, rng));
-    let rows = message.encode(stage, mask.as_ref());
+    let rows = message.encode(cpu, stage, mask.as_ref());
     assert_eq!(rows.len(), stage.rows() + usize::from(has_mask));
-    let witness = StageWitness { oracle: Oracle::commit::<H>(rows), message, mask };
+    let witness = StageWitness { oracle: Oracle::commit::<H>(cpu, rows), message, mask };
     assert_eq!(witness.oracle.shape().1, stage.domain_size);
     witness
 }
 
 pub fn compose<F: RsField, H: Hasher>(
+    cpu: &Cpu,
     parameters: &Parameters,
     layout: &Layout,
     table: Vec<F>,
@@ -73,9 +75,9 @@ pub fn compose<F: RsField, H: Hasher>(
     assert_eq!(seeds.1.len() + 1, stages.len());
     let mut rng = Rng::from_seed(*seeds.0);
     let message = Message::new(&stages[0], table, Vec::new(), &mut rng);
-    let mut witness = commit_stage::<F, H>(&stages[0], message, stages.len() == 1, &mut rng);
+    let mut witness = commit_stage::<F, H>(cpu, &stages[0], message, stages.len() == 1, &mut rng);
     let commitment = Commitment(witness.oracle.root());
-    let mut claim = ProverClaim::evaluation(point, F::ZERO);
+    let mut claim = ProverClaim::evaluation(cpu, point, F::ZERO);
     claim.target = inner_product(&claim.main, &witness.message.main) + error;
     let value = claim.target;
     let mut transcript =
@@ -84,13 +86,14 @@ pub fn compose<F: RsField, H: Hasher>(
         let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = parameters.stages[index];
         let StageWitness { message, oracle, mask } = witness;
         let (folded, row, challenges) =
-            sumcheck::prove(&mut transcript, claim, message, stage.folding, sumcheck_pow_bits);
+            sumcheck::prove(cpu, &mut transcript, claim, message, stage.folding, sumcheck_pow_bits);
         let Some(next) = stages.get(index + 1) else {
-            base_case::prove(&mut transcript, parameters, stage, &folded, &row, mask.as_ref(), &oracle);
+            base_case::prove(cpu, &mut transcript, parameters, stage, &folded, &row, mask.as_ref(), &oracle);
             break;
         };
         let next_is_last = index + 2 == stages.len();
         let switch = CodeSwitch {
+            cpu,
             source: stage,
             next,
             next_is_last,
@@ -106,7 +109,7 @@ pub fn compose<F: RsField, H: Hasher>(
         let mut replay = Rng::from_seed(seed);
         let pad: Vec<F> = replay.fields(stage.pad_len);
         let message = Message::new(next, main, [&carried[..], &pad].concat(), &mut replay);
-        witness = commit_stage::<F, H>(next, message, next_is_last, &mut replay);
+        witness = commit_stage::<F, H>(cpu, next, message, next_is_last, &mut replay);
         claim = next_claim;
     }
     Composed { commitment, value, proof: Proof(transcript.finish()) }

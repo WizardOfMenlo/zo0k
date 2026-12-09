@@ -10,8 +10,8 @@ use zo0k::parameters::{Layout, MAX_QUERIES, Parameters, StageParameters, Variant
 use zo0k::soundness::Soundness;
 use zo0k::tuning::{Analysis, assign_pow_bits, optimize_queries, uniform_queries};
 use zo0k::{
-    Blake3, Commitment, Error, Field, FieldSize, Gf2_128, Gf2_256, Hasher, Keccak256, Proof, Protocol, Rng,
-    RsField,
+    Blake3, Commitment, Cpu, Error, Field, FieldSize, Gf2_128, Gf2_256, Hasher, Keccak256, Proof, Protocol,
+    Rng, RsField,
 };
 
 pub const NUM_VARIABLES_MAX: usize = 12;
@@ -277,6 +277,22 @@ fn reproducible_across_threads<F: RsField, H: Hasher>(
     ensure(threads == 0 || zo0k::parallel::threads() == threads, || {
         format!("serial verify changed threads from {threads}")
     })
+}
+
+fn reproducible_across_cpus<F: RsField, H: Hasher>(
+    protocol: &Protocol<F, H>,
+    input: &Input<F>,
+    seed: [u8; 32],
+    instance: &Instance<F>,
+) -> Result<(), String> {
+    let detected = Protocol::<F, H>::with_variant(protocol.parameters().clone(), protocol.variant())
+        .map_err(|e| e.to_string())?;
+    ensure(*detected.cpu() == Cpu::detect(), || "a new protocol does not use the detected cpu".into())?;
+    let again = prove(&detected, input.table.clone(), &input.point, seed).map_err(|e| e.to_string())?;
+    ensure(again.commitment == instance.commitment, || "the detected cpu gives another commitment".into())?;
+    ensure(again.value == instance.value, || "the detected cpu gives another value".into())?;
+    ensure(again.proof == instance.proof, || "the detected cpu gives another proof".into())?;
+    verify(&detected, instance).map_err(|e| format!("the detected cpu rejects the proof: {e}"))
 }
 
 fn new_agrees_with_analysis<F: RsField, H: Hasher>(
@@ -598,7 +614,8 @@ fn composed_prover<F: RsField, H: Hasher>(
     let seed = prng.seed_bytes();
     let switch_seeds: Vec<[u8; 32]> = (1..layout.stages.len()).map(|_| prng.seed_bytes()).collect();
     let seeds = (&seed, &switch_seeds[..]);
-    let honest = compose::<F, H>(parameters, layout, input.table.clone(), &input.point, F::ZERO, seeds);
+    let cpu = &Cpu::detect();
+    let honest = compose::<F, H>(cpu, parameters, layout, input.table.clone(), &input.point, F::ZERO, seeds);
     let verified = protocol.verify(&honest.commitment, &input.point, honest.value, &honest.proof);
     ensure(verified.is_ok(), || {
         format!(
@@ -612,7 +629,7 @@ fn composed_prover<F: RsField, H: Hasher>(
         })?;
     }
     let error = if prng.chance(50) { F::ONE } else { nonzero(prng) };
-    let lying = compose::<F, H>(parameters, layout, input.table.clone(), &input.point, error, seeds);
+    let lying = compose::<F, H>(cpu, parameters, layout, input.table.clone(), &input.point, error, seeds);
     let instance = Instance {
         commitment: lying.commitment,
         point: input.point.clone(),
@@ -770,8 +787,11 @@ fn adversarial_parameters<F: RsField, H: Hasher>(
 fn run<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx, variant: Variant) -> Result<(), Failure> {
     let parameters = ctx.check("generate_parameters", |prng| generate_for(prng, F::SIZE, variant))?;
     ctx.note(|| format!("{variant:?} protocol over {} with {}: {parameters:?}", F::NAME, H::NAME));
+    let cpu = ctx.cpu;
     let protocol = ctx.check("protocol_accepts_admissible_parameters", |_| {
-        Protocol::<F, H>::with_variant(parameters.clone(), variant).map_err(|e| e.to_string())
+        let protocol =
+            Protocol::<F, H>::with_variant(parameters.clone(), variant).map_err(|e| e.to_string())?;
+        Ok(protocol.with_cpu(cpu))
     })?;
     let input = ctx.check("generate_input", |prng| Ok(random_input::<F>(prng, parameters.num_variables)))?;
     ctx.note(|| format!("table {} and point {}", input.kinds.0, input.kinds.1));
@@ -784,6 +804,7 @@ fn run<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx, variant: Variant) -> 
     ctx.check("reproducible_across_threads", |prng| {
         reproducible_across_threads(prng, &protocol, &input, seed, &instance)
     })?;
+    ctx.check("reproducible_across_cpus", |_| reproducible_across_cpus(&protocol, &input, seed, &instance))?;
     ctx.check("protocol_new_agrees_with_analysis", |prng| {
         new_agrees_with_analysis::<F, H>(prng, &parameters, variant)
     })?;

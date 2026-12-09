@@ -260,7 +260,7 @@ pub fn expected_openings() -> Result<(), String> {
         }
     }
     let (num_leaves, queries) = (9792, 69);
-    let tree = MerkleTree::new::<Blake3>(vec![Digest::default(); num_leaves]);
+    let tree = MerkleTree::new::<Blake3>(&zo0k::Cpu::detect(), vec![Digest::default(); num_leaves]);
     let mut prng = Prng::new(0x5eed_0030);
     let trials = 300;
     let mut digests = 0;

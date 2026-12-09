@@ -2,10 +2,12 @@ mod algebra;
 mod analysis;
 mod cli;
 mod composed;
+mod confined;
 mod fields;
 mod fixed;
 mod fixed_protocol;
 mod hashes;
+mod isa;
 mod json;
 mod primitives;
 mod prng;
@@ -23,6 +25,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zo0k::arch::Isa;
 
 const GATE_FRESH_SEEDS: usize = 1000;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
@@ -46,6 +49,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("reed_solomon_cantor_basis", algebra::cantor_basis),
         ("reed_solomon_shapes_and_blocks", algebra::encodings),
         ("reed_solomon_batch_pow2", algebra::batch_pow2_encodings),
+        ("isa_tiers_and_cache_profiles_agree", isa::tiers_and_profiles),
         ("zero_knowledge_rank_conditions", zk::zero_knowledge_fixed),
         ("parameters_recorded_layout", fixed::recorded_layout),
         ("parameters_invalid_rejected", fixed::invalid_parameters),
@@ -64,6 +68,8 @@ fn one_off_checks() -> Vec<OneOff> {
         ("protocol_fields_and_hashes_bind", fixed_protocol::fields_and_hashes_bind),
         ("single_thread_scope", threads::single_thread_scope),
         ("protocol_proofs_independent_of_threads", fixed_protocol::threads_agree),
+        ("protocol_proofs_independent_of_cpu", fixed_protocol::cpus_agree),
+        ("cpu_default_tier_is_confined", confined::default_tier_is_confined),
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),
         ("cli_serial_verifier", cli::serial_verifier),
@@ -122,7 +128,7 @@ fn entropy_seed() -> u64 {
 
 pub fn run_scenario(seed: u64, verbose: bool) -> Result<usize, Failure> {
     type Module = fn(&mut Ctx) -> Result<(), Failure>;
-    let modules: [(u64, Module); 10] = [
+    let modules: [(u64, Module); 11] = [
         (1, fields::scenario),
         (2, primitives::scenario),
         (3, algebra::scenario),
@@ -133,6 +139,7 @@ pub fn run_scenario(seed: u64, verbose: bool) -> Result<usize, Failure> {
         (8, threads::scenario),
         (9, hashes::scenario),
         (10, r1cs_protocol::scenario),
+        (11, isa::scenario),
     ];
     let mut checks = 0;
     for (stream, module) in modules {
@@ -226,12 +233,14 @@ fn run_gate(fresh: usize) -> usize {
     let failures = one_off_failures + corpus_failures + fresh_failures;
     let verdict = if failures == 0 { "PASS" } else { "FAIL" };
     println!(
-        "sim {verdict}: one-offs {}/{one_offs}, corpus {}/{corpus_count}, fresh {}/{fresh_count} (seeds {base:#018x}..+{fresh}), {:.1} s, {} arithmetic",
+        "sim {verdict}: one-offs {}/{one_offs}, corpus {}/{corpus_count}, fresh {}/{fresh_count} (seeds {base:#018x}..+{fresh}), {:.1} s, {} arithmetic, isa {} of {} tiers",
         one_offs - one_off_failures,
         corpus_count - corpus_failures,
         fresh_count - fresh_failures,
         start.elapsed().as_secs_f64(),
         arithmetic(),
+        Isa::detect().name(),
+        Isa::available().len(),
     );
     failures
 }

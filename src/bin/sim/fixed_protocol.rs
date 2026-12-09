@@ -1,13 +1,14 @@
 use crate::algebra::naive_multilinear;
 use crate::composed::compose;
 use crate::fields::uniforms;
+use crate::isa::{describe, every_cpu, every_tier, wide_cpus};
 use crate::prng::Prng;
 use crate::protocol::{Instance, prove, rejected, verify};
 use crate::report::ensure;
 use crate::threads::{THREAD_CHOICES, ThreadsGuard};
 use zo0k::parameters::{Parameters, StageParameters, Variant};
 use zo0k::tuning::{Analysis, optimize_queries};
-use zo0k::{Blake3, Error, Field, Gf2_128, Gf2_256, Hasher, Keccak256, Proof, Protocol, RsField};
+use zo0k::{Blake3, Cpu, Error, Field, Gf2_128, Gf2_256, Hasher, Keccak256, Proof, Protocol, RsField};
 
 fn parameters<F: Field>(
     num_variables: usize,
@@ -248,6 +249,7 @@ fn false_claims<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Res
             let switch_seeds: Vec<[u8; 32]> = (1..schedule.len()).map(|_| prng.seed_bytes()).collect();
             let table = uniforms(prng, 1 << num_variables);
             let composed = compose::<F, H>(
+                &Cpu::detect(),
                 protocol.parameters(),
                 protocol.layout(),
                 table,
@@ -359,6 +361,73 @@ pub fn fields_and_hashes_bind() -> Result<(), String> {
     ensure(matches!(Protocol::<Gf2_128, Blake3>::new(weaker), Err(Error::InvalidParameters(_))), || {
         "grinding is not needed".into()
     })
+}
+
+const TRANSPOSED_THREADS: usize = 2;
+const TRANSPOSED_QUERIES_MIN: usize = 16;
+
+fn large<F: Field>(variant: Variant) -> Result<Parameters, String> {
+    let mut parameters = parameters::<F>(15, &[(1, 40000), (3, 6000), (3, 1500)], 2, variant)?;
+    parameters.stages[0].sumcheck_pow_bits = 3;
+    parameters.stages[0].ood_pow_bits = 4;
+    parameters.stages[1].sumcheck_pow_bits = 2;
+    parameters.stages[1].ood_pow_bits = 1;
+    parameters.base_case_pow_bits = 3;
+    Ok(parameters)
+}
+
+fn agree_on_cpus<F: RsField, H: Hasher>(
+    parameters: Parameters,
+    variant: Variant,
+    cpus: &[Cpu],
+    seed: u64,
+) -> Result<(), String> {
+    let tag = format!("{}/{}/{variant:?}", F::NAME, H::NAME);
+    let mut prng = Prng::new(seed);
+    let n = parameters.num_variables;
+    let (table, point): (Vec<F>, Vec<F>) = (uniforms(&mut prng, 1 << n), uniforms(&mut prng, n));
+    let new =
+        || Protocol::<F, H>::with_variant(parameters.clone(), variant).map_err(|e| format!("{tag}: {e}"));
+    let detected = new()?;
+    let expected = prove(&detected, table.clone(), &point, [9; 32]).map_err(|e| format!("{tag}: {e}"))?;
+    verify(&detected, &expected).map_err(|e| format!("{tag}: {e}"))?;
+    let mut tampered = expected.clone();
+    let middle = tampered.proof.0.len() / 2;
+    tampered.proof.0[middle] ^= 1;
+    assert!(!cpus.is_empty() && tampered.proof != expected.proof);
+    for cpu in cpus {
+        let on = describe(cpu);
+        let protocol = new()?.with_cpu(*cpu);
+        ensure(protocol.cpu() == cpu, || format!("{tag}: the protocol does not keep the cpu {on}"))?;
+        let instance = prove(&protocol, table.clone(), &point, [9; 32]).map_err(|e| format!("{tag}: {e}"))?;
+        ensure(instance.commitment == expected.commitment, || format!("{tag}: another commitment on {on}"))?;
+        ensure(instance.value == expected.value, || format!("{tag}: another value on {on}"))?;
+        ensure(instance.proof == expected.proof, || format!("{tag}: another proof on {on}"))?;
+        verify(&protocol, &expected).map_err(|e| format!("{tag}: {on} rejects an honest proof: {e}"))?;
+        rejected(&protocol, &tampered).map_err(|e| format!("{tag}: {on} on a tampered proof: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn cpus_agree() -> Result<(), String> {
+    let every = every_cpu();
+    for variant in [Variant::ZeroKnowledge, Variant::Baseline] {
+        agree_on_cpus::<Gf2_256, Blake3>(ground::<Gf2_256>(variant)?, variant, &every, 0x5eed_0301)?;
+        agree_on_cpus::<Gf2_128, Blake3>(ground::<Gf2_128>(variant)?, variant, &every, 0x5eed_0302)?;
+        agree_on_cpus::<Gf2_256, Keccak256>(ground::<Gf2_256>(variant)?, variant, &every, 0x5eed_0303)?;
+        agree_on_cpus::<Gf2_128, Keccak256>(ground::<Gf2_128>(variant)?, variant, &every, 0x5eed_0304)?;
+    }
+    let wide = wide_cpus();
+    let (hiding, plain) = (Variant::ZeroKnowledge, Variant::Baseline);
+    agree_on_cpus::<Gf2_128, Blake3>(large::<Gf2_128>(hiding)?, hiding, &wide, 0x5eed_0305)?;
+    agree_on_cpus::<Gf2_256, Keccak256>(large::<Gf2_256>(plain)?, plain, &wide, 0x5eed_0306)?;
+    let _guard = ThreadsGuard::set(TRANSPOSED_THREADS);
+    let transposed = parameters::<Gf2_128>(17, &[(1, 140000), (3, 20000), (3, 2500)], 0, hiding)?;
+    assert!(transposed.stages[0].queries >= TRANSPOSED_QUERIES_MIN);
+    let tiers = every_tier();
+    let ends = [tiers[0], tiers[tiers.len() - 1]];
+    assert!(ends[0].isa() == zo0k::arch::Isa::Portable && ends[1].isa() == Cpu::detect().isa());
+    agree_on_cpus::<Gf2_128, Blake3>(transposed, hiding, &ends, 0x5eed_0307)
 }
 
 pub fn reference_proof(variant: Variant) -> Result<Vec<u8>, String> {

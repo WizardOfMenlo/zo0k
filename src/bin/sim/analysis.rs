@@ -291,7 +291,7 @@ pub fn encodings_bind(parameters: &Parameters) -> Result<(), String> {
 
 pub fn exact_expected_opening(num_leaves: usize, queries: u32) -> Result<(), String> {
     assert!(num_leaves >= 1 && queries >= 1);
-    let tree = MerkleTree::new::<zo0k::Blake3>(vec![Digest::default(); num_leaves]);
+    let tree = MerkleTree::new::<zo0k::Blake3>(&zo0k::Cpu::detect(), vec![Digest::default(); num_leaves]);
     let (mut leaves, mut digests) = (0, 0);
     let total = num_leaves.pow(queries);
     for code in 0..total {

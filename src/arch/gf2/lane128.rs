@@ -367,9 +367,7 @@ impl<L: Lane128> Acc128<L> {
 
     #[inline(always)]
     pub(crate) unsafe fn precompute_aux(b: L::V) -> L::V {
-        unsafe {
-            if L::HAS_CLMUL { L::swap_lanes(b) } else { L::xor(b, L::swap_lanes(b)) }
-        }
+        unsafe { if L::HAS_CLMUL { L::swap_lanes(b) } else { L::xor(b, L::swap_lanes(b)) } }
     }
 
     #[inline(always)]
@@ -404,9 +402,7 @@ impl<L: Lane128> Acc128<L> {
 
     #[inline(always)]
     unsafe fn resolved_mid(self) -> L::V {
-        unsafe {
-            if L::HAS_CLMUL { self.mid } else { L::xor3(self.mid, self.lo, self.hi) }
-        }
+        unsafe { if L::HAS_CLMUL { self.mid } else { L::xor3(self.mid, self.lo, self.hi) } }
     }
 
     #[inline(always)]
@@ -578,11 +574,7 @@ pub(crate) unsafe fn butterfly_step_v<L: Lane128>(r: L::V, q: L::V, p: Mul128<L>
 }
 
 #[inline(always)]
-pub(crate) unsafe fn transpose_butterfly_step_v<L: Lane128>(
-    u: L::V,
-    v: L::V,
-    p: Mul128<L>,
-) -> (L::V, L::V) {
+pub(crate) unsafe fn transpose_butterfly_step_v<L: Lane128>(u: L::V, v: L::V, p: Mul128<L>) -> (L::V, L::V) {
     unsafe {
         let nu = L::xor(u, v);
         (nu, p.mul_xor_v(v, nu))

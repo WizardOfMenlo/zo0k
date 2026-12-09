@@ -396,12 +396,8 @@ pub(crate) unsafe fn add_scaled_4_slice<L: Lane128>(
     let len = dst.len();
     assert!(s0.len() == len && s1.len() == len && s2.len() == len && s3.len() == len);
     unsafe {
-        let (p0, p1, p2, p3) = (
-            Mul128::<L>::new(w0.0),
-            Mul128::<L>::new(w1.0),
-            Mul128::<L>::new(w2.0),
-            Mul128::<L>::new(w3.0),
-        );
+        let (p0, p1, p2, p3) =
+            (Mul128::<L>::new(w0.0), Mul128::<L>::new(w1.0), Mul128::<L>::new(w2.0), Mul128::<L>::new(w3.0));
         let (dc, dr) = dst.as_chunks_mut::<2>();
         let (c0, r0) = s0.as_chunks::<2>();
         let (c1, r1) = s1.as_chunks::<2>();
@@ -1403,11 +1399,7 @@ pub(crate) unsafe fn transpose_butterfly_slice<L: Lane128>(
 }
 
 #[inline(always)]
-pub(crate) unsafe fn transpose_from_low<L: Lane128>(
-    low: &[Gf2_128],
-    high: &mut [Gf2_128],
-    twiddle: u128,
-) {
+pub(crate) unsafe fn transpose_from_low<L: Lane128>(low: &[Gf2_128], high: &mut [Gf2_128], twiddle: u128) {
     let len = low.len();
     assert_eq!(len, high.len());
     if twiddle == 0 {

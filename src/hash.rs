@@ -1,6 +1,6 @@
-use crate::arch::Isa;
 use crate::arch::blake3 as blake3_arch;
 use crate::arch::keccak as keccak_arch;
+use crate::arch::{CacheProfile, Isa};
 use crate::field::Field;
 
 pub type Digest = [u8; DIGEST_BYTES];
@@ -42,6 +42,26 @@ impl Domain {
     pub(crate) const fn key_lanes(self) -> [u64; 4] {
         crate::keccak::lanes_from_32(&self.key())
     }
+}
+
+fn hash_rows_scratch<H: Hasher, F: Field>(
+    rows: &[Vec<F>],
+    start: usize,
+    count: usize,
+    scratch: &mut Vec<u8>,
+    out: &mut [Digest],
+) {
+    assert!(!rows.is_empty());
+    assert!(out.len() == count);
+    crate::merkle::hash_rows_scratch_with(
+        rows,
+        start,
+        count,
+        CacheProfile::detect(),
+        scratch,
+        out,
+        |inputs, input_len, dst| H::hash_equal_len_batch(Domain::MerkleLeaf, inputs, input_len, dst),
+    );
 }
 
 pub trait Hasher: Clone + Send + Sync + 'static {
@@ -93,7 +113,7 @@ pub trait Hasher: Clone + Send + Sync + 'static {
         scratch: &mut Vec<u8>,
         out: &mut [Digest],
     ) {
-        crate::merkle::hash_rows_scratch::<Self, F>(rows, start, count, scratch, out);
+        hash_rows_scratch::<Self, F>(rows, start, count, scratch, out);
     }
 
     fn pow_bits(seed: &Digest, nonce: u64) -> u32 {
@@ -169,13 +189,7 @@ impl Hasher for Blake3 {
         const KEY: [u32; 8] = Domain::MerkleLeaf.key_words();
         let done = blake3_arch::hash_rows_direct(Isa::detect(), &KEY, rows, start, out);
         if done < count {
-            crate::merkle::hash_rows_scratch::<Self, F>(
-                rows,
-                start + done,
-                count - done,
-                scratch,
-                &mut out[done..],
-            );
+            hash_rows_scratch::<Self, F>(rows, start + done, count - done, scratch, &mut out[done..]);
         }
     }
 
@@ -240,13 +254,7 @@ impl Hasher for Keccak256 {
         const KEY: [u64; 4] = Domain::MerkleLeaf.key_lanes();
         let done = keccak_arch::hash_rows_direct(Isa::detect(), &KEY, rows, start, out);
         if done < count {
-            crate::merkle::hash_rows_scratch::<Self, F>(
-                rows,
-                start + done,
-                count - done,
-                scratch,
-                &mut out[done..],
-            );
+            hash_rows_scratch::<Self, F>(rows, start + done, count - done, scratch, &mut out[done..]);
         }
     }
 

@@ -1,11 +1,12 @@
 use crate::fields::uniforms;
+use crate::isa::on_every_cpu;
 use crate::prng::Prng;
 use crate::report::{Ctx, Failure, ensure};
 use zo0k::hash::{DIGEST_BYTES, Domain};
 use zo0k::merkle::{self, MerkleTree};
 use zo0k::oracle::{Opening, Oracle};
 use zo0k::transcript::{Challenges, NONCE_BYTES, ProverTranscript, VerifierTranscript};
-use zo0k::{Blake3, Digest, Error, Field, Gf2_128, Gf2_256, Hasher, Keccak256};
+use zo0k::{Blake3, Cpu, Digest, Error, Field, Gf2_128, Gf2_256, Hasher, Keccak256};
 
 pub const DOMAINS: [Domain; 5] =
     [Domain::MerkleLeaf, Domain::MerkleNode, Domain::Transcript, Domain::Challenge, Domain::ProofOfWork];
@@ -101,18 +102,19 @@ pub fn missing_siblings(num_leaves: usize, positions: &[usize]) -> usize {
 }
 
 fn verify_opening<H: Hasher>(
+    cpu: &Cpu,
     count: usize,
     opened: &[(usize, Digest)],
     opening: &[Digest],
 ) -> zo0k::Result<(Digest, bool)> {
     let mut digests = opening.iter();
-    let root = merkle::root_from_opening::<H>(count, opened, || {
+    let root = merkle::root_from_opening::<H>(cpu, count, opened, || {
         digests.next().copied().ok_or(Error::InvalidProof("the opening is too short"))
     })?;
     Ok((root, digests.next().is_none()))
 }
 
-pub fn merkle_trees<H: Hasher, F: Field>(prng: &mut Prng) -> Result<(), String> {
+pub fn merkle_trees<H: Hasher, F: Field>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     let count = prng.range(1, 40);
     let mut columns: Vec<Vec<F>> = Vec::with_capacity(count);
     for _ in 0..count {
@@ -127,7 +129,7 @@ pub fn merkle_trees<H: Hasher, F: Field>(prng: &mut Prng) -> Result<(), String> 
             format!("leaf digest {i} of {} elements differs from the reference", column.len())
         })?;
     }
-    let tree = MerkleTree::new::<H>(leaves.clone());
+    let tree = MerkleTree::new::<H>(cpu, leaves.clone());
     ensure(tree.root() == reference_root::<H>(&leaves), || {
         format!("root of {count} leaves differs from the reference")
     })?;
@@ -138,14 +140,15 @@ pub fn merkle_trees<H: Hasher, F: Field>(prng: &mut Prng) -> Result<(), String> 
         format!("{count} leaves at {positions:?}: {} digests, not {expected}", opening.len())
     })?;
     let opened: Vec<(usize, Digest)> = positions.iter().map(|&p| (p, leaves[p])).collect();
-    let verified = verify_opening::<H>(count, &opened, &opening).map_err(|e| e.to_string())?;
+    let verified = verify_opening::<H>(cpu, count, &opened, &opening).map_err(|e| e.to_string())?;
     ensure(verified == (tree.root(), true), || {
         format!("an honest opening of {positions:?} in {count} fails")
     })?;
-    altered_openings::<H>(prng, &tree, count, &opened, &opening)
+    altered_openings::<H>(cpu, prng, &tree, count, &opened, &opening)
 }
 
 fn altered_openings<H: Hasher>(
+    cpu: &Cpu,
     prng: &mut Prng,
     tree: &MerkleTree,
     count: usize,
@@ -154,14 +157,14 @@ fn altered_openings<H: Hasher>(
 ) -> Result<(), String> {
     assert!(!opened.is_empty() && count > 0);
     let accepts = |opened: &[(usize, Digest)], opening: &[Digest]| {
-        verify_opening::<H>(count, opened, opening).is_ok_and(|(root, used)| root == tree.root() && used)
+        verify_opening::<H>(cpu, count, opened, opening).is_ok_and(|(root, used)| root == tree.root() && used)
     };
     if !opening.is_empty() {
         let mut bad = opening.to_vec();
         let index = prng.below(bad.len());
         bad[index][prng.below(DIGEST_BYTES)] ^= 1 << prng.below(8);
         ensure(!accepts(opened, &bad), || format!("an altered digest {index} is accepted"))?;
-        ensure(verify_opening::<H>(count, opened, &opening[1..]).is_err(), || {
+        ensure(verify_opening::<H>(cpu, count, opened, &opening[1..]).is_err(), || {
             "a short opening is accepted".into()
         })?;
     }
@@ -174,13 +177,13 @@ fn altered_openings<H: Hasher>(
     let invalid: [Vec<(usize, Digest)>; 3] =
         [vec![], vec![(count, opened[0].1)], [opened, &opened[..1]].concat()];
     for bad in invalid {
-        ensure(merkle::root_from_opening::<H>(count, &bad, || Ok([0; 32])).is_err(), || {
+        ensure(merkle::root_from_opening::<H>(cpu, count, &bad, || Ok([0; 32])).is_err(), || {
             format!("invalid positions {bad:?} are accepted")
         })?;
     }
     if opened.len() >= 2 {
         let reversed: Vec<(usize, Digest)> = opened.iter().rev().copied().collect();
-        ensure(merkle::root_from_opening::<H>(count, &reversed, || Ok([0; 32])).is_err(), || {
+        ensure(merkle::root_from_opening::<H>(cpu, count, &reversed, || Ok([0; 32])).is_err(), || {
             "unsorted positions are accepted".into()
         })?;
     }
@@ -192,36 +195,36 @@ fn altered_openings<H: Hasher>(
     Ok(())
 }
 
-pub fn node_digests<H: Hasher>(prng: &mut Prng) -> Result<(), String> {
+pub fn node_digests<H: Hasher>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     let (a, b, c) = (prng.seed_bytes(), prng.seed_bytes(), prng.seed_bytes());
-    let pair = MerkleTree::new::<H>(vec![a, b]).root();
+    let pair = MerkleTree::new::<H>(cpu, vec![a, b]).root();
     ensure(pair == H::hash(Domain::MerkleNode, &[a, b].concat()), || {
         "a node is not the hash of its children".into()
     })?;
     ensure(pair != H::hash(Domain::MerkleLeaf, &[a, b].concat()), || {
         "nodes and leaves share a domain".into()
     })?;
-    let ragged = MerkleTree::new::<H>(vec![a, b, c]).root();
+    let ragged = MerkleTree::new::<H>(cpu, vec![a, b, c]).root();
     let expected = H::hash(Domain::MerkleNode, &[pair, H::hash(Domain::MerkleNode, &c)].concat());
     ensure(ragged == expected, || "a ragged tree hashes its last node alone".into())?;
-    ensure(MerkleTree::new::<H>(vec![a]).root() == a, || "a single leaf is the root".into())
+    ensure(MerkleTree::new::<H>(cpu, vec![a]).root() == a, || "a single leaf is the root".into())
 }
 
-pub fn oracles<F: Field, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
+pub fn oracles<F: Field, H: Hasher>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     let (len, width) = (prng.range(1, 50), prng.range(1, 6));
     let rows: Vec<Vec<F>> = (0..width).map(|_| uniforms(prng, len)).collect();
     let positions: Vec<usize> = (0..prng.range(1, 8)).map(|_| prng.below(len)).collect();
     let sent = prng.range(1, width);
-    let oracle = Oracle::commit::<H>(rows.clone());
+    let oracle = Oracle::commit::<H>(cpu, rows.clone());
     ensure(oracle.shape() == (width, len), || format!("shape {:?} is not {width} x {len}", oracle.shape()))?;
     let mut prover = ProverTranscript::<H>::new(b"sim-oracle");
-    let opened = oracle.open(&mut prover, &positions, sent);
+    let opened = oracle.open(cpu, &mut prover, &positions, sent);
     let end: F = prover.challenge_field();
     let proof = prover.finish();
     let complete = |position: usize, _: &[F]| rows[sent..].iter().map(|row| row[position]).collect();
     let read = |proof: &[u8]| {
         let mut verifier = VerifierTranscript::<H>::new(b"sim-oracle", proof);
-        let opening = Opening::read(&mut verifier, &oracle.root(), len, &positions, sent, complete)?;
+        let opening = Opening::read(cpu, &mut verifier, &oracle.root(), len, &positions, sent, complete)?;
         let end: F = verifier.challenge_field();
         verifier.finish()?;
         Ok::<_, Error>((opening, end))
@@ -250,7 +253,7 @@ pub fn oracles<F: Field, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
     ensure(read(&proof[..proof.len() - 1]).is_err(), || "a truncated opening is accepted".into())?;
     let wrong = |_: usize, _: &[F]| vec![F::ZERO; width - sent];
     let mut verifier = VerifierTranscript::<H>::new(b"sim-oracle", &proof);
-    let result = Opening::read(&mut verifier, &oracle.root(), len, &positions, sent, wrong);
+    let result = Opening::read(cpu, &mut verifier, &oracle.root(), len, &positions, sent, wrong);
     ensure(result.is_err() == (sent < width), || {
         format!("a wrong completion of {} rows is not detected", width - sent)
     })
@@ -289,6 +292,7 @@ fn random_steps(prng: &mut Prng) -> Vec<Step> {
 }
 
 fn run_prover<F: Field, H: Hasher>(
+    cpu: &Cpu,
     statement: &[u8],
     steps: &[Step],
     prng: &mut Prng,
@@ -315,7 +319,7 @@ fn run_prover<F: Field, H: Hasher>(
                 expected_len += count * F::BYTES;
             }
             Step::Work(bits) => {
-                prover.prove_work(bits);
+                prover.prove_work(cpu, bits);
                 expected_len += if bits > 0 { NONCE_BYTES } else { 0 };
             }
             Step::Challenge => seen.push(fingerprints(&[prover.challenge_field::<F>()])),
@@ -380,11 +384,11 @@ fn run_verifier<F: Field, H: Hasher>(
     Ok(seen)
 }
 
-pub fn transcripts<F: Field, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
+pub fn transcripts<F: Field, H: Hasher>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     let steps = random_steps(prng);
     let statement_len = prng.range(0, 40);
     let statement = prng.bytes(statement_len);
-    let (proof, seen, expected_len) = run_prover::<F, H>(&statement, &steps, prng);
+    let (proof, seen, expected_len) = run_prover::<F, H>(cpu, &statement, &steps, prng);
     ensure(proof.len() == expected_len, || {
         format!("{steps:?}: proof of {} bytes, not {expected_len}", proof.len())
     })?;
@@ -440,12 +444,12 @@ pub fn proof_of_work_bits<H: Hasher>(seed: &Digest, nonce: u64) -> u32 {
     bits
 }
 
-pub fn proofs_of_work<H: Hasher>(prng: &mut Prng) -> Result<(), String> {
+pub fn proofs_of_work<H: Hasher>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     let bits = prng.range(1, 10) as u32;
     let statement_len = prng.range(0, 40);
     let statement = prng.bytes(statement_len);
     let mut prover = ProverTranscript::<H>::new(&statement);
-    prover.prove_work(bits);
+    prover.prove_work(cpu, bits);
     let proof = prover.finish();
     ensure(proof.len() == NONCE_BYTES, || format!("a proof of work has {} bytes", proof.len()))?;
     let nonce = u64::from_le_bytes(proof[..].try_into().expect("eight bytes"));
@@ -493,10 +497,14 @@ pub fn framing<H: Hasher>() -> Result<(), String> {
 }
 
 pub fn malformed_transcripts() -> Result<(), String> {
+    on_every_cpu(malformed_transcripts_on)
+}
+
+fn malformed_transcripts_on(cpu: &Cpu) -> Result<(), String> {
     type F = Gf2_256;
     let mut prover = ProverTranscript::<Blake3>::new(b"s");
     prover.send_field(F::ONE);
-    prover.prove_work(10);
+    prover.prove_work(cpu, 10);
     let proof = prover.finish();
     let after_field = |statement: &[u8], proof: &[u8], bits: u32| {
         let mut verifier = VerifierTranscript::<Blake3>::new(statement, proof);
@@ -534,18 +542,22 @@ pub fn uniform_positions() -> Result<(), String> {
 }
 
 pub fn wide_oracle() -> Result<(), String> {
+    on_every_cpu(wide_oracle_on)
+}
+
+fn wide_oracle_on(cpu: &Cpu) -> Result<(), String> {
     let mut prng = Prng::new(0x5eed_0040);
     let (len, width, sent) = (3000, 72, 64);
     let rows: Vec<Vec<Gf2_128>> = (0..width).map(|_| uniforms(&mut prng, len)).collect();
     let positions: Vec<usize> = (0..120).map(|_| prng.below(len)).collect();
-    let oracle = Oracle::commit::<Blake3>(rows.clone());
+    let oracle = Oracle::commit::<Blake3>(cpu, rows.clone());
     let mut prover = ProverTranscript::<Blake3>::new(b"sim-wide");
-    oracle.open(&mut prover, &positions, sent);
+    oracle.open(cpu, &mut prover, &positions, sent);
     let proof = prover.finish();
     let complete = |position: usize, _: &[Gf2_128]| rows[sent..].iter().map(|row| row[position]).collect();
     let read = |proof: &[u8]| {
         let mut verifier = VerifierTranscript::<Blake3>::new(b"sim-wide", proof);
-        Opening::read(&mut verifier, &oracle.root(), len, &positions, sent, complete)?;
+        Opening::read(cpu, &mut verifier, &oracle.root(), len, &positions, sent, complete)?;
         verifier.finish()
     };
     read(&proof).map_err(|e| format!("a wide opening fails: {e}"))?;
@@ -559,10 +571,14 @@ pub fn wide_oracle() -> Result<(), String> {
 }
 
 pub fn fixed_openings() -> Result<(), String> {
+    on_every_cpu(fixed_openings_on)
+}
+
+fn fixed_openings_on(cpu: &Cpu) -> Result<(), String> {
     let leaves = |count: usize| -> Vec<Digest> {
         (0..count).map(|i| merkle::leaf_digest::<Blake3, Gf2_128>(i, [Gf2_128::new(i as u128)])).collect()
     };
-    let tree = MerkleTree::new::<Blake3>(leaves(8));
+    let tree = MerkleTree::new::<Blake3>(cpu, leaves(8));
     let sizes = [
         tree.open(&[0]).len(),
         tree.open(&[0, 1]).len(),
@@ -570,11 +586,11 @@ pub fn fixed_openings() -> Result<(), String> {
         tree.open(&(0..8).collect::<Vec<_>>()).len(),
     ];
     ensure(sizes == [3, 2, 4, 0], || format!("openings of 8 leaves have {sizes:?} digests"))?;
-    let ragged = MerkleTree::new::<Blake3>(leaves(5));
+    let ragged = MerkleTree::new::<Blake3>(cpu, leaves(5));
     ensure(ragged.open(&[4]).len() == 1 && ragged.open(&[0]).len() == 3, || "openings of 5 leaves".into())?;
     for count in 1..=20usize {
         let all = leaves(count);
-        let tree = MerkleTree::new::<Keccak256>(all.clone());
+        let tree = MerkleTree::new::<Keccak256>(cpu, all.clone());
         let subsets: Vec<Vec<usize>> = if count <= 10 {
             (1..1usize << count).map(|mask| (0..count).filter(|i| mask >> i & 1 == 1).collect()).collect()
         } else {
@@ -584,7 +600,7 @@ pub fn fixed_openings() -> Result<(), String> {
             let opened: Vec<(usize, Digest)> = positions.iter().map(|&p| (p, all[p])).collect();
             let opening = tree.open(&positions);
             let verified =
-                verify_opening::<Keccak256>(count, &opened, &opening).map_err(|e| e.to_string())?;
+                verify_opening::<Keccak256>(cpu, count, &opened, &opening).map_err(|e| e.to_string())?;
             ensure(verified == (tree.root(), true), || format!("{count} leaves at {positions:?}"))?;
             ensure(opening.len() == missing_siblings(count, &positions), || {
                 format!("size of {count} leaves at {positions:?}")
@@ -595,15 +611,16 @@ pub fn fixed_openings() -> Result<(), String> {
 }
 
 fn per_hash<H: Hasher>(ctx: &mut Ctx) -> Result<(), Failure> {
+    let cpu = ctx.cpu;
     ctx.check("hash_incremental_and_domain_separated", hashing::<H>)?;
-    ctx.check("merkle_node_digests", node_digests::<H>)?;
-    ctx.check("merkle_openings_gf2_128", merkle_trees::<H, Gf2_128>)?;
-    ctx.check("merkle_openings_gf2_256", merkle_trees::<H, Gf2_256>)?;
-    ctx.check("oracle_openings_gf2_128", oracles::<Gf2_128, H>)?;
-    ctx.check("oracle_openings_gf2_256", oracles::<Gf2_256, H>)?;
-    ctx.check("transcript_round_trip_gf2_128", transcripts::<Gf2_128, H>)?;
-    ctx.check("transcript_round_trip_gf2_256", transcripts::<Gf2_256, H>)?;
-    ctx.check("proof_of_work_minimal_nonce", proofs_of_work::<H>)?;
+    ctx.check("merkle_node_digests", |prng| node_digests::<H>(&cpu, prng))?;
+    ctx.check("merkle_openings_gf2_128", |prng| merkle_trees::<H, Gf2_128>(&cpu, prng))?;
+    ctx.check("merkle_openings_gf2_256", |prng| merkle_trees::<H, Gf2_256>(&cpu, prng))?;
+    ctx.check("oracle_openings_gf2_128", |prng| oracles::<Gf2_128, H>(&cpu, prng))?;
+    ctx.check("oracle_openings_gf2_256", |prng| oracles::<Gf2_256, H>(&cpu, prng))?;
+    ctx.check("transcript_round_trip_gf2_128", |prng| transcripts::<Gf2_128, H>(&cpu, prng))?;
+    ctx.check("transcript_round_trip_gf2_256", |prng| transcripts::<Gf2_256, H>(&cpu, prng))?;
+    ctx.check("proof_of_work_minimal_nonce", |prng| proofs_of_work::<H>(&cpu, prng))?;
     ctx.check("transcript_framing", |_| framing::<H>())?;
     Ok(())
 }

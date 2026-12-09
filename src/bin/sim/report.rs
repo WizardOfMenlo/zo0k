@@ -1,7 +1,9 @@
-use crate::prng::Prng;
+use crate::isa;
+use crate::prng::{Prng, mix};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::time::Instant;
+use zo0k::Cpu;
 
 static PANIC_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -12,9 +14,12 @@ pub struct Failure {
 
 pub struct Ctx {
     pub prng: Prng,
+    pub cpu: Cpu,
     pub verbose: bool,
     pub checks_run: usize,
 }
+
+const CPU_STREAM: u64 = 0x0063_7075;
 
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
@@ -47,8 +52,10 @@ pub fn ensure(condition: bool, detail: impl FnOnce() -> String) -> Result<(), St
 
 impl Ctx {
     pub fn new(seed: u64, verbose: bool) -> Self {
-        let ctx = Self { prng: Prng::new(seed), verbose, checks_run: 0 };
+        let cpu = isa::seeded_cpu(mix(seed, CPU_STREAM));
+        let ctx = Self { prng: Prng::new(seed), cpu, verbose, checks_run: 0 };
         assert_eq!(ctx.checks_run, 0);
+        ctx.note(|| format!("cpu {}", isa::describe(&ctx.cpu)));
         ctx
     }
 
@@ -66,7 +73,8 @@ impl Ctx {
             let status = if outcome.is_ok() { "ok  " } else { "FAIL" };
             println!("  {status} {name} ({:.1} ms)", start.elapsed().as_secs_f64() * 1e3);
         }
-        outcome.map_err(|detail| Failure { check: name.to_string(), detail })
+        let cpu = isa::describe(&self.cpu);
+        outcome.map_err(|detail| Failure { check: name.to_string(), detail: format!("{detail} [cpu {cpu}]") })
     }
 
     pub fn note(&self, text: impl FnOnce() -> String) {
