@@ -57,6 +57,17 @@ pub(crate) trait Lane128: Copy + 'static {
     unsafe fn reduce(low: Self::V, high: Self::V) -> Self::V;
     unsafe fn reduce_karatsuba(low_raw: Self::V, middle: Self::V, high_raw: Self::V) -> Self::V;
     unsafe fn mul_x121(a: Self::V) -> Self::V;
+
+    #[inline(always)]
+    unsafe fn full_product(a: Self::V, b: Self::V) -> (Self::V, Self::V) {
+        unsafe {
+            let low = Self::mul_low(a, b);
+            let high = Self::mul_high(a, b);
+            let cross = Self::mul_low(Self::xor(a, Self::swap_lanes(a)), Self::xor(b, Self::swap_lanes(b)));
+            let middle = Self::xor3(cross, low, high);
+            (Self::xor(low, Self::shift_up(middle)), Self::xor(high, Self::shift_down(middle)))
+        }
+    }
 }
 
 pub(crate) trait KernelHooks<L: Lane128>: Copy + 'static {
@@ -239,6 +250,10 @@ impl<L: Lane128> Copy for Mul128<L> {}
 impl<L: Lane128> Mul128<L> {
     #[inline(always)]
     pub(crate) unsafe fn new(b: u128) -> Self {
+        if !L::HAS_CLMUL {
+            let (lo, hi) = precompute_mul_pair(b);
+            return unsafe { Self::from_pair(lo, hi) };
+        }
         unsafe {
             let b = L::load(b);
             let b_x64 = L::xor(L::shift_up(b), L::mul_high(b, L::modulus()));
@@ -297,6 +312,9 @@ impl<L: Lane128> Mul128<L> {
 
     #[inline(always)]
     pub(crate) unsafe fn mul_lm(self, a: L::V) -> (L::V, L::V) {
+        if !L::HAS_CLMUL {
+            return unsafe { L::full_product(a, L::zip_lo(self.b_lo, self.b_hi)) };
+        }
         unsafe {
             (
                 L::xor(L::mul_low(a, self.b_lo), L::mul_high(a, self.b_lo)),
@@ -315,6 +333,12 @@ impl<L: Lane128> Mul128<L> {
 
     #[inline(always)]
     pub(crate) unsafe fn mul_xor_v(self, r: L::V, a: L::V) -> L::V {
+        if !L::HAS_CLMUL {
+            return unsafe {
+                let (l, m) = self.mul_lm(a);
+                reduce_lm::<L>(L::xor(r, l), m)
+            };
+        }
         unsafe {
             let l = L::xor3(r, L::mul_low(a, self.b_lo), L::mul_high(a, self.b_lo));
             let m = L::xor(L::mul_low(a, self.b_hi), L::mul_high(a, self.b_hi));
@@ -330,6 +354,9 @@ impl<L: Lane128> Mul128<L> {
 
 #[inline(always)]
 pub(crate) unsafe fn reduce_lm<L: Lane128>(l: L::V, m: L::V) -> L::V {
+    if !L::HAS_CLMUL {
+        return unsafe { L::reduce(l, m) };
+    }
     unsafe { L::xor3(l, L::shift_up(m), L::mul_high(m, L::modulus())) }
 }
 
@@ -419,13 +446,15 @@ impl<L: Lane128> Acc128<L> {
     #[inline(always)]
     pub(crate) unsafe fn add_product_pre(&mut self, a: L::V, b: L::V, b_aux: L::V) {
         unsafe {
+            if !L::HAS_CLMUL {
+                let (low, high) = L::full_product(a, b);
+                self.lo = L::xor(self.lo, low);
+                self.hi = L::xor(self.hi, high);
+                return;
+            }
             self.lo = L::xor(self.lo, L::mul_low(a, b));
             self.hi = L::xor(self.hi, L::mul_high(a, b));
-            if L::HAS_CLMUL {
-                self.mid = L::xor3(self.mid, L::mul_low(a, b_aux), L::mul_high(a, b_aux));
-            } else {
-                self.mid = L::xor(self.mid, L::mul_low(L::xor(a, L::swap_lanes(a)), b_aux));
-            }
+            self.mid = L::xor3(self.mid, L::mul_low(a, b_aux), L::mul_high(a, b_aux));
         }
     }
 
@@ -448,7 +477,7 @@ impl<L: Lane128> Acc128<L> {
 
     #[inline(always)]
     unsafe fn resolved_mid(self) -> L::V {
-        unsafe { if L::HAS_CLMUL { self.mid } else { L::xor3(self.mid, self.lo, self.hi) } }
+        self.mid
     }
 
     #[inline(always)]
@@ -529,14 +558,13 @@ impl<L: Lane128> WideAcc256<L> {
 #[inline(always)]
 pub(crate) unsafe fn mul_wide<L: Lane128>(a: L::V, b: L::V) -> (L::V, L::V) {
     unsafe {
+        if !L::HAS_CLMUL {
+            return L::full_product(a, b);
+        }
         let low = L::mul_low(a, b);
         let high = L::mul_high(a, b);
-        let middle = if L::HAS_CLMUL {
-            let bs = L::swap_lanes(b);
-            L::xor(L::mul_low(a, bs), L::mul_high(a, bs))
-        } else {
-            L::xor3(L::mul_low(L::xor(a, L::swap_lanes(a)), L::xor(b, L::swap_lanes(b))), low, high)
-        };
+        let bs = L::swap_lanes(b);
+        let middle = L::xor(L::mul_low(a, bs), L::mul_high(a, bs));
         (L::xor(low, L::shift_up(middle)), L::xor(high, L::shift_down(middle)))
     }
 }
@@ -559,14 +587,14 @@ pub(crate) unsafe fn reduce_256<L: Lane128>(
 pub(crate) unsafe fn mul_128<L: Lane128>(a: u128, b: u128) -> u128 {
     unsafe {
         let (a, b) = (L::load(a), L::load(b));
+        if !L::HAS_CLMUL {
+            let (low, high) = L::full_product(a, b);
+            return L::store(L::reduce(low, high));
+        }
         let low_raw = L::mul_low(a, b);
         let high_raw = L::mul_high(a, b);
-        let middle = if L::HAS_CLMUL {
-            let bs = L::swap_lanes(b);
-            L::xor(L::mul_low(a, bs), L::mul_high(a, bs))
-        } else {
-            L::xor3(L::mul_low(L::xor(a, L::swap_lanes(a)), L::xor(b, L::swap_lanes(b))), low_raw, high_raw)
-        };
+        let bs = L::swap_lanes(b);
+        let middle = L::xor(L::mul_low(a, bs), L::mul_high(a, bs));
         L::store(L::reduce_karatsuba(low_raw, middle, high_raw))
     }
 }

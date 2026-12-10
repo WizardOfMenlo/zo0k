@@ -32,7 +32,7 @@ const fn widths(isa: Isa) -> &'static [Width] {
         Isa::Avx512Vpclmul => &[Width::Avx512, Width::Avx2, Width::Sse41],
         Isa::Avx2Pclmul | Isa::Avx2Vpclmul => &[Width::Avx2, Width::Sse41],
         Isa::SsePclmul => &[Width::Sse41],
-        Isa::Portable | Isa::Neon | Isa::NeonAes | Isa::NeonAesSha3 => &[],
+        Isa::Portable | Isa::Neon | Isa::NeonAes | Isa::NeonAesSha3 | Isa::WasmSimd128 => &[],
     }
 }
 

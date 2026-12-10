@@ -23,6 +23,8 @@ mod report;
 mod rounds;
 mod threads;
 mod vectors;
+#[cfg(not(target_family = "wasm"))]
+mod wasm;
 mod zk;
 
 use prng::mix;
@@ -36,11 +38,11 @@ use zo0k::gpu::Kernel;
 use zo0k::gpu::shaders::Dialect;
 
 const GATE_FRESH_SEEDS: usize = 1000;
+const WASM_FRESH_SEEDS: usize = 100;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
-const USAGE: &str =
-    "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT";
+const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --wasm [--fresh N]";
 const UNKNOWN_ISA: &str = "x86_64-avx99";
 const FORCED_CHILD_SEED: u64 = 0xa;
 
@@ -52,6 +54,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("hash_known_answer_vectors", vectors::check),
         ("field_moduli_irreducible", fields::moduli_are_irreducible),
         ("field_edge_products", fields::edge_products),
+        ("field_known_products", fields::known_products),
         ("transcript_malformed_proofs", primitives::malformed_transcripts),
         ("transcript_uniform_positions", primitives::uniform_positions),
         ("merkle_every_shape_and_subset", primitives::fixed_openings),
@@ -90,6 +93,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("isa_kernels_stay_in_bounds", guard::kernels_stay_in_bounds),
         ("protocol_recorded_proofs", fixed_protocol::recorded_proofs),
         ("cpu_default_tier_is_confined", confined::default_tier_is_confined),
+        ("wasm_kernels_use_no_pointers", confined::wasm_kernels_use_no_pointers),
         ("gpu_proof_of_work_matches_cpu", gpu::searches),
         ("gpu_merkle_matches_cpu", gpu::merkle),
         ("gpu_transcripts_match_cpu", gpu::transcripts),
@@ -134,6 +138,7 @@ enum Mode {
     Hunt { seconds: u64 },
     GpuText(Kernel, Dialect),
     Guard(guard::Stage),
+    Wasm { fresh: usize },
 }
 
 type Replay = (u64, Option<Isa>);
@@ -158,6 +163,8 @@ fn parse_mode(words: &[&str]) -> Result<Mode, String> {
             gpu_text::parse_text(kernel, dialect).map(|(kernel, dialect)| Mode::GpuText(kernel, dialect))
         }
         ["--guard", stage] => guard::Stage::from_name(stage).map(Mode::Guard),
+        ["--wasm"] => Ok(Mode::Wasm { fresh: WASM_FRESH_SEEDS }),
+        ["--wasm", "--fresh", count] => Ok(Mode::Wasm { fresh: number(count)? as usize }),
         _ => Err(format!("unknown arguments {words:?}")),
     }
 }
@@ -194,6 +201,9 @@ fn parse_arguments(arguments: &[String]) -> Result<(Mode, Option<Isa>), String> 
         .ok_or_else(|| format!("unknown isa {name:?}: the tiers are {}", known.join(", ")))?;
     if matches!(mode, Mode::Guard(_)) {
         return Err("--guard takes no --isa".into());
+    }
+    if matches!(mode, Mode::Wasm { .. }) {
+        return Err("--wasm takes no --isa".into());
     }
     Ok((mode, Some(isa)))
 }
@@ -341,9 +351,11 @@ fn corpus_tokens() -> Result<(), String> {
 }
 
 fn argument_forms() -> Result<(), String> {
-    const { assert!(GATE_FRESH_SEEDS != 50 && HUNT_SECONDS_DEFAULT != 20) };
+    const { assert!(GATE_FRESH_SEEDS != 50 && HUNT_SECONDS_DEFAULT != 20 && WASM_FRESH_SEEDS != 50) };
     let portable = Some(Isa::Portable);
-    let accepted: [(&[&str], Mode, Option<Isa>); 6] = [
+    let accepted: [(&[&str], Mode, Option<Isa>); 8] = [
+        (&["--wasm"], Mode::Wasm { fresh: WASM_FRESH_SEEDS }, None),
+        (&["--wasm", "--fresh", "50"], Mode::Wasm { fresh: 50 }, None),
         (&["--fresh", "50"], Mode::Gate { fresh: 50 }, None),
         (&["--isa", "portable"], Mode::Gate { fresh: GATE_FRESH_SEEDS }, portable),
         (&["--isa", "portable", "--fresh", "50"], Mode::Gate { fresh: 50 }, portable),
@@ -351,7 +363,9 @@ fn argument_forms() -> Result<(), String> {
         (&["--hunt", "--isa", "portable"], Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }, portable),
         (&["--hunt", "--seconds", "20", "--isa", "portable"], Mode::Hunt { seconds: 20 }, portable),
     ];
-    let rejected: [&[&str]; 6] = [
+    let rejected: [&[&str]; 8] = [
+        &["--wasm", "50"],
+        &["--isa", "portable", "--wasm"],
         &["--isa"],
         &["--fresh", "50", "--isa"],
         &["--isa", "portable", "--isa", "portable"],
@@ -585,6 +599,17 @@ fn run_hunt(seconds: u64, forced: Option<Isa>) -> usize {
     0
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn run_wasm(fresh: usize) -> usize {
+    wasm::run(fresh)
+}
+
+#[cfg(target_family = "wasm")]
+fn run_wasm(fresh: usize) -> usize {
+    println!("FAIL wasm: a wasm sim cannot drive the {fresh} seeds of a wasm gate");
+    1
+}
+
 fn main() -> ExitCode {
     report::install_panic_hook();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -606,6 +631,7 @@ fn main() -> ExitCode {
         Mode::Hunt { seconds } => run_hunt(seconds, forced),
         Mode::GpuText(kernel, dialect) => gpu_text::print_text(kernel, dialect),
         Mode::Guard(stage) => return guard::run_child(stage),
+        Mode::Wasm { fresh } => run_wasm(fresh),
     };
     if failures == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

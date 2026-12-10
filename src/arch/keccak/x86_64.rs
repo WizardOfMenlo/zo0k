@@ -11,7 +11,7 @@ fn runs_eight_ways(isa: Isa) -> bool {
     match isa {
         Isa::Avx512Vpclmul => true,
         Isa::Avx2Vpclmul | Isa::Avx2Pclmul | Isa::SsePclmul => false,
-        Isa::Portable | Isa::Neon | Isa::NeonAes | Isa::NeonAesSha3 => false,
+        Isa::Portable | Isa::Neon | Isa::NeonAes | Isa::NeonAesSha3 | Isa::WasmSimd128 => false,
     }
 }
 
@@ -19,7 +19,7 @@ fn runs_four_ways(isa: Isa) -> bool {
     match isa {
         Isa::Avx512Vpclmul | Isa::Avx2Vpclmul | Isa::Avx2Pclmul => true,
         Isa::SsePclmul => false,
-        Isa::Portable | Isa::Neon | Isa::NeonAes | Isa::NeonAesSha3 => false,
+        Isa::Portable | Isa::Neon | Isa::NeonAes | Isa::NeonAesSha3 | Isa::WasmSimd128 => false,
     }
 }
 

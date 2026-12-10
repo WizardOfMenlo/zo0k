@@ -6,6 +6,8 @@ pub(crate) mod kernels_128;
 pub(crate) mod kernels_256;
 pub(crate) mod lane128;
 pub(crate) mod portable;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) mod wasm32;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_64;
 
@@ -45,9 +47,13 @@ type ScalarLane = aarch64::NeonAesLane;
 #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
 type ScalarLane = x86_64::SsePclmulLane;
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+type ScalarLane = wasm32::WasmSimd128Lane;
+
 #[cfg(not(any(
     all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", target_feature = "aes"),
     all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "wasm32", target_feature = "simd128"),
 )))]
 type ScalarLane = portable::PortableLane;
 
@@ -98,6 +104,10 @@ macro_rules! dispatch_gf2 {
             Isa::Avx512Vpclmul => unsafe { x86_64::avx512_vpclmul::$fn_name($($arg),*) },
             #[cfg(not(target_arch = "x86_64"))]
             Isa::SsePclmul | Isa::Avx2Pclmul | Isa::Avx2Vpclmul | Isa::Avx512Vpclmul => unreachable!(),
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            Isa::WasmSimd128 => unsafe { wasm32::simd128::$fn_name($($arg),*) },
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            Isa::WasmSimd128 => unreachable!(),
         }
     }};
 }
@@ -106,6 +116,8 @@ pub(crate) mod gf2_128 {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     use super::aarch64;
     use super::portable;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    use super::wasm32;
     #[cfg(target_arch = "x86_64")]
     use super::x86_64;
     use crate::arch::Isa;
@@ -439,6 +451,8 @@ pub(crate) mod gf2_256 {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     use super::aarch64;
     use super::portable;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    use super::wasm32;
     #[cfg(target_arch = "x86_64")]
     use super::x86_64;
     use crate::arch::Isa;

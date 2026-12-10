@@ -1,5 +1,5 @@
 use crate::algebra::horner;
-use crate::fields::{from_limbs, limbs, special, uniform, uniforms};
+use crate::fields::{from_limbs, limbs, mul_reference, special, uniform, uniforms};
 use crate::prng::Prng;
 use crate::report::{Ctx, Failure, ensure};
 use crate::vectors::POW_LADDER_BITS_MIN;
@@ -38,6 +38,9 @@ const SMALL_ELEMS: usize = 1 << 12;
 const TRANSPOSED_LEN: usize = 1 << 13;
 const TRANSPOSED_QUERIES: usize = 40;
 const TRANSPOSED_DENSE_QUERIES: usize = 140;
+const BIT_SERIAL_LEN_MAX: usize = 40;
+const BIT_SERIAL_CODE_LEN_MAX: usize = 160;
+const BIT_SERIAL_POSITIONS: usize = 3;
 
 fn short_kernel_len(prng: &mut Prng) -> usize {
     let len = match prng.below(4) {
@@ -460,6 +463,66 @@ fn work<H: Hasher>(prng: &mut Prng) -> Result<(), String> {
     Ok(())
 }
 
+fn bit_serial_slices<F: Field>(prng: &mut Prng) -> Result<(), String> {
+    let len = prng.range(1, BIT_SERIAL_LEN_MAX);
+    let (a, b): (Vec<F>, Vec<F>) = (uniforms(prng, len), uniforms(prng, len));
+    let (x, s): (F, F) = (scalar(prng), scalar(prng));
+    let dot = a.iter().zip(&b).fold(F::ZERO, |sum, (&l, &h)| sum + mul_reference(l, h));
+    let folded: Vec<F> = a.iter().zip(&b).map(|(&l, &h)| l + mul_reference(h - l, x)).collect();
+    let added: Vec<F> = a.iter().zip(&b).map(|(&l, &h)| l + mul_reference(h, s)).collect();
+    let (mut powers, mut power) = (a.clone(), s);
+    for entry in &mut powers {
+        *entry += power;
+        power = mul_reference(power, x);
+    }
+    assert!(folded.len() == len && added.len() == len && powers.len() == len);
+    for &isa in Isa::available() {
+        let show = |kernel: &str| {
+            format!("{}: {kernel} of {len} differs from the bit-serial reference on {}", F::NAME, isa.name())
+        };
+        ensure(kernels::inner_product(isa, &a, &b) == dot, || show("inner_product"))?;
+        let mut values = a.clone();
+        kernels::fold_slice(isa, &mut values, &b, x);
+        ensure(values == folded, || show("fold_slice"))?;
+        values.copy_from_slice(&a);
+        kernels::add_scaled_slice(isa, &mut values, &b, s);
+        ensure(values == added, || show("add_scaled_slice"))?;
+        values.copy_from_slice(&a);
+        kernels::add_powers_slice(isa, &mut values, x, s);
+        ensure(values == powers, || show("add_powers_slice"))?;
+    }
+    Ok(())
+}
+
+fn bit_serial_codes<F: RsField>(prng: &mut Prng) -> Result<(), String> {
+    let len = prng.range(1, BIT_SERIAL_CODE_LEN_MAX);
+    let count = prng.range(1, len);
+    let coefficients: Vec<F> = uniforms(prng, count);
+    let parts = [&coefficients[..count / 2], &coefficients[count / 2..]];
+    let profile = prng.pick(&small_profiles());
+    let positions: [usize; BIT_SERIAL_POSITIONS] = std::array::from_fn(|_| prng.below(len));
+    let expected = positions.map(|index| {
+        let point = F::point(index);
+        coefficients.iter().rev().fold(F::ZERO, |value, &c| mul_reference(value, point) + c)
+    });
+    assert!(count <= len && positions.iter().all(|&index| index < len));
+    for &isa in Isa::available() {
+        let codeword = kernels::encode_parts(isa, profile, &parts, len);
+        assert_eq!(codeword.len(), len);
+        for (&index, &value) in positions.iter().zip(&expected) {
+            ensure(codeword[index] == value, || {
+                format!(
+                    "{}: encode_parts of {count} into {len} at {index} differs from the bit-serial reference on {} ({})",
+                    F::NAME,
+                    isa.name(),
+                    profile.name
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn per_field<F: RsField>(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.check("isa_reduction_kernels", reductions::<F>)?;
     ctx.check("isa_update_kernels", updates::<F>)?;
@@ -486,7 +549,13 @@ pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
         nodes_and_batches::<Keccak256>(prng, &KECCAK_SPECIAL_LENS)
     })?;
     ctx.check("isa_proof_of_work_blake3", work::<Blake3>)?;
-    ctx.check("isa_proof_of_work_keccak256", work::<Keccak256>)
+    ctx.check("isa_proof_of_work_keccak256", work::<Keccak256>)?;
+    ctx.check("isa_kernels_match_bit_serial", |prng| {
+        bit_serial_slices::<Gf2_128>(prng)?;
+        bit_serial_codes::<Gf2_128>(prng)?;
+        bit_serial_slices::<Gf2_256>(prng)?;
+        bit_serial_codes::<Gf2_256>(prng)
+    })
 }
 
 type Combination = (Isa, CacheProfile);

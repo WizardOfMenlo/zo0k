@@ -6,6 +6,21 @@ const MODULES_MIN: usize = 20;
 const TIER_DEFINITIONS: [&str; 5] = ["backend.rs", "blake3.rs", "hash.rs", "keccak.rs", "reed_solomon.rs"];
 const DETECT_COUNTS: [(&str, usize); 3] = [("lib.rs", 1), ("polynomial.rs", 8), ("r1cs.rs", 1)];
 const WRAPPER_MODULE: &str = "polynomial.rs";
+const WASM_KERNELS: [(&str, bool); 3] =
+    [("arch/gf2/wasm32.rs", true), ("arch/blake3/wasm32.rs", false), ("arch/keccak/wasm32.rs", false)];
+const POINTER_TOKENS: [&str; 10] = [
+    "*const",
+    "*mut",
+    ".add(",
+    ".offset(",
+    "read_unaligned",
+    "write_unaligned",
+    "v128_load",
+    "v128_store",
+    "get_unchecked",
+    "from_raw_parts",
+];
+const UNSAFE: &str = "unsafe";
 const DEFAULT_TIER_KERNELS: [&str; 20] = [
     "inner_product_slice",
     "round_coefficients_slice",
@@ -86,6 +101,40 @@ pub fn default_tier_is_confined() -> Result<(), String> {
         let wrappers = source.matches("polynomial::").count();
         ensure(name == WRAPPER_MODULE || wrappers == 0, || {
             format!("{name} calls {wrappers} detected-tier wrappers of the polynomial module")
+        })?;
+    }
+    Ok(())
+}
+
+fn pointer_uses(source: &str, unsafe_allowed: bool) -> Vec<&'static str> {
+    let mut found: Vec<&'static str> =
+        POINTER_TOKENS.into_iter().filter(|token| source.contains(token)).collect();
+    if !unsafe_allowed && source.contains(UNSAFE) {
+        found.push(UNSAFE);
+    }
+    assert!(found.len() <= POINTER_TOKENS.len() + 1);
+    assert!(unsafe_allowed || !source.contains(UNSAFE) || found.last() == Some(&UNSAFE));
+    found
+}
+
+pub fn wasm_kernels_use_no_pointers() -> Result<(), String> {
+    let load = "fn f(bytes: &[u8; 16]) -> v128 { unsafe { v128_load(bytes.as_ptr() as *const v128) } }";
+    let safe = "fn f(a: v128, b: v128) -> v128 { i64x2_add(v128_xor(a, b), u64x2_splat(b.len() as u64)) }";
+    ensure(
+        pointer_uses(load, true) == ["*const", "v128_load"]
+            && pointer_uses(load, false) == ["*const", "v128_load", UNSAFE]
+            && pointer_uses(safe, false).is_empty(),
+        || "the scan misreads a pointer".into(),
+    )?;
+    ensure(POINTER_TOKENS.iter().all(|token| pointer_uses(token, true) == [*token]), || {
+        "the scan misses a pointer token".into()
+    })?;
+    for (name, unsafe_allowed) in WASM_KERNELS {
+        let source =
+            fs::read_to_string(format!("{SOURCE_DIR}/{name}")).map_err(|e| format!("{name}: {e}"))?;
+        let found = pointer_uses(&source, unsafe_allowed);
+        ensure(found.is_empty(), || {
+            format!("{name} holds {found:?}: a wasm kernel reaches memory through slices and arrays only")
         })?;
     }
     Ok(())

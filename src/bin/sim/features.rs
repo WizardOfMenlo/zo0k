@@ -8,6 +8,7 @@ const ARCH_FILES_MIN: usize = 16;
 const ATTRIBUTE: &str = "target_feature(";
 const ENABLE: &str = "target_feature(enable = \"";
 const DETECTED: &str = "_feature_detected!(\"";
+const COMPILED: &str = "cfg!(target_feature = \"";
 const KERNELS: &str = "define_gf2_isa_kernels!(";
 const BLAKE3_DISPATCH: &str = "blake3/x86_64.rs";
 const BLAKE3_WIDE: &str = "blake3/wide.rs";
@@ -18,7 +19,7 @@ const WIDE_HASH_FEATURE: &str = "avx512f";
 const WIDE_HASH_LANES: usize = 16;
 const NARROW_HASH_LANES: usize = 8;
 const _: () = assert!(NARROW_HASH_LANES < WIDE_HASH_LANES && WIDE_HASH_LANES <= Isa::HASH_LANES_MAX);
-const TIER_FEATURES: [(Isa, &[&str]); 8] = [
+const TIER_FEATURES: [(Isa, &[&str]); 9] = [
     (Isa::Portable, &[]),
     (Isa::Neon, &["neon"]),
     (Isa::NeonAes, &["neon", "aes"]),
@@ -40,6 +41,7 @@ const TIER_FEATURES: [(Isa, &[&str]); 8] = [
             "avx512dq",
         ],
     ),
+    (Isa::WasmSimd128, &["simd128"]),
 ];
 
 type Source = (String, String);
@@ -70,7 +72,18 @@ fn detected(feature: &str) -> Option<bool> {
             _ => None,
         }
     }
-    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
+    #[cfg(target_arch = "wasm32")]
+    {
+        match feature {
+            "simd128" => Some(cfg!(target_feature = "simd128")),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little"),
+        target_arch = "wasm32"
+    )))]
     {
         let _ = feature;
         None
@@ -79,12 +92,13 @@ fn detected(feature: &str) -> Option<bool> {
 
 fn conjunction(isa: Isa, features: &[&str]) -> Result<String, String> {
     let test = match architecture(isa) {
-        "x86_64" => "std::arch::is_x86_feature_detected!",
-        "aarch64" => "std::arch::is_aarch64_feature_detected!",
+        "x86_64" => "std::arch::is_x86_feature_detected!(",
+        "aarch64" => "std::arch::is_aarch64_feature_detected!(",
+        "wasm32" => "cfg!(target_feature=",
         _ if features.is_empty() => return Ok("true".to_string()),
         other => return Err(format!("{}: the sim knows no feature test for {other}", isa.name())),
     };
-    let tests: Vec<String> = features.iter().map(|feature| format!("{test}(\"{feature}\")")).collect();
+    let tests: Vec<String> = features.iter().map(|feature| format!("{test}\"{feature}\")")).collect();
     ensure(!tests.is_empty(), || format!("{} needs no feature of its architecture", isa.name()))?;
     Ok(tests.join("&&"))
 }
@@ -239,6 +253,12 @@ fn scans_read_examples() -> Result<(), String> {
     ensure(conjunction(Isa::Portable, &[]).as_deref() == Ok("true"), || {
         "the scan expects a test on the portable tier".into()
     })?;
+    let compiled = "cfg!(target_feature = \"a\") && cfg!(target_feature = \"b\")";
+    let wanted: String = compiled.chars().filter(|c| !c.is_whitespace()).collect();
+    ensure(
+        conjunction(Isa::WasmSimd128, &["a", "b"]) == Ok(wanted) && quoted(compiled, COMPILED) == ["a", "b"],
+        || "the scan misreads a compile-time feature test".into(),
+    )?;
     let kernels = "define_gf2_isa_kernels!(A, #[x]);\ndefine_gf2_isa_kernels!(\n    B,\n    #[y]\n);";
     ensure(kernel_lanes(kernels) == ["A", "B"], || "the scan misreads the lane of a kernel module".into())?;
     let table =
@@ -326,7 +346,7 @@ fn detection_matches(isa: Isa, features: &[&str], sources: &[Source]) -> Result<
     let written: String = bodies[0].chars().filter(|c| !c.is_whitespace()).collect();
     let rest = written.strip_prefix('{').unwrap_or(&written).strip_prefix(wanted.as_str());
     ensure(rest.is_some_and(|rest| rest.starts_with([',', '}'])), || {
-        let tested = quoted(bodies[0], DETECTED);
+        let tested = [quoted(bodies[0], DETECTED), quoted(bodies[0], COMPILED)].concat();
         format!("{name}: is_supported tests {tested:?}, it is not the conjunction of {features:?}")
     })
 }

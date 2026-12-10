@@ -17,10 +17,11 @@ pub enum Isa {
     Avx2Pclmul,
     Avx2Vpclmul,
     Avx512Vpclmul,
+    WasmSimd128,
 }
 
 impl Isa {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Portable,
         Self::Neon,
         Self::NeonAes,
@@ -29,6 +30,7 @@ impl Isa {
         Self::Avx2Pclmul,
         Self::Avx2Vpclmul,
         Self::Avx512Vpclmul,
+        Self::WasmSimd128,
     ];
 
     pub const HASH_LANES_MAX: usize = 16;
@@ -43,6 +45,7 @@ impl Isa {
             Self::Avx2Pclmul => "x86_64-avx2-pclmul",
             Self::Avx2Vpclmul => "x86_64-avx2-vpclmul",
             Self::Avx512Vpclmul => "x86_64-avx512-vpclmul",
+            Self::WasmSimd128 => "wasm32-simd128",
         }
     }
 
@@ -148,6 +151,8 @@ impl Isa {
                     && std::arch::is_x86_feature_detected!("avx512bw")
                     && std::arch::is_x86_feature_detected!("avx512dq")
             }
+            #[cfg(target_arch = "wasm32")]
+            Self::WasmSimd128 => cfg!(target_feature = "simd128"),
             _ => false,
         }
     }

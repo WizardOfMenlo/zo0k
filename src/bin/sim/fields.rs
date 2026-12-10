@@ -1,9 +1,27 @@
 use crate::prng::Prng;
 use crate::report::{Ctx, Failure, ensure};
+use crate::vectors::{FIELD_PRODUCTS_128, FIELD_PRODUCTS_256};
+use zo0k::arch::{Isa, kernels};
 use zo0k::field::BinaryField;
 use zo0k::{Field, FieldSize, Gf2_128, Gf2_256};
 
 const SAMPLES: usize = 48;
+const EDGE_OPERANDS: [u128; 14] = [
+    0,
+    1,
+    u128::MAX,
+    1 << 127,
+    1 << 121,
+    (1 << 7) - 1,
+    1 << 64,
+    (1 << 64) - 1,
+    0x1111_1111_1111_1111_1111_1111_1111_1111,
+    0x2222_2222_2222_2222_2222_2222_2222_2222,
+    0x4444_4444_4444_4444_4444_4444_4444_4444,
+    0x8888_8888_8888_8888_8888_8888_8888_8888,
+    0xffff_ffff_0000_0000_ffff_ffff_0000_0000,
+    0x0000_0000_ffff_ffff_0000_0000_ffff_ffff,
+];
 
 pub fn mul_reference_128(mut a: u128, mut b: u128) -> u128 {
     let mut product = 0;
@@ -235,7 +253,7 @@ pub fn moduli_are_irreducible() -> Result<(), String> {
 }
 
 pub fn edge_products() -> Result<(), String> {
-    let edge = [0u128, 1, u128::MAX, 1 << 127, 1 << 121, (1 << 7) - 1, 1 << 64, (1 << 64) - 1];
+    let edge = EDGE_OPERANDS;
     for &a in &edge {
         for &b in &edge {
             let product = Gf2_128::new(a) * Gf2_128::new(b);
@@ -250,4 +268,40 @@ pub fn edge_products() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn known_product<F: BinaryField>(p: F, q: F, expected: F) -> Result<(), String> {
+    let show = || format!("{}: the known product of {p:?} and {q:?}", F::NAME);
+    ensure(mul_reference(p, q) == expected, || format!("{} differs from the reference", show()))?;
+    ensure(p * q == expected && q * p == expected, || format!("{} differs from the field", show()))?;
+    ensure(p != q || p.square() == expected, || format!("{} differs from the square", show()))?;
+    let (base, high) = limbs(q);
+    ensure(high != 0 || p.mul_base(base) == expected, || format!("{} differs from mul_base", show()))?;
+    for &isa in Isa::available() {
+        let on = || format!("{} on {}", show(), isa.name());
+        ensure(kernels::inner_product(isa, &[p], &[q]) == expected, || {
+            format!("{} differs from inner_product", on())
+        })?;
+        let mut scaled = [F::ZERO];
+        kernels::add_scaled_slice(isa, &mut scaled, &[p], q);
+        ensure(scaled == [expected], || format!("{} differs from add_scaled_slice", on()))?;
+        let mut folded = [F::ZERO];
+        kernels::fold_slice(isa, &mut folded, &[p], q);
+        ensure(folded == [expected], || format!("{} differs from fold_slice", on()))?;
+    }
+    Ok(())
+}
+
+pub fn known_products() -> Result<(), String> {
+    const { assert!(FIELD_PRODUCTS_128.len() == 8 && FIELD_PRODUCTS_256.len() == 8) };
+    for (a, b, product) in FIELD_PRODUCTS_128 {
+        known_product(Gf2_128::new(a), Gf2_128::new(b), Gf2_128::new(product))?;
+        known_product(Gf2_256::new(a, 0), Gf2_256::new(b, 0), Gf2_256::new(product, 0))?;
+    }
+    for (a, b, product) in FIELD_PRODUCTS_256 {
+        let (p, q) = (Gf2_256::new(a[0], a[1]), Gf2_256::new(b[0], b[1]));
+        known_product(p, q, Gf2_256::new(product[0], product[1]))?;
+    }
+    let dense = FIELD_PRODUCTS_128.iter().filter(|row| row.0 == u128::MAX || row.1 == u128::MAX).count();
+    ensure(dense >= 2, || "the known products hold no all-ones operand".into())
 }

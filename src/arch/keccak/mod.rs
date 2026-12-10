@@ -1,6 +1,8 @@
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) mod aarch64;
 pub(crate) mod portable;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) mod wasm32;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod wide;
 #[cfg(target_arch = "x86_64")]
@@ -111,6 +113,10 @@ pub fn find_pow_nonce(
     if isa != Isa::Portable {
         return x86_64::find_pow_nonce(isa, key_lanes, seed, bits, start, count);
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if isa != Isa::Portable {
+        return wasm32::find_pow_nonce(isa, key_lanes, seed, bits, start, count);
+    }
     portable::find_pow_nonce(key_lanes, seed, bits, start, count)
 }
 
@@ -146,7 +152,9 @@ fn wide_parents(isa: Isa, key_lanes: &[u64; 4], children: &[Digest], out: &mut [
     assert!(out.len() == children.len().div_ceil(2));
     #[cfg(target_arch = "x86_64")]
     let done = x86_64::node_pairs(isa, key_lanes, children, out);
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let done = wasm32::node_pairs(isa, key_lanes, children, out);
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     let done = {
         let _ = (isa, key_lanes);
         0
@@ -160,7 +168,9 @@ fn wide_batch(isa: Isa, key_lanes: &[u64; 4], inputs: &[u8], input_len: usize, o
     assert!(inputs.len() == input_len * out.len());
     #[cfg(target_arch = "x86_64")]
     let done = x86_64::hash_batch(isa, key_lanes, inputs, input_len, out);
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let done = wasm32::hash_batch(isa, key_lanes, inputs, input_len, out);
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
     let done = {
         let _ = (isa, key_lanes);
         0
