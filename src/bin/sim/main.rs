@@ -38,7 +38,7 @@ use zo0k::gpu::Kernel;
 use zo0k::gpu::shaders::Dialect;
 
 const GATE_FRESH_SEEDS: usize = 1000;
-const WASM_FRESH_SEEDS: usize = 100;
+const WASM_FRESH_SEEDS: usize = 200;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
