@@ -6,22 +6,18 @@ pub(crate) trait Lane128: Copy + 'static {
     type V: Copy;
     const HAS_CLMUL: bool;
     type W: Lane128;
-    #[allow(dead_code)]
     const LANES: usize = 1;
 
-    #[allow(dead_code)]
     #[inline(always)]
     unsafe fn load_run(p: *const u128) -> Self::V {
         const { assert!(Self::LANES == 1) };
         unsafe { Self::load(p.read_unaligned()) }
     }
-    #[allow(dead_code)]
     #[inline(always)]
     unsafe fn store_run(p: *mut u128, v: Self::V) {
         const { assert!(Self::LANES == 1) };
         unsafe { p.write_unaligned(Self::store(v)) }
     }
-    #[allow(dead_code)]
     #[inline(always)]
     unsafe fn radix8_steps_wide(
         _values: &mut [Gf2_128],
@@ -32,7 +28,6 @@ pub(crate) trait Lane128: Copy + 'static {
     ) -> bool {
         false
     }
-    #[allow(dead_code)]
     #[inline(always)]
     unsafe fn radix8_steps_wide_256(
         _values: &mut [Gf2_256],
@@ -258,6 +253,19 @@ impl<L: Lane128> Mul128<L> {
     #[inline(always)]
     pub(crate) unsafe fn from_pair(lo: u128, hi: u128) -> Self {
         unsafe { Self { b_lo: L::load(lo), b_hi: L::load(hi), _lane: PhantomData } }
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_v(b_lo: L::V, b_hi: L::V) -> Self {
+        Self { b_lo, b_hi, _lane: PhantomData }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn widen(self) -> Mul128<L::W> {
+        unsafe {
+            let (lo, hi) = self.to_pair();
+            Mul128::from_v(<L::W as Lane128>::load(lo), <L::W as Lane128>::load(hi))
+        }
     }
 
     #[inline(always)]
@@ -838,4 +846,151 @@ pub(crate) unsafe fn transpose_radix8_8lanes_compact<L: Lane128>(
             (v[j], v[j + 4]) = transpose_butterfly_step_v(v[j], v[j + 4], m4);
         }
     }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn strided_rows(first: *const u128, stride: usize, len: usize) -> [*const u128; 8] {
+    if len == 0 {
+        return [first; 8];
+    }
+    assert!(len <= stride);
+    unsafe {
+        [
+            first,
+            first.add(stride),
+            first.add(2 * stride),
+            first.add(3 * stride),
+            first.add(4 * stride),
+            first.add(5 * stride),
+            first.add(6 * stride),
+            first.add(7 * stride),
+        ]
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn strided_rows_mut(first: *mut u128, stride: usize, len: usize) -> [*mut u128; 8] {
+    unsafe { strided_rows(first, stride, len).map(<*const u128>::cast_mut) }
+}
+
+#[inline(always)]
+unsafe fn load_runs_8<W: Lane128>(rows: [*const u128; 8], at: usize) -> [W::V; 8] {
+    unsafe {
+        [
+            W::load_run(rows[0].add(at)),
+            W::load_run(rows[1].add(at)),
+            W::load_run(rows[2].add(at)),
+            W::load_run(rows[3].add(at)),
+            W::load_run(rows[4].add(at)),
+            W::load_run(rows[5].add(at)),
+            W::load_run(rows[6].add(at)),
+            W::load_run(rows[7].add(at)),
+        ]
+    }
+}
+
+#[inline(always)]
+unsafe fn store_runs_8<W: Lane128>(rows: [*mut u128; 8], at: usize, runs: [W::V; 8]) {
+    unsafe {
+        for k in 0..8 {
+            W::store_run(rows[k].add(at), runs[k]);
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn wide_butterfly<L: Lane128, const TRANSPOSE: bool>(
+    lp: *mut u128,
+    hp: *mut u128,
+    len: usize,
+    p: Mul128<L>,
+) -> usize {
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    let lanes = <L::W as Lane128>::LANES;
+    if lanes == 1 {
+        return 0;
+    }
+    let runs = len / lanes;
+    unsafe {
+        let wp = p.widen();
+        for run in 0..runs {
+            let at = run * lanes;
+            let (a, b) = (<L::W as Lane128>::load_run(lp.add(at)), <L::W as Lane128>::load_run(hp.add(at)));
+            let (na, nb) = if TRANSPOSE {
+                transpose_butterfly_step_v::<L::W>(a, b, wp)
+            } else {
+                butterfly_step_v::<L::W>(a, b, wp)
+            };
+            <L::W as Lane128>::store_run(lp.add(at), na);
+            <L::W as Lane128>::store_run(hp.add(at), nb);
+        }
+    }
+    let done = runs * lanes;
+    assert!(done.is_multiple_of(lanes) && done <= len && len - done < lanes);
+    done
+}
+
+#[inline(always)]
+pub(crate) unsafe fn wide_radix8_twiddles<L: Lane128, const TRANSPOSE: bool>(
+    sp: [*const u128; 8],
+    dp: [*mut u128; 8],
+    len: usize,
+    m4: Mul128<L>,
+    m2: [Mul128<L>; 2],
+    m1: [Mul128<L>; 4],
+) -> usize {
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    let lanes = <L::W as Lane128>::LANES;
+    if lanes == 1 {
+        return 0;
+    }
+    let runs = len / lanes;
+    unsafe {
+        let wm4 = m4.widen();
+        let wm2 = [m2[0].widen(), m2[1].widen()];
+        let wm1 = [m1[0].widen(), m1[1].widen(), m1[2].widen(), m1[3].widen()];
+        for run in 0..runs {
+            let at = run * lanes;
+            let mut v = load_runs_8::<L::W>(sp, at);
+            if TRANSPOSE {
+                transpose_radix8_8lanes_twiddles::<L::W>(&mut v, wm4, wm2, wm1);
+            } else {
+                radix8_8lanes_twiddles::<L::W>(&mut v, wm4, wm2, wm1);
+            }
+            store_runs_8::<L::W>(dp, at, v);
+        }
+    }
+    let done = runs * lanes;
+    assert!(done.is_multiple_of(lanes) && done <= len && len - done < lanes);
+    done
+}
+
+#[inline(always)]
+pub(crate) unsafe fn wide_radix8_zero_prefix<L: Lane128>(
+    sp: [*const u128; 8],
+    dp: [*mut u128; 8],
+    len: usize,
+    m2_1: Mul128<L>,
+    m1_1: Mul128<L>,
+    m1_2: Mul128<L>,
+    m1_3: Mul128<L>,
+) -> usize {
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    let lanes = <L::W as Lane128>::LANES;
+    if lanes == 1 {
+        return 0;
+    }
+    let runs = len / lanes;
+    unsafe {
+        let (w2_1, w1_1, w1_2, w1_3) = (m2_1.widen(), m1_1.widen(), m1_2.widen(), m1_3.widen());
+        for run in 0..runs {
+            let at = run * lanes;
+            let mut v = load_runs_8::<L::W>(sp, at);
+            radix8_8lanes_zero_prefix::<L::W>(&mut v, w2_1, w1_1, w1_2, w1_3);
+            store_runs_8::<L::W>(dp, at, v);
+        }
+    }
+    let done = runs * lanes;
+    assert!(done.is_multiple_of(lanes) && done <= len && len - done < lanes);
+    done
 }

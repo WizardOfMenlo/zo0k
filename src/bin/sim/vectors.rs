@@ -75,6 +75,8 @@ const XOF_READ_LENS: [usize; 11] = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 89];
 
 const BATCH_LANES_MAX: usize = 37;
 
+const TIER_UPDATE_LENS: [usize; 2] = [1024, 9216];
+
 const POW_WINDOW: u64 = 64;
 
 const POW_BLAKE3_BITS_MIN: u32 = 33;
@@ -305,6 +307,7 @@ pub fn check() -> Result<(), String> {
     check_keccak()?;
     check_keccak_permutation()?;
     check_blake3()?;
+    check_blake3_tiers()?;
     check_xof()?;
     check_rng()?;
     check_hasher::<Blake3>(&HASHER_BLAKE3)?;
@@ -431,6 +434,29 @@ fn check_blake3() -> Result<(), String> {
                 &hasher.finalize(),
                 expected,
             )?;
+        }
+    }
+    Ok(())
+}
+
+fn check_blake3_tiers() -> Result<(), String> {
+    const { assert!(TIER_UPDATE_LENS[0] == blake3::CHUNK_LEN && TIER_UPDATE_LENS[1] == 9 * blake3::CHUNK_LEN) };
+    assert!(BLAKE3_KEYED.iter().any(|row| row.0 == 102400));
+    assert!(Isa::available().contains(&Isa::Portable));
+    for (len_bytes, expected) in BLAKE3_KEYED {
+        let bytes = input(len_bytes);
+        for &isa in Isa::available() {
+            let label = format!("blake3 keyed len {len_bytes} on tier {}", isa.name());
+            expect(&label, &blake3::keyed_hash_with_isa(isa, &KEY, &bytes), expected)?;
+            for update_len in TIER_UPDATE_LENS {
+                let (head, tail) = bytes.split_at(update_len.min(len_bytes));
+                let mut halves = blake3::Hasher::new_keyed(&KEY);
+                halves.update_with_isa(isa, head).update_with_isa(isa, tail);
+                expect(&format!("{label} split at {update_len}"), &halves.finalize(), expected)?;
+                let mut pieces = blake3::Hasher::new_keyed(&KEY);
+                bytes.chunks(update_len).for_each(|piece| _ = pieces.update_with_isa(isa, piece));
+                expect(&format!("{label} in updates of {update_len} bytes"), &pieces.finalize(), expected)?;
+            }
         }
     }
     Ok(())

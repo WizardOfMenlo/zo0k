@@ -1,7 +1,8 @@
 use super::lane128::{
     Acc128, KernelHooks, Lane128, Mul128, butterfly_step_v, radix8_8lanes_compact, radix8_8lanes_partial,
-    radix8_8lanes_twiddles, radix8_8lanes_zero_prefix, reduce_lm, square_128, transpose_butterfly_step_v,
-    transpose_radix8_8lanes_compact, transpose_radix8_8lanes_twiddles,
+    radix8_8lanes_twiddles, radix8_8lanes_zero_prefix, reduce_lm, square_128, strided_rows, strided_rows_mut,
+    transpose_butterfly_step_v, transpose_radix8_8lanes_compact, transpose_radix8_8lanes_twiddles,
+    wide_butterfly, wide_radix8_twiddles, wide_radix8_zero_prefix,
 };
 use crate::field::{Field, Gf2_128};
 use std::mem::MaybeUninit;
@@ -514,6 +515,8 @@ pub(crate) unsafe fn butterfly_slice<L: Lane128>(low: &mut [Gf2_128], high: &mut
             return;
         }
         let p = Mul128::<L>::new(twiddle);
+        let done = wide_butterfly::<L, false>(low.as_mut_ptr().cast(), high.as_mut_ptr().cast(), len, p);
+        let (low, high) = (&mut low[done..], &mut high[done..]);
         let (lc, lr) = low.as_chunks_mut::<4>();
         let (hc, hr) = high.as_chunks_mut::<4>();
         for (lo, hi) in lc.iter_mut().zip(hc) {
@@ -677,6 +680,9 @@ pub(crate) unsafe fn radix8_steps<L: Lane128, const TRANSPOSE: bool>(
     steps: &[[(u128, u128); 16]; 3],
 ) {
     unsafe {
+        if !TRANSPOSE && L::radix8_steps_wide(values, base4, base2, base1, steps) {
+            return;
+        }
         let p2 = Mul128::<L>::from_pair(steps[0][0].0, steps[0][0].1);
         let p4 = Mul128::<L>::from_pair(steps[1][0].0, steps[1][0].1);
         let mut m4 = Mul128::<L>::new(base4);
@@ -727,7 +733,10 @@ pub(crate) unsafe fn radix8_stride8<L: Lane128, const TRANSPOSE: bool>(
         assert!(remainder.is_empty());
         assert!((1..=65536).contains(&n));
         for (i, chunk) in chunks.iter_mut().enumerate() {
-            for off in 0..8 {
+            let rows = strided_rows_mut(chunk.as_mut_ptr().cast(), 8, 8);
+            let done =
+                wide_radix8_twiddles::<L, TRANSPOSE>(rows.map(<*mut u128>::cast_const), rows, 8, m4, m2, m1);
+            for off in done..8 {
                 let mut v: [L::V; 8] = std::array::from_fn(|k| L::load(chunk[k * 8 + off].0));
                 if TRANSPOSE {
                     transpose_radix8_8lanes_twiddles(&mut v, m4, m2, m1);
@@ -770,12 +779,22 @@ pub(crate) unsafe fn butterfly_radix8_octants<L: Lane128>(
         let m1_0 = Mul128::<L>::new(w1[0]);
         let p2 = Mul128::<L>::new(p2_w);
         let p4 = Mul128::<L>::new(p4_w);
+        let rows: [*mut u128; 8] = std::array::from_fn(|k| octants[k].as_mut_ptr().cast());
         if w4 == 0 && w2[0] == 0 && w1[0] == 0 {
             let m2_1 = m2_0.xor(p2);
             let m1_1 = m1_0.xor(p2);
             let m1_2 = m1_0.xor(p4);
             let m1_3 = m1_1.xor(p4);
-            for i in 0..e {
+            let done = wide_radix8_zero_prefix::<L>(
+                rows.map(<*mut u128>::cast_const),
+                rows,
+                e,
+                m2_1,
+                m1_1,
+                m1_2,
+                m1_3,
+            );
+            for i in done..e {
                 let mut v: [L::V; 8] = std::array::from_fn(|k| L::load(octants[k][i].0));
                 radix8_8lanes_zero_prefix(&mut v, m2_1, m1_1, m1_2, m1_3);
                 for k in 1..8 {
@@ -783,7 +802,12 @@ pub(crate) unsafe fn butterfly_radix8_octants<L: Lane128>(
                 }
             }
         } else {
-            for i in 0..e {
+            let m2 = [m2_0, m2_0.xor(p2)];
+            let m1_1 = m1_0.xor(p2);
+            let m1 = [m1_0, m1_1, m1_0.xor(p4), m1_1.xor(p4)];
+            let done =
+                wide_radix8_twiddles::<L, false>(rows.map(<*mut u128>::cast_const), rows, e, m4, m2, m1);
+            for i in done..e {
                 let mut v: [L::V; 8] = std::array::from_fn(|k| L::load(octants[k][i].0));
                 radix8_8lanes_compact(&mut v, m4, m2_0, m1_0, p2, p4);
                 for k in 0..8 {
@@ -919,7 +943,9 @@ pub(crate) unsafe fn copy_radix8_pure_8_body<L: Lane128>(
         let len = end - start;
         let sp: [*const Gf2_128; 8] = std::array::from_fn(|k| novel_low[k].as_ptr().add(start));
         let dp: [*mut Gf2_128; 8] = std::array::from_fn(|k| dst[k].as_mut_ptr().add(start).cast());
-        for i in 0..len {
+        let (src_rows, dst_rows) = (sp.map(<*const Gf2_128>::cast), dp.map(<*mut Gf2_128>::cast));
+        let done = wide_radix8_twiddles::<L, false>(src_rows, dst_rows, len, m4, m2, m1);
+        for i in done..len {
             let mut v: [L::V; 8] = std::array::from_fn(|k| L::load((*sp[k].add(i)).0));
             radix8_8lanes_twiddles(&mut v, m4, m2, m1);
             for (k, &val) in v.iter().enumerate() {
@@ -971,7 +997,10 @@ pub(crate) unsafe fn copy_radix8_strided_8_zero_body<L: Lane128>(
         let m1_3 = m1_1.xor(p4);
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr().cast::<Gf2_128>();
-        for i in 0..len {
+        let (src_rows, dst_rows) =
+            (strided_rows(sp.cast(), src_stride, len), strided_rows_mut(dp.cast(), dst_stride, len));
+        let done = wide_radix8_zero_prefix::<L>(src_rows, dst_rows, len, m2_1, m1_1, m1_2, m1_3);
+        for i in done..len {
             let mut v: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).0));
             radix8_8lanes_zero_prefix(&mut v, m2_1, m1_1, m1_2, m1_3);
             for (k, &val) in v.iter().enumerate() {
@@ -999,7 +1028,10 @@ pub(crate) unsafe fn copy_radix8_strided_8_nonzero_body<L: Lane128>(
         let m1 = [m1_0, m1_1, m1_0.xor(p4), m1_1.xor(p4)];
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr().cast::<Gf2_128>();
-        for i in 0..len {
+        let (src_rows, dst_rows) =
+            (strided_rows(sp.cast(), src_stride, len), strided_rows_mut(dp.cast(), dst_stride, len));
+        let done = wide_radix8_twiddles::<L, false>(src_rows, dst_rows, len, m4, m2, m1);
+        for i in done..len {
             let mut v: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).0));
             radix8_8lanes_twiddles(&mut v, m4, m2, m1);
             for (k, &val) in v.iter().enumerate() {
@@ -1027,7 +1059,9 @@ pub(crate) unsafe fn copy_radix8_from_strided_zero_body<L: Lane128>(
         let m1_3 = m1_1.xor(p4);
         let sp = src.as_ptr();
         let dp: [*mut Gf2_128; 8] = std::array::from_fn(|k| dst[k].as_mut_ptr().cast());
-        for i in 0..len {
+        let (src_rows, dst_rows) = (strided_rows(sp.cast(), src_stride, len), dp.map(<*mut Gf2_128>::cast));
+        let done = wide_radix8_zero_prefix::<L>(src_rows, dst_rows, len, m2_1, m1_1, m1_2, m1_3);
+        for i in done..len {
             let mut v: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).0));
             radix8_8lanes_zero_prefix(&mut v, m2_1, m1_1, m1_2, m1_3);
             for (k, &val) in v.iter().enumerate() {
@@ -1054,7 +1088,9 @@ pub(crate) unsafe fn copy_radix8_from_strided_nonzero_body<L: Lane128>(
         let m1 = [m1_0, m1_1, m1_0.xor(p4), m1_1.xor(p4)];
         let sp = src.as_ptr();
         let dp: [*mut Gf2_128; 8] = std::array::from_fn(|k| dst[k].as_mut_ptr().cast());
-        for i in 0..len {
+        let (src_rows, dst_rows) = (strided_rows(sp.cast(), src_stride, len), dp.map(<*mut Gf2_128>::cast));
+        let done = wide_radix8_twiddles::<L, false>(src_rows, dst_rows, len, m4, m2, m1);
+        for i in done..len {
             let mut v: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).0));
             radix8_8lanes_twiddles(&mut v, m4, m2, m1);
             for (k, &val) in v.iter().enumerate() {
@@ -1082,7 +1118,10 @@ pub(crate) unsafe fn copy_radix8_to_strided_zero_body<L: Lane128>(
         let m1_3 = m1_1.xor(p4);
         let sp: [*const Gf2_128; 8] = std::array::from_fn(|k| src[k].as_ptr());
         let dp = dst.as_mut_ptr().cast::<Gf2_128>();
-        for i in 0..len {
+        let (src_rows, dst_rows) =
+            (sp.map(<*const Gf2_128>::cast), strided_rows_mut(dp.cast(), dst_stride, len));
+        let done = wide_radix8_zero_prefix::<L>(src_rows, dst_rows, len, m2_1, m1_1, m1_2, m1_3);
+        for i in done..len {
             let mut v: [L::V; 8] = std::array::from_fn(|k| L::load((*sp[k].add(i)).0));
             radix8_8lanes_zero_prefix(&mut v, m2_1, m1_1, m1_2, m1_3);
             for (k, &val) in v.iter().enumerate() {
@@ -1109,7 +1148,10 @@ pub(crate) unsafe fn copy_radix8_to_strided_nonzero_body<L: Lane128>(
         let m1 = [m1_0, m1_1, m1_0.xor(p4), m1_1.xor(p4)];
         let sp: [*const Gf2_128; 8] = std::array::from_fn(|k| src[k].as_ptr());
         let dp = dst.as_mut_ptr().cast::<Gf2_128>();
-        for i in 0..len {
+        let (src_rows, dst_rows) =
+            (sp.map(<*const Gf2_128>::cast), strided_rows_mut(dp.cast(), dst_stride, len));
+        let done = wide_radix8_twiddles::<L, false>(src_rows, dst_rows, len, m4, m2, m1);
+        for i in done..len {
             let mut v: [L::V; 8] = std::array::from_fn(|k| L::load((*sp[k].add(i)).0));
             radix8_8lanes_twiddles(&mut v, m4, m2, m1);
             for (k, &val) in v.iter().enumerate() {
@@ -1380,6 +1422,8 @@ pub(crate) unsafe fn transpose_butterfly_slice<L: Lane128>(
             return;
         }
         let p = Mul128::<L>::new(twiddle);
+        let done = wide_butterfly::<L, true>(low.as_mut_ptr().cast(), high.as_mut_ptr().cast(), len, p);
+        let (low, high) = (&mut low[done..], &mut high[done..]);
         let (lc, lr) = low.as_chunks_mut::<4>();
         let (hc, hr) = high.as_chunks_mut::<4>();
         for (lo, hi) in lc.iter_mut().zip(hc) {

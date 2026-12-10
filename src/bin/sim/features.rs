@@ -9,6 +9,11 @@ const ATTRIBUTE: &str = "target_feature(";
 const ENABLE: &str = "target_feature(enable = \"";
 const DETECTED: &str = "_feature_detected!(\"";
 const KERNELS: &str = "define_gf2_isa_kernels!(";
+const BLAKE3_DISPATCH: &str = "blake3/x86_64.rs";
+const BLAKE3_WIDE: &str = "blake3/wide.rs";
+const WIDTHS: &str = "const fn widths(isa: Isa) -> &'static [Width] {";
+const WIDTH_DISPATCH: &str = "macro_rules! dispatch_width {";
+const WIDTH: &str = "Width::";
 const WIDE_HASH_FEATURE: &str = "avx512f";
 const WIDE_HASH_LANES: usize = 16;
 const NARROW_HASH_LANES: usize = 8;
@@ -178,6 +183,39 @@ fn kernel_lanes(region: &str) -> Vec<&str> {
     lanes
 }
 
+fn width_modules(isa: Isa, text: &str) -> Result<Vec<String>, String> {
+    let name = isa.name();
+    let table = between(text, WIDTHS, "\n}\n").ok_or("the scan lost the widths of the BLAKE3 kernels")?;
+    let dispatch = between(text, WIDTH_DISPATCH, "\n}\n").ok_or("the scan lost dispatch_width!")?;
+    let variant = format!("{isa:?}");
+    let lists: Vec<&str> = arms(table, "Isa")
+        .into_iter()
+        .filter(|(variants, _)| variants.contains(&variant.as_str()))
+        .map(|(_, body)| body)
+        .collect();
+    ensure(lists.len() == 1, || format!("{name}: {} arms give it BLAKE3 kernels", lists.len()))?;
+    let widths = arms(dispatch, "Width");
+    let mut modules = Vec::new();
+    for (at, _) in lists[0].match_indices(WIDTH) {
+        let tail = &lists[0][at + WIDTH.len()..];
+        let width = &tail[..tail.len() - tail.trim_start_matches(is_word).len()];
+        let bodies: Vec<&str> =
+            widths.iter().filter(|(variants, _)| variants.contains(&width)).map(|(_, body)| *body).collect();
+        ensure(bodies.len() == 1, || {
+            format!("{name}: dispatch_width! has {} arms for {width}", bodies.len())
+        })?;
+        let (head, _) = bodies[0].split_once("::$fn_name").ok_or_else(|| {
+            format!("{name}: the arm of dispatch_width! for {width} calls no kernel module")
+        })?;
+        modules.push(head[head.trim_end_matches(is_word).len()..].to_string());
+    }
+    assert!(modules.len() == lists[0].matches(WIDTH).count());
+    ensure(modules.iter().all(|module| !module.is_empty()), || {
+        format!("{name}: an arm of dispatch_width! names no kernel module")
+    })?;
+    Ok(modules)
+}
+
 fn scans_read_examples() -> Result<(), String> {
     let example = "match self { Self::A => true, #[cfg(x)] Self::B | Self::C => { is_a_feature_detected!(\"q\") \
                    && other!(\"p\") } (Self::D, _) => false, _ => false }";
@@ -203,6 +241,17 @@ fn scans_read_examples() -> Result<(), String> {
     })?;
     let kernels = "define_gf2_isa_kernels!(A, #[x]);\ndefine_gf2_isa_kernels!(\n    B,\n    #[y]\n);";
     ensure(kernel_lanes(kernels) == ["A", "B"], || "the scan misreads the lane of a kernel module".into())?;
+    let table =
+        " match isa { Isa::SsePclmul | Isa::Avx2Pclmul => &[Width::B, Width::A], Isa::Portable => &[] }";
+    let dispatch = " ($w:expr, $fn_name:ident) => { match $w { Width::A => unsafe { a::$fn_name() }, \
+                    Width::B => unsafe { b::$fn_name() } } };";
+    let widths = format!("{WIDTHS}{table}\n}}\n{WIDTH_DISPATCH}{dispatch}\n}}\n");
+    ensure(
+        width_modules(Isa::Avx2Pclmul, &widths).as_deref() == Ok(&["b".to_string(), "a".to_string()][..])
+            && width_modules(Isa::Portable, &widths).as_deref() == Ok(&[][..])
+            && width_modules(Isa::Neon, &widths).is_err(),
+        || "the scan misreads the widths of a tier".into(),
+    )?;
     let modules = "submod b {\n    x\n}\npub(crate) mod b {\n    y\n}\n";
     ensure(module_body(modules, "b") == Some("\n    y") && module_body(modules, "a").is_none(), || {
         "the scan misreads a module".into()
@@ -353,6 +402,33 @@ fn dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> Result<(
     })
 }
 
+fn blake3_dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> Result<(), String> {
+    let name = isa.name();
+    for file_name in [BLAKE3_DISPATCH, BLAKE3_WIDE] {
+        let enabled_here = enabled(file_name, source(sources, file_name)?)?;
+        ensure(enabled_here.is_empty(), || {
+            format!("{file_name} enables {enabled_here:?}: only a width module enables features")
+        })?;
+    }
+    let directory = BLAKE3_DISPATCH.strip_suffix(".rs").ok_or("the BLAKE3 dispatch is not a Rust file")?;
+    let modules = width_modules(isa, source(sources, BLAKE3_DISPATCH)?)?;
+    assert!(modules.len() <= Isa::ALL.len());
+    for module in &modules {
+        let file_name = format!("{directory}/{module}.rs");
+        let enabled_here = enabled(&file_name, source(sources, &file_name)?)?;
+        ensure(!enabled_here.is_empty(), || format!("{file_name} enables no target feature"))?;
+        let extra: Vec<&str> =
+            enabled_here.into_iter().filter(|feature| !features.contains(feature)).collect();
+        ensure(extra.is_empty(), || {
+            format!(
+                "{name} runs the BLAKE3 kernels of x86_64::{module}, which enable {extra:?}: \
+                 the tier detects {features:?}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
 fn hash_lanes_match(isa: Isa, features: &[&str]) -> Result<(), String> {
     let wanted = if features.contains(&WIDE_HASH_FEATURE) { WIDE_HASH_LANES } else { NARROW_HASH_LANES };
     assert!(wanted.is_power_of_two() && wanted <= Isa::HASH_LANES_MAX);
@@ -389,6 +465,7 @@ pub fn tier_features_are_detected() -> Result<(), String> {
     for (isa, features) in TIER_FEATURES {
         detection_matches(isa, features, &sources)?;
         dispatch_matches(isa, features, &sources)?;
+        blake3_dispatch_matches(isa, features, &sources)?;
         hash_lanes_match(isa, features)?;
     }
     kernels_stay_inside_architectures(&sources)

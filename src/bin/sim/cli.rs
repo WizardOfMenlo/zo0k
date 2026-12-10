@@ -129,19 +129,6 @@ pub fn bench_and_verify() -> Result<(), String> {
         fs::write(&proof_file, altered).map_err(|e| e.to_string())?;
         fails(&["verify", out])?;
     }
-    bench_flags()
-}
-
-fn bench_flags() -> Result<(), String> {
-    let checks: [crate::OneOff; 4] = [
-        ("cli_seed_flag", seed_flag),
-        ("cli_profile_flag", profile_flag),
-        ("cli_bench_repeat_times", repeat_times),
-        ("cli_threads_warning", threads_warning),
-    ];
-    for (name, check) in checks {
-        check().map_err(|detail| format!("{name}: {detail}"))?;
-    }
     Ok(())
 }
 

@@ -20,8 +20,15 @@ zero knowledge. The simulator exists to catch exactly that.
      module that matches the area. A deterministic check goes in
      `one_off_checks()` in `main.rs`.
    - A bug found by any means → first reproduce it as a failing seed or check.
-     Append the seed to `sim/seeds.txt` as `0x<seed> <check> (<cause>)`, fix the
-     bug, and keep the seed forever. A bug must never be able to come back.
+     Append the seed to `sim/seeds.txt` as
+     `0x<seed> <check> [isa=NAME] (<cause>)`, fix the bug, and keep the seed
+     forever. A bug must never be able to come back. A seed found under
+     `--isa NAME` carries `isa=NAME` right after the name of the check, and the
+     gate replays it on that tier where the machine has it.
+   - The draws of an existing per-seed module are append-only: a new per-seed
+     check goes at the end of its module's scenario or gets a new stream in
+     `run_scenario`. Otherwise every seed of the corpus stops reproducing its
+     bug.
    - Prove that a new check works: break the code it guards on purpose, confirm
      `sim` fails, then restore the code.
 4. **Zero dependencies.** `[dependencies]` stays empty: std only. If a
@@ -57,11 +64,19 @@ zero knowledge. The simulator exists to catch exactly that.
 | Simulator gate | `cargo build --release --bins && target/release/sim` |
 | Reproduce one seed | `cargo run --release --bin sim -- --seed 0x…` |
 | Hunt for bugs with fresh seeds | `target/release/sim --hunt --seconds 600` |
+| Seeds on one tier | `target/release/sim --isa NAME --fresh 200` |
+| Reproduce one seed on a tier | `cargo run --release --bin sim -- --seed 0x… --isa NAME` |
+| Hunt on one tier | `target/release/sim --hunt --seconds 600 --isa NAME` |
 | Remove comments automatically | `cargo run --release --bin lint -- --fix` |
 
 `sim` starts the `zo0k` binary for its CLI checks, so build it with
-`--bins`. The gate takes about 35 s. `./check.sh` also runs:
+`--bins`. The gate takes about 40 s. With `--isa` the gate runs the corpus and
+fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
+`./check.sh` also runs:
 
+- on an x86-64 host, `sim --isa NAME --fresh 200` for `x86_64-sse-pclmul`,
+  `x86_64-avx2-pclmul` and `x86_64-avx2-vpclmul`, so the protocol checks also
+  run on the tiers below the detected one;
 - the simulator again over the portable field arithmetic, which uses no
   carry-less multiplication;
 - the MSRV check, `cargo +1.90`: the script reads the version from
@@ -80,6 +95,10 @@ zero knowledge. The simulator exists to catch exactly that.
   proofs of work and Merkle commitments. Do not change the proof format or
   the transcript order unless you mean to. If you do, mirror the change in `src/bin/sim/composed.rs` (an independent
   composed prover). The sim reports when the two are out of step.
+  `protocol_recorded_proofs` pins the BLAKE3 digests of twelve fixed-seed
+  proofs. A deliberate change of the proof format updates `RECORDED_PROOFS` in
+  `src/bin/sim/fixed_protocol.rs` only after every gate machine prints the
+  same list.
 - **Known-answer vectors are the only guard against a wrong but
   self-consistent hash.** Never weaken or regenerate `src/bin/sim/vectors.rs`
   from the code under test.
@@ -104,6 +123,35 @@ zero knowledge. The simulator exists to catch exactly that.
   sources: `Isa::is_supported` tests exactly those features, and the kernels
   that `dispatch_gf2!` gives the tier enable no others. A new tier needs a
   row there.
+  Every size- or shape-dependent path of a kernel lies inside a per-seed range
+  of `src/bin/sim/isa.rs`. A kernel that changes path at a length, a lane
+  count, a chunk count or a nonce boundary is not done until a draw of that
+  module crosses the boundary on every tier. The references of that module are
+  the portable tier (`kernels::hash::<H>(Isa::Portable, ..)`) and scalar field
+  arithmetic, never the default path of the library.
+  `src/bin/sim/vectors.rs` checks every hasher row on every tier and as every
+  batch width up to 37, and the official keyed BLAKE3 vectors on every tier,
+  whole and in updates of 1024 and 9216 bytes. It also holds proofs of work
+  that every tier must find and must not pass: a kernel that filters on fewer
+  bits than it is asked for is caught only there, so their bit counts (33 for
+  BLAKE3) must stay above the filter width. The per-seed check finds proofs of
+  work of at most 12 bits, so the difficulties the protocol uses are found
+  only in the ladders of that file: one nonce of exactly b bits for every b
+  from 13 to 32, for BLAKE3 below and above 2^32 and for Keccak-256. A
+  kernel's filter mask is tested there at every difficulty and in every mask
+  byte, not only above the filter width: a ladder row is never removed, and
+  the ladder starts where the per-seed range ends. On x86 the Keccak-256
+  sponge of a single input is the portable one on every tier, and that sponge
+  is also the reference of the isa module, so a path of it is guarded by known
+  answers alone: `HASHER_KECCAK256` keeps a row for each padding path (the
+  first payload and a later block, with the two padding bits in one byte and
+  with a padding block of its own).
+  `src/bin/sim/guard.rs` runs every slice kernel on every tier with its slices
+  against unmapped pages; a new kernel entry point is not done until that
+  module calls it, and a new size threshold not until a length above it is in
+  that module. On Linux a kernel that writes out of bounds can abort the gate
+  before that check: `target/release/sim --guard kernels` prints the label of
+  the call.
 - **Bulk work runs on the protocol's `Cpu`.** A `Protocol` carries a `Cpu`
   (`src/backend.rs`): an ISA tier and a cache profile. A function that runs a
   bulk kernel takes `cpu: &Cpu` and calls `arch::kernels` with `cpu.isa()` and

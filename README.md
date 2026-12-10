@@ -25,6 +25,7 @@ cargo build --release --bins && target/release/sim    # the deterministic simula
 cargo run --release -- bench --num-variables 20        # standard parameters
 cargo run --release -- bench --paper polylog-20        # a row of the paper's tables
 cargo run --release -- bench --paper polylog-20 --no-zk # non-ZK baseline comparison
+cargo run --release -- bench --paper polylog-20 --seed 0x1 # the same proof on every run and machine (not zero-knowledge)
 cargo run --release -- bench --num-variables 20 --field gf2_128
 cargo run --release -- bench --paper polylog-20 --gpu   # PoW and Merkle trees on the GPU (macOS)
 cargo run --release -- analyze --paper polylog-20      # layout, errors, sizes
@@ -34,9 +35,19 @@ cargo run --release --example evaluation               # a short program on the 
 
 `bench` commits to a table of `2^n` field elements, proves an evaluation,
 verifies the proof, and reports median times and sizes. With `--out DIR` it
-saves the statement and the proof, which `zo0k verify DIR` checks. Every
+saves the statement and the proof, which `zo0k verify DIR` checks. With
+`--seed S` (a 64-bit number, at most 20 decimal digits or `0x` and at most 16
+hexadecimal digits) the prover draws its randomness from that seed, so every
+repeat, every run and every machine produces the same proof. Such a proof is
+not zero-knowledge: the run says so on stderr, reports the seed as
+`prover_seed`, and `--out` also writes `prover_seed.txt`. `--profile NAME`
+runs the bulk kernels with another cache profile (`apple-silicon`,
+`arm64-generic`, `x86_64`) and the report names it as `profile`. Next to the
+median times the report lists the time of every repeat in
+`commit_seconds_each`, `prove_seconds_each` and `verify_seconds_each`. Every
 command takes `--field gf2_256|gf2_128` and `--hash blake3|keccak256`, and
-`--threads N` limits the worker threads. Pass `--serial-verifier` to
+`--threads N` limits the worker threads; zo0k warns on stderr when N exceeds
+the CPUs available to the process. Pass `--serial-verifier` to
 `bench`, `verify`, `r1cs-bench`, or `r1cs-verify` to run verification on the
 calling thread, without changing SIMD, prover threading, or the proof format.
 For example, `zo0k --threads 8 bench --paper polylog-20 --serial-verifier`

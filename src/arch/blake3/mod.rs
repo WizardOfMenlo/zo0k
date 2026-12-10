@@ -2,6 +2,8 @@
 pub(crate) mod aarch64;
 pub(crate) mod portable;
 #[cfg(target_arch = "x86_64")]
+pub(crate) mod wide;
+#[cfg(target_arch = "x86_64")]
 pub(crate) mod x86_64;
 
 use crate::arch::Isa;

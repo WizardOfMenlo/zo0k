@@ -32,6 +32,13 @@ case "$machine" in
   x86_64) portable_flags="-C target-cpu=x86-64" ;;
   *) echo "unsupported architecture $machine" >&2; exit 1 ;;
 esac
+if [ "$machine" = x86_64 ]; then
+  for isa in x86_64-sse-pclmul x86_64-avx2-pclmul x86_64-avx2-vpclmul; do
+    step "sim: tier $isa"
+    target/release/sim --isa "$isa" --fresh 200
+  done
+fi
+
 step "sim: portable arithmetic"
 RUSTFLAGS="$portable_flags" CARGO_TARGET_DIR=target/portable cargo build --release --locked --bins
 target/portable/release/sim --fresh 200
