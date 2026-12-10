@@ -74,8 +74,8 @@ fn karatsuba_64(low: u64, high: u64, cross: u64) -> u128 {
 }
 
 #[inline(never)]
-fn product_256(a: v128, b: v128) -> (u128, u128) {
-    let (x, y) = (karatsuba_operands(a), karatsuba_operands(b));
+fn product_256(a: u128, b: u128) -> (u128, u128) {
+    let (x, y) = (karatsuba_operands(to_v(a)), karatsuba_operands(to_v(b)));
     let limbs_low = clmul_32_pair::<false>(x[0], y[0]);
     let limbs_high = clmul_32_pair::<true>(x[0], y[0]);
     let halves_low = clmul_32_pair::<false>(x[1], y[1]);
@@ -206,7 +206,7 @@ impl Lane128 for WasmSimd128Lane {
     }
     #[inline(always)]
     unsafe fn full_product(a: v128, b: v128) -> (v128, v128) {
-        let (low, high) = product_256(a, b);
+        let (low, high) = product_256(to_u(a), to_u(b));
         (to_v(low), to_v(high))
     }
 }
