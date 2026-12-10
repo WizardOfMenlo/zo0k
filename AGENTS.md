@@ -35,17 +35,19 @@ zero knowledge. The simulator exists to catch exactly that.
    primitive is missing, write it here, verify it against an independent
    reference (published vectors, a differential run against the reference
    implementation in a throwaway harness), and record known answers in
-   `src/bin/sim/vectors.rs`. Two places reach past std, without a crate and
-   with nothing more linked at build time. The GPU backend calls the operating
+   `src/bin/sim/vectors.rs`. Three places reach past std, without a crate and
+   with nothing more linked at build time. `entropy` declares `getentropy` of
+   the C library that std links (`ProcessPrng` on Windows) and seeds the
+   prover's randomness from it. The GPU backend calls the operating
    system's own frameworks (Metal on macOS) and the OpenCL library of the
    NVIDIA driver (Linux on x86-64) through `dlopen`, and nothing is loaded
-   until a `Gpu` is asked for. `pages` declares `madvise` of the C library
-   that std links and asks Linux for huge pages for buffers of at least
+   until a `Gpu` is asked for. `pages` declares `madvise` of the same C
+   library and asks Linux for huge pages for buffers of at least
    `HUGE_ADVISE_BYTES_MIN` bytes: a hint that cannot change a proof byte. No
    run of the protocol can see it, so `src/bin/sim/pages.rs` reads
    `/proc/self/smaps` to require that the advice lands on the 2 MiB-aligned
-   interior of a buffer, and reads the sources to pin the allocations that
-   ask for it.
+   interior of a buffer, pins the two sizes, and reads every source file to
+   pin the allocations that ask for it.
 5. **TigerStyle.**
    - Assert preconditions, postconditions and invariants, at least two per
      non-trivial function.
@@ -128,8 +130,8 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
   executes AVX2 code although it does not report AVX2. So
   `src/bin/sim/features.rs` holds the features of every tier and reads the
   sources: `Isa::is_supported` tests exactly those features, and the kernels
-  that `dispatch_gf2!` gives the tier enable no others. A new tier needs a
-  row there.
+  that `dispatch_gf2!`, the BLAKE3 widths and the Keccak tier predicates give
+  the tier enable no others. A new tier needs a row there.
   Every size- or shape-dependent path of a kernel lies inside a per-seed range
   of `src/bin/sim/isa.rs`. A kernel that changes path at a length, a lane
   count, a chunk count or a nonce boundary is not done until a draw of that

@@ -1,11 +1,16 @@
 use crate::report::ensure;
 use std::fs;
-use zo0k::pages::{HUGE_ADVISE_BYTES_MIN, HUGE_PAGE_BYTES, advise_huge, vec_with_capacity};
+use zo0k::pages::{self, advise_huge, vec_with_capacity};
 
 const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-const MODULES_MIN: usize = 20;
-const ADVISED_CALL: &str = "pages::vec_with_capacity(";
+const SOURCE_DIRS_MAX: usize = 64;
+const SOURCE_FILES_MIN: usize = 64;
+const SIM_DIR: &str = "bin/sim";
+const LIBRARY_MODULE: &str = "pages.rs";
+const ADVISED_NAMES: [&str; 2] = ["vec_with_capacity", "advise_huge"];
 const ADVISED_SITES: [(&str, usize); 2] = [("bin/zo0k/bench.rs", 1), ("reed_solomon.rs", 3)];
+const HUGE_PAGE_BYTES: usize = 2 << 20;
+const HUGE_ADVISE_BYTES_MIN: usize = 8 << 20;
 const BUFFER_BYTES: usize = 16 << 20;
 const SMALL_LENS_BYTES: [usize; 5] = [0, 1, 4096, HUGE_PAGE_BYTES, HUGE_ADVISE_BYTES_MIN - 1];
 const CAPACITIES: [usize; 4] = [0, 1, 4097, HUGE_ADVISE_BYTES_MIN / size_of::<u64>()];
@@ -65,6 +70,16 @@ fn huge_within(ranges: &[Range], region: Range) -> Vec<Range> {
     merged
 }
 
+fn sizes_are_pinned() -> Result<(), String> {
+    let (page_bytes, advise_bytes_min) = (pages::HUGE_PAGE_BYTES, pages::HUGE_ADVISE_BYTES_MIN);
+    ensure(page_bytes == HUGE_PAGE_BYTES, || {
+        format!("the library takes a huge page of {page_bytes} bytes, not of {HUGE_PAGE_BYTES}")
+    })?;
+    ensure(advise_bytes_min == HUGE_ADVISE_BYTES_MIN, || {
+        format!("the library advises buffers from {advise_bytes_min} bytes, not from {HUGE_ADVISE_BYTES_MIN}")
+    })
+}
+
 fn scan_reads_smaps() -> Result<(), String> {
     let ranges = huge_ranges(SMAPS_EXAMPLE);
     ensure(ranges == SMAPS_EXAMPLE_HUGE, || format!("the scan reads {ranges:x?} from the example"))?;
@@ -109,32 +124,47 @@ fn vectors_have_capacity() -> Result<(), String> {
     Ok(())
 }
 
-fn module_names() -> Result<Vec<String>, String> {
-    let entries = fs::read_dir(SOURCE_DIR).map_err(|e| format!("{SOURCE_DIR}: {e}"))?;
-    let mut names: Vec<String> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".rs"))
-        .collect();
+fn source_names() -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    let mut pending = vec![String::new()];
+    for _ in 0..SOURCE_DIRS_MAX {
+        let Some(relative) = pending.pop() else { break };
+        let directory = format!("{SOURCE_DIR}/{relative}");
+        let entries = fs::read_dir(&directory).map_err(|e| format!("{directory}: {e}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{directory}: {e}"))?;
+            let name = format!("{relative}{}", entry.file_name().to_string_lossy());
+            let is_dir = entry.path().is_dir();
+            if is_dir && name != SIM_DIR {
+                pending.push(format!("{name}/"));
+            } else if !is_dir && name.ends_with(".rs") && name != LIBRARY_MODULE {
+                names.push(name);
+            }
+        }
+    }
+    ensure(pending.is_empty(), || format!("more than {SOURCE_DIRS_MAX} directories under {SOURCE_DIR}"))?;
+    ensure(names.len() >= SOURCE_FILES_MIN, || format!("the sources moved: {} found", names.len()))?;
     names.sort();
-    ensure(names.len() >= MODULES_MIN, || format!("the library modules moved: {} found", names.len()))?;
-    let nested = ADVISED_SITES.iter().map(|&(name, _)| name).filter(|name| name.contains('/'));
-    names.extend(nested.map(str::to_string));
     let missing: Vec<&str> =
         ADVISED_SITES.iter().map(|&(name, _)| name).filter(|name| !names.iter().any(|n| n == name)).collect();
     ensure(missing.is_empty(), || format!("the advised modules moved: {missing:?} missing"))?;
     Ok(names)
 }
 
+fn advised_calls(source: &str) -> usize {
+    ADVISED_NAMES.iter().map(|name| source.matches(name).count()).sum()
+}
+
 fn large_buffers_are_advised() -> Result<(), String> {
-    let example = "let a = Vec::with_capacity(n); let b: Vec<F> = pages::vec_with_capacity(n);";
-    ensure(example.matches(ADVISED_CALL).count() == 1, || "the scan misreads a call".into())?;
-    for name in module_names()? {
+    let example = "let a = Vec::with_capacity(n); let b = pages::vec_with_capacity::<F>(n); \
+                   let c: Vec<F> = vec_with_capacity(n); advise_huge(ptr, len_bytes);";
+    ensure(advised_calls(example) == 3, || "the scan misreads a call".into())?;
+    for name in source_names()? {
         let source =
             fs::read_to_string(format!("{SOURCE_DIR}/{name}")).map_err(|e| format!("{name}: {e}"))?;
         let expected =
             ADVISED_SITES.iter().find(|(pinned, _)| *pinned == name).map_or(0, |&(_, count)| count);
-        let found = source.matches(ADVISED_CALL).count();
+        let found = advised_calls(&source);
         ensure(found == expected, || {
             format!("{name} asks for huge pages at {found} allocations, not at {expected}")
         })?;
@@ -257,10 +287,13 @@ mod observed {
     fn buffer_advice(kernel: Kernel, offset_bytes: usize, len_bytes: usize) -> Result<(), String> {
         assert!(offset_bytes + len_bytes <= REGION_BYTES && len_bytes <= BUFFER_BYTES);
         let region = Region::map(REGION_BYTES)?;
-        let start = region.range().0 + offset_bytes;
-        assert!(start + len_bytes <= region.range().1);
+        let (base, end) = region.range();
+        let boundary = interior(base, REGION_BYTES).0;
+        let start = boundary + offset_bytes;
+        assert!(boundary.is_multiple_of(HUGE_PAGE_BYTES) && boundary - base < HUGE_PAGE_BYTES);
+        assert!(start + len_bytes <= end);
         let large = len_bytes >= HUGE_ADVISE_BYTES_MIN;
-        let advised = advise_huge(region.at(offset_bytes), len_bytes);
+        let advised = advise_huge(region.at(start - base), len_bytes);
         let show = || format!("{len_bytes} bytes at {start:#x}");
         ensure(advised == (large && kernel != Kernel::Refuses), || {
             format!("advise_huge returns {advised} for {}, the kernel {kernel:?}", show())
@@ -311,6 +344,7 @@ mod observed {
 }
 
 pub fn huge_pages_advised() -> Result<(), String> {
+    sizes_are_pinned()?;
     scan_reads_smaps()?;
     small_and_unmapped_refused()?;
     vectors_have_capacity()?;
