@@ -227,10 +227,11 @@ const POW_BLAKE3: [(u64, u64, u32); 5] = [
     (0x243f_6a8e_365d_eace, 0x8000_0000, 34),
 ];
 
-const POW_KECCAK256: [(u64, u64, u32); 3] = [
+const POW_KECCAK256: [(u64, u64, u32); 4] = [
     (0x243f_6a88_85a3_08d3, 0x0287_c8d0, 29),
     (0x243f_6a88_85dd_9e25, 0x1_0000_0015, 28),
     (0x243f_6a88_85a3_08d3, 0xfedc_ba98_8404_c2d0, 28),
+    (0x243f_6a88_9eed_659c, 0x1_0000_0000, 28),
 ];
 
 const POW_BLAKE3_LADDER_LOW: [(u64, u64, u32); POW_LADDER_ROWS] = [

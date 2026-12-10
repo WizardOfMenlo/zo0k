@@ -15,6 +15,12 @@ const BLAKE3_WIDE: &str = "blake3/wide.rs";
 const WIDTHS: &str = "const fn widths(isa: Isa) -> &'static [Width] {";
 const WIDTH_DISPATCH: &str = "macro_rules! dispatch_width {";
 const WIDTH: &str = "Width::";
+const KECCAK_DISPATCH: &str = "keccak/x86_64.rs";
+const KECCAK_WIDE: &str = "keccak/wide.rs";
+const KECCAK_INSTANCES: [(&str, &str); 2] = [("runs_eight_ways", "avx512"), ("runs_four_ways", "avx2")];
+const AVAILABLE: &str = "fn is_available() -> bool {";
+const STATEMENT_IF: &str = "\n    if ";
+const STATEMENT_END: &str = "\n    }\n";
 const WIDE_HASH_FEATURE: &str = "avx512f";
 const WIDE_HASH_LANES: usize = 16;
 const NARROW_HASH_LANES: usize = 8;
@@ -228,6 +234,77 @@ fn width_modules(isa: Isa, text: &str) -> Result<Vec<String>, String> {
         format!("{name}: an arm of dispatch_width! names no kernel module")
     })?;
     Ok(modules)
+}
+
+fn predicate_holds(isa: Isa, text: &str, predicate: &str) -> Result<bool, String> {
+    assert!(!predicate.is_empty() && predicate.chars().all(is_word));
+    let name = isa.name();
+    let header = format!("fn {predicate}(isa: Isa) -> bool {{");
+    let region = between(text, &header, "\n}\n").ok_or_else(|| format!("the scan lost {predicate}"))?;
+    let variant = format!("{isa:?}");
+    let bodies: Vec<&str> = arms(region, "Isa")
+        .into_iter()
+        .filter(|(variants, _)| variants.contains(&variant.as_str()))
+        .map(|(_, body)| body)
+        .collect();
+    ensure(bodies.len() == 1, || format!("{name}: {predicate} has {} arms for it", bodies.len()))?;
+    let body = bodies[0].trim_start();
+    let (value, rest) = body.split_at(body.len() - body.trim_start_matches(is_word).len());
+    assert!(value.chars().all(is_word) && value.len() + rest.len() == body.len());
+    match (value, rest.starts_with(',')) {
+        ("true", true) => Ok(true),
+        ("false", true) => Ok(false),
+        _ => Err(format!("{name}: the scan cannot read its arm of {predicate}")),
+    }
+}
+
+fn calls_are_guarded(text: &str, predicate: &str, module: &str) -> Result<(), String> {
+    assert!(!predicate.is_empty() && predicate.chars().all(is_word));
+    assert!(!module.is_empty() && module.chars().all(is_word));
+    let path = format!("{module}::");
+    let guard = format!("{STATEMENT_IF}{predicate}(isa) {{\n");
+    let mut calls = 0;
+    for (at, _) in text.match_indices(&path) {
+        let tail = &text[at + path.len()..];
+        let item = &tail[..tail.len() - tail.trim_start_matches(is_word).len()];
+        if text[..at].ends_with(is_word) || !tail[item.len()..].starts_with('(') {
+            continue;
+        }
+        calls += 1;
+        let guarded = text[..at]
+            .rfind(STATEMENT_IF)
+            .is_some_and(|from| text[from..].starts_with(&guard) && !text[from..at].contains(STATEMENT_END));
+        ensure(guarded, || format!("a call of {module}::{item} is not inside a block of {predicate}"))?;
+    }
+    assert!(calls <= text.matches(&path).count());
+    ensure(calls >= 1, || format!("no kernel of {module} is called"))
+}
+
+fn keccak_scans_read_examples() -> Result<(), String> {
+    let predicate = "fn runs(isa: Isa) -> bool {\n    match isa {\n        Isa::Avx2Pclmul => true,\n        \
+                     Isa::SsePclmul | Isa::Portable => false,\n        Isa::Neon => cfg!(x),\n    }\n}\n";
+    ensure(
+        predicate_holds(Isa::Avx2Pclmul, predicate, "runs") == Ok(true)
+            && predicate_holds(Isa::SsePclmul, predicate, "runs") == Ok(false)
+            && predicate_holds(Isa::Portable, predicate, "runs") == Ok(false)
+            && predicate_holds(Isa::Neon, predicate, "runs").is_err()
+            && predicate_holds(Isa::NeonAes, predicate, "runs").is_err()
+            && predicate_holds(Isa::Avx2Pclmul, predicate, "walks").is_err(),
+        || "the scan misreads a tier predicate".into(),
+    )?;
+    let inside = "\n    if runs(isa) {\n        let n = wide::WAYS;\n        if let Some(x) = wide::find(n) {\n            \
+                  return x;\n        }\n    }\n";
+    let after = format!("{inside}    wide::find(0)\n");
+    let before = format!("\n    wide::find(0);{inside}");
+    ensure(
+        calls_are_guarded(inside, "runs", "wide").is_ok()
+            && calls_are_guarded(&after, "runs", "wide").is_err()
+            && calls_are_guarded(&before, "runs", "wide").is_err()
+            && calls_are_guarded(inside, "walks", "wide").is_err()
+            && calls_are_guarded(inside, "runs", "narrow").is_err()
+            && calls_are_guarded(inside, "runs", "ide").is_err(),
+        || "the scan misreads the guard of a kernel call".into(),
+    )
 }
 
 fn scans_read_examples() -> Result<(), String> {
@@ -449,6 +526,65 @@ fn blake3_dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> R
     Ok(())
 }
 
+fn instance_tests_its_features(
+    isa: Isa,
+    file_name: &str,
+    enabled_here: &[&str],
+    text: &str,
+) -> Result<(), String> {
+    let name = isa.name();
+    assert!(!enabled_here.is_empty() && enabled_here.is_sorted());
+    let body = between(text, AVAILABLE, "\n}\n").ok_or_else(|| format!("{file_name} lost is_available"))?;
+    let tested = quoted(body, DETECTED);
+    ensure(!tested.is_empty(), || format!("{name}: is_available of {file_name} tests no feature"))?;
+    let written: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+    ensure(written == conjunction(isa, &tested)?, || {
+        format!("{name}: is_available of {file_name} is not the conjunction of the tests of {tested:?}")
+    })?;
+    let mut sorted = tested.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    ensure(sorted == enabled_here, || {
+        format!(
+            "{name} runs the Keccak kernels of {file_name}: is_available tests {tested:?}, \
+             the kernels enable {enabled_here:?}"
+        )
+    })
+}
+
+fn keccak_dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> Result<(), String> {
+    let name = isa.name();
+    for file_name in [KECCAK_DISPATCH, KECCAK_WIDE] {
+        let enabled_here = enabled(file_name, source(sources, file_name)?)?;
+        ensure(enabled_here.is_empty(), || {
+            format!("{file_name} enables {enabled_here:?}: only a width module enables features")
+        })?;
+    }
+    let directory = KECCAK_DISPATCH.strip_suffix(".rs").ok_or("the Keccak dispatch is not a Rust file")?;
+    let dispatch = source(sources, KECCAK_DISPATCH)?;
+    assert!(!directory.is_empty() && KECCAK_INSTANCES.len() <= Isa::ALL.len());
+    for (predicate, module) in KECCAK_INSTANCES {
+        calls_are_guarded(dispatch, predicate, module).map_err(|e| format!("{KECCAK_DISPATCH}: {e}"))?;
+        if !predicate_holds(isa, dispatch, predicate)? {
+            continue;
+        }
+        let file_name = format!("{directory}/{module}.rs");
+        let text = source(sources, &file_name)?;
+        let enabled_here = enabled(&file_name, text)?;
+        ensure(!enabled_here.is_empty(), || format!("{file_name} enables no target feature"))?;
+        let extra: Vec<&str> =
+            enabled_here.iter().copied().filter(|feature| !features.contains(feature)).collect();
+        ensure(extra.is_empty(), || {
+            format!(
+                "{name} runs the Keccak kernels of x86_64::{module}, which enable {extra:?}: \
+                 the tier detects {features:?}"
+            )
+        })?;
+        instance_tests_its_features(isa, &file_name, &enabled_here, text)?;
+    }
+    Ok(())
+}
+
 fn hash_lanes_match(isa: Isa, features: &[&str]) -> Result<(), String> {
     let wanted = if features.contains(&WIDE_HASH_FEATURE) { WIDE_HASH_LANES } else { NARROW_HASH_LANES };
     assert!(wanted.is_power_of_two() && wanted <= Isa::HASH_LANES_MAX);
@@ -480,12 +616,14 @@ fn kernels_stay_inside_architectures(sources: &[Source]) -> Result<(), String> {
 
 pub fn tier_features_are_detected() -> Result<(), String> {
     scans_read_examples()?;
+    keccak_scans_read_examples()?;
     table_is_nested()?;
     let sources = arch_sources()?;
     for (isa, features) in TIER_FEATURES {
         detection_matches(isa, features, &sources)?;
         dispatch_matches(isa, features, &sources)?;
         blake3_dispatch_matches(isa, features, &sources)?;
+        keccak_dispatch_matches(isa, features, &sources)?;
         hash_lanes_match(isa, features)?;
     }
     kernels_stay_inside_architectures(&sources)
