@@ -1,5 +1,7 @@
-use super::{PowKernel, shaders};
+use super::{Kernel, MERKLE_ROWS_MAX, MERKLE_SKIP_MAX, shaders};
 use crate::error::{Error, Result};
+use crate::hash::Digest;
+use crate::parallel;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::transmute;
 use std::ptr;
@@ -22,14 +24,21 @@ const FRAMEWORKS: [&CStr; 4] = [
 const COMMAND_STATUS_COMPLETED: usize = 4;
 const STRING_ENCODING_UTF8: usize = 4;
 const STORAGE_MODE_SHARED: usize = 0;
+const RESOURCE_USAGE_READ: usize = 1;
 const GROUP_THREADS_MAX: usize = 1024;
 const PARAMS_INDEX: usize = 0;
 const PARAMS_BYTES_MAX: usize = 4096;
 const BEST_INDEX: usize = 1;
+const ROW_ADDRS_INDEX: usize = 1;
+const OUT_DIGESTS_INDEX: usize = 2;
 const BEST_BYTES: usize = 4;
 const THREADS_MAX: usize = 1 << 26;
 const NOT_FOUND: u32 = u32::MAX;
-const PIPELINES: usize = 2;
+const PIPELINES: usize = 5;
+const STAGING_BYTES_MIN: usize = 4 << 20;
+const STAGING_BYTES_MAX: usize = 32 << 20;
+const COPY_PARALLEL_BYTES_MIN: usize = 256 << 10;
+const MERKLE_PARAMS_BYTES: usize = 96;
 
 unsafe extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
@@ -187,11 +196,48 @@ struct Pipeline {
     group_threads: usize,
 }
 
+struct SharedBuffer {
+    buffer: Owned,
+    contents: *mut u8,
+    cap_bytes: usize,
+    gpu_addr: u64,
+}
+
+struct MerkleSlot {
+    staging: Option<SharedBuffer>,
+    out: Option<SharedBuffer>,
+}
+
+struct Workspace {
+    slots: [MerkleSlot; 2],
+}
+
+struct InFlight {
+    command: Owned,
+    slot: usize,
+    done: usize,
+    blocks: usize,
+    completed: bool,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if !self.completed {
+            unsafe { msg!(self.command.runtime, (), self.command.object, c"waitUntilCompleted") }
+        }
+    }
+}
+
+struct RowSources<'a>(&'a [(*const u8, usize)]);
+
+unsafe impl Sync for RowSources<'_> {}
+
 pub(super) struct Device {
     runtime: &'static Runtime,
     name: String,
+    has_gpu_address: bool,
     pipelines: [OnceLock<Compiled>; PIPELINES],
-    dispatch: Mutex<()>,
+    dispatch: Mutex<Workspace>,
     dispatches: AtomicU64,
     best_contents: *mut u32,
     best: Owned,
@@ -201,6 +247,92 @@ pub(super) struct Device {
 
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
+
+fn ensure_buffer<'a>(
+    runtime: &'static Runtime,
+    device: Id,
+    slot: &'a mut Option<SharedBuffer>,
+    need_bytes: usize,
+    need_addr: bool,
+) -> Result<&'a SharedBuffer> {
+    assert!(need_bytes > 0);
+    if slot.as_ref().is_none_or(|buf| buf.cap_bytes < need_bytes) {
+        let cap_bytes = need_bytes.next_power_of_two().max(4096);
+        let raw = unsafe {
+            msg!(
+                runtime,
+                Id,
+                device,
+                c"newBufferWithLength:options:",
+                cap_bytes => usize,
+                STORAGE_MODE_SHARED => usize,
+            )
+        };
+        let buffer = runtime.owned(raw).ok_or_else(|| Error::Device("metal gave no shared buffer".into()))?;
+        let contents = unsafe { msg!(runtime, *mut c_void, buffer.object, c"contents") }.cast::<u8>();
+        if contents.is_null() {
+            return Err(Error::Device("metal gave a null buffer mapping".into()));
+        }
+        let gpu_addr =
+            if need_addr { unsafe { msg!(runtime, u64, buffer.object, c"gpuAddress") } } else { 0 };
+        *slot = Some(SharedBuffer { buffer, contents, cap_bytes, gpu_addr });
+    }
+    let buf = slot.as_ref().expect("buffer allocated");
+    assert!(buf.cap_bytes >= need_bytes && !buf.contents.is_null());
+    Ok(buf)
+}
+
+fn patch_merkle_params(
+    template: &[u8; MERKLE_PARAMS_BYTES],
+    start_col: u64,
+    num_blocks: u32,
+) -> [u8; MERKLE_PARAMS_BYTES] {
+    assert!(num_blocks >= 1);
+    let mut params = *template;
+    params[64..72].copy_from_slice(&start_col.to_le_bytes());
+    params[80..84].copy_from_slice(&num_blocks.to_le_bytes());
+    params
+}
+
+fn stage_rows(
+    rows: &[(*const u8, usize)],
+    src_off: usize,
+    chunk_row_bytes: usize,
+    staging_ptr: *mut u8,
+    staging_addr: u64,
+    row_addrs: &mut [u64],
+) {
+    assert!(!rows.is_empty() && rows.len() == row_addrs.len());
+    assert!(chunk_row_bytes > 0 && !staging_ptr.is_null());
+    let total_bytes = rows.len() * chunk_row_bytes;
+    let dst_all = unsafe { std::slice::from_raw_parts_mut(staging_ptr, total_bytes) };
+    let sources = RowSources(rows);
+    let sources_ref = &sources;
+    parallel::for_each_piece_mut(dst_all, COPY_PARALLEL_BYTES_MIN, |byte_start, dst| {
+        let row_list = sources_ref.0;
+        let mut pos = byte_start;
+        let mut written = 0usize;
+        for _ in 0..=row_list.len() {
+            if written >= dst.len() {
+                break;
+            }
+            let row = pos / chunk_row_bytes;
+            let row_off = pos % chunk_row_bytes;
+            let take = (chunk_row_bytes - row_off).min(dst.len() - written);
+            let (row_ptr, row_len_bytes) = row_list[row];
+            assert!(src_off + row_off + take <= row_len_bytes);
+            unsafe {
+                ptr::copy_nonoverlapping(row_ptr.add(src_off + row_off), dst.as_mut_ptr().add(written), take);
+            }
+            pos += take;
+            written += take;
+        }
+        assert_eq!(written, dst.len());
+    });
+    for (r, addr) in row_addrs.iter_mut().enumerate() {
+        *addr = staging_addr + (r * chunk_row_bytes) as u64;
+    }
+}
 
 impl Device {
     pub(super) fn detect() -> Option<Self> {
@@ -224,12 +356,18 @@ impl Device {
         if best_contents.is_null() || !best_contents.is_aligned() {
             return None;
         }
+        let has_gpu_address = unsafe {
+            let sel = (runtime.selector)(c"gpuAddress".as_ptr());
+            msg!(runtime, u8, best.object, c"respondsToSelector:", sel => Sel) != 0
+        };
         let name = unsafe { text(runtime, msg!(runtime, Id, device.object, c"name")) };
+        let empty_slot = || MerkleSlot { staging: None, out: None };
         Some(Self {
             runtime,
             name,
+            has_gpu_address,
             pipelines: [const { OnceLock::new() }; PIPELINES],
-            dispatch: Mutex::new(()),
+            dispatch: Mutex::new(Workspace { slots: [empty_slot(), empty_slot()] }),
             dispatches: AtomicU64::new(0),
             best_contents,
             best,
@@ -246,7 +384,11 @@ impl Device {
         self.dispatches.load(Ordering::Relaxed)
     }
 
-    fn library(&self, kernel: PowKernel) -> std::result::Result<Owned, String> {
+    pub(super) fn supports_merkle(&self) -> bool {
+        self.has_gpu_address
+    }
+
+    fn library(&self, kernel: Kernel) -> std::result::Result<Owned, String> {
         let runtime = self.runtime;
         let source = shaders::source(kernel);
         assert!(!source.is_empty());
@@ -269,7 +411,7 @@ impl Device {
         })
     }
 
-    fn compile(&self, kernel: PowKernel) -> Compiled {
+    fn compile(&self, kernel: Kernel) -> Compiled {
         let runtime = self.runtime;
         let _pool = runtime.pool();
         let function_name = shaders::function(kernel);
@@ -305,11 +447,9 @@ impl Device {
         Ok(Pipeline { state, group_threads })
     }
 
-    fn pipeline(&self, kernel: PowKernel) -> Result<&Pipeline> {
-        let slot = match kernel {
-            PowKernel::Blake3 => 0,
-            PowKernel::Keccak256 => 1,
-        };
+    fn pipeline(&self, kernel: Kernel) -> Result<&Pipeline> {
+        let slot = kernel.slot();
+        assert!(slot < PIPELINES);
         match self.pipelines[slot].get_or_init(|| self.compile(kernel)) {
             Ok(pipeline) => {
                 assert!((1..=GROUP_THREADS_MAX).contains(&pipeline.group_threads));
@@ -320,7 +460,7 @@ impl Device {
         }
     }
 
-    pub(super) fn search(&self, kernel: PowKernel, params: &[u8], threads: usize) -> Result<Option<u32>> {
+    pub(super) fn search(&self, kernel: Kernel, params: &[u8], threads: usize) -> Result<Option<u32>> {
         assert!(!params.is_empty() && params.len() <= PARAMS_BYTES_MAX);
         assert!((1..=THREADS_MAX).contains(&threads));
         let runtime = self.runtime;
@@ -379,5 +519,186 @@ impl Device {
         let best = unsafe { self.best_contents.read_volatile() };
         self.dispatches.fetch_add(1, Ordering::Relaxed);
         Ok((best != NOT_FOUND).then_some(best))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_merkle(
+        &self,
+        pipeline: &Pipeline,
+        params: &[u8; MERKLE_PARAMS_BYTES],
+        row_addrs: &[u64],
+        staging_obj: Id,
+        out_buf: &SharedBuffer,
+        slot: usize,
+        done: usize,
+        blocks: usize,
+        block_size: usize,
+    ) -> Result<InFlight> {
+        assert!(!row_addrs.is_empty() && row_addrs.len() <= MERKLE_ROWS_MAX);
+        assert!(blocks >= 1 && block_size.is_power_of_two() && block_size <= 32);
+        let runtime = self.runtime;
+        let max_tg = (pipeline.group_threads.min(shaders::MERKLE_GROUP_THREADS) / block_size) * block_size;
+        if max_tg < block_size {
+            return Err(Error::Device("the metal merkle pipeline threadgroup is too small".into()));
+        }
+        let total_threads = blocks * block_size;
+        let group_threads = total_threads.min(max_tg);
+        let groups = MtlSize { width: total_threads.div_ceil(group_threads), height: 1, depth: 1 };
+        let group = MtlSize { width: group_threads, height: 1, depth: 1 };
+        let _pool = runtime.pool();
+        let command_raw = unsafe { msg!(runtime, Id, self.queue.object, c"commandBuffer") };
+        if command_raw.is_null() {
+            return Err(Error::Device("metal gave no command buffer".into()));
+        }
+        let command = runtime
+            .owned(unsafe { msg!(runtime, Id, command_raw, c"retain") })
+            .ok_or_else(|| Error::Device("metal failed to retain command buffer".into()))?;
+        let encoder = unsafe { msg!(runtime, Id, command.object, c"computeCommandEncoder") };
+        if encoder.is_null() {
+            return Err(Error::Device("metal gave no compute command encoder".into()));
+        }
+        let addrs_bytes = size_of_val(row_addrs);
+        assert!(addrs_bytes <= PARAMS_BYTES_MAX);
+        unsafe {
+            msg!(runtime, (), encoder, c"setComputePipelineState:", pipeline.state.object => Id);
+            msg!(runtime, (), encoder, c"setBytes:length:atIndex:", params.as_ptr().cast::<c_void>() => *const c_void, params.len() => usize, PARAMS_INDEX => usize);
+            msg!(runtime, (), encoder, c"setBytes:length:atIndex:", row_addrs.as_ptr().cast::<c_void>() => *const c_void, addrs_bytes => usize, ROW_ADDRS_INDEX => usize);
+            msg!(runtime, (), encoder, c"setBuffer:offset:atIndex:", out_buf.buffer.object => Id, 0usize => usize, OUT_DIGESTS_INDEX => usize);
+            msg!(runtime, (), encoder, c"useResource:usage:", staging_obj => Id, RESOURCE_USAGE_READ => usize);
+            msg!(runtime, (), encoder, c"dispatchThreadgroups:threadsPerThreadgroup:", groups => MtlSize, group => MtlSize);
+            msg!(runtime, (), encoder, c"endEncoding");
+            msg!(runtime, (), command.object, c"commit");
+        }
+        Ok(InFlight { command, slot, done, blocks, completed: false })
+    }
+
+    fn finish_merkle(&self, mut inflight: InFlight, workspace: &Workspace, out: &mut [Digest]) -> Result<()> {
+        assert!(inflight.slot < workspace.slots.len());
+        assert!(inflight.done + inflight.blocks <= out.len());
+        let runtime = self.runtime;
+        let _pool = runtime.pool();
+        let status = unsafe {
+            msg!(runtime, (), inflight.command.object, c"waitUntilCompleted");
+            msg!(runtime, usize, inflight.command.object, c"status")
+        };
+        inflight.completed = true;
+        if status != COMMAND_STATUS_COMPLETED {
+            let reason = unsafe { describe(runtime, msg!(runtime, Id, inflight.command.object, c"error")) };
+            return Err(Error::Device(format!(
+                "the metal merkle command ended with status {status}: {reason}"
+            )));
+        }
+        let out_buf =
+            workspace.slots[inflight.slot].out.as_ref().expect("in-flight slot has an output buffer");
+        let out_bytes = inflight.blocks * size_of::<Digest>();
+        assert!(out_bytes <= out_buf.cap_bytes);
+        unsafe {
+            ptr::copy_nonoverlapping(
+                out_buf.contents,
+                out[inflight.done..].as_mut_ptr().cast::<u8>(),
+                out_bytes,
+            );
+        }
+        self.dispatches.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_and_submit_chunk(
+        &self,
+        pipeline: &Pipeline,
+        slot: &mut MerkleSlot,
+        slot_idx: usize,
+        params_template: &[u8; MERKLE_PARAMS_BYTES],
+        rows: &[(*const u8, usize)],
+        row_addrs: &mut [u64],
+        start: usize,
+        done: usize,
+        chunk_blocks: usize,
+        block_size: usize,
+        elem_bytes: usize,
+    ) -> Result<InFlight> {
+        assert!(chunk_blocks >= 1 && rows.len() == row_addrs.len());
+        assert!(slot_idx < 2 && block_size.is_power_of_two());
+        let chunk_row_bytes = chunk_blocks * block_size * elem_bytes;
+        let staging_bytes = rows.len() * chunk_row_bytes;
+        let out_bytes = chunk_blocks * size_of::<Digest>();
+        let col_start = start + done * block_size;
+        let (staging_ptr, staging_addr, staging_obj) = {
+            let s = ensure_buffer(self.runtime, self.device.object, &mut slot.staging, staging_bytes, true)?;
+            (s.contents, s.gpu_addr, s.buffer.object)
+        };
+        stage_rows(rows, col_start * elem_bytes, chunk_row_bytes, staging_ptr, staging_addr, row_addrs);
+        let out_buf = ensure_buffer(self.runtime, self.device.object, &mut slot.out, out_bytes, false)?;
+        let params = patch_merkle_params(params_template, col_start as u64, chunk_blocks as u32);
+        self.submit_merkle(
+            pipeline,
+            &params,
+            row_addrs,
+            staging_obj,
+            out_buf,
+            slot_idx,
+            done,
+            chunk_blocks,
+            block_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn merkle_blocks(
+        &self,
+        kernel: Kernel,
+        params_template: &[u8; MERKLE_PARAMS_BYTES],
+        rows: &[(*const u8, usize)],
+        start: usize,
+        elem_bytes: usize,
+        skip_levels: usize,
+        out: &mut [Digest],
+    ) -> Result<()> {
+        assert!(!rows.is_empty() && rows.len() <= MERKLE_ROWS_MAX);
+        assert!(skip_levels <= MERKLE_SKIP_MAX && (elem_bytes == 16 || elem_bytes == 32));
+        if !self.has_gpu_address {
+            return Err(Error::Device("metal gpuAddress is not supported on this system".into()));
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        let block_size = 1usize << skip_levels;
+        let pipeline = self.pipeline(kernel)?;
+        let mut workspace = self.dispatch.lock().unwrap_or_else(PoisonError::into_inner);
+        let total_bytes = out.len().saturating_mul(block_size).saturating_mul(rows.len() * elem_bytes);
+        let chunk_budget = (total_bytes / 4).clamp(STAGING_BYTES_MIN, STAGING_BYTES_MAX);
+        let cols_per_chunk = (chunk_budget / (rows.len() * elem_bytes)).max(block_size);
+        let blocks_per_chunk = (cols_per_chunk / block_size).max(1);
+        let steps = out.len().div_ceil(blocks_per_chunk);
+        let mut row_addrs = vec![0u64; rows.len()];
+        let mut inflight: Option<InFlight> = None;
+        let mut done = 0usize;
+        for step in 0..steps {
+            let slot_idx = step & 1;
+            let chunk_blocks = (out.len() - done).min(blocks_per_chunk);
+            let next = self.stage_and_submit_chunk(
+                pipeline,
+                &mut workspace.slots[slot_idx],
+                slot_idx,
+                params_template,
+                rows,
+                &mut row_addrs,
+                start,
+                done,
+                chunk_blocks,
+                block_size,
+                elem_bytes,
+            )?;
+            if let Some(prev) = inflight.replace(next) {
+                self.finish_merkle(prev, &workspace, out)?;
+            }
+            done += chunk_blocks;
+        }
+        assert_eq!(done, out.len());
+        if let Some(last) = inflight {
+            self.finish_merkle(last, &workspace, out)?;
+        }
+        Ok(())
     }
 }

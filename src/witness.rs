@@ -1,6 +1,7 @@
 use crate::arch::kernels;
 use crate::backend::Cpu;
 use crate::field::Field;
+use crate::gpu::Gpu;
 use crate::hash::Hasher;
 use crate::mask::Mask;
 use crate::oracle::Oracle;
@@ -156,6 +157,7 @@ impl<F: RsField> Witness<F> {
 
     pub(crate) fn commit<H: Hasher>(
         cpu: &Cpu,
+        gpu: Option<&Gpu>,
         stage: &Stage,
         message: Message<F>,
         is_last: bool,
@@ -165,6 +167,6 @@ impl<F: RsField> Witness<F> {
         let base_case_mask = has_mask.then(|| Row::sample(stage, rng));
         let rows = message.encode(cpu, stage, base_case_mask.as_ref());
         assert_eq!(rows.len(), stage.rows() + usize::from(has_mask));
-        Self { oracle: Oracle::commit::<H>(cpu, rows), message, base_case_mask }
+        Self { oracle: Oracle::commit_with_gpu::<H>(cpu, gpu, rows), message, base_case_mask }
     }
 }

@@ -6,6 +6,7 @@ use crate::claim::{
 };
 use crate::error::Result;
 use crate::field::Field;
+use crate::gpu::Gpu;
 use crate::hash::{Digest, Hasher};
 use crate::oracle::{Opening, Oracle};
 use crate::parameters::{MASK_LEN, Stage};
@@ -83,6 +84,7 @@ fn merged_queries<'a, F: Field>(
 impl CodeSwitch<'_> {
     pub(crate) fn commit_and_open<F: RsField, H: Hasher>(
         &self,
+        gpu: Option<&Gpu>,
         transcript: &mut ProverTranscript<H>,
         row: Row<F>,
         oracle: &Oracle<F>,
@@ -109,7 +111,7 @@ impl CodeSwitch<'_> {
             (Vec::new(), 0)
         };
         let message = Message::new(self.next, row.main, next_aux, rng);
-        let witness = Witness::commit::<H>(cpu, self.next, message, self.next_is_last, rng);
+        let witness = Witness::commit::<H>(cpu, gpu, self.next, message, self.next_is_last, rng);
         transcript.send_digest(&witness.oracle.root());
 
         transcript.prove_work(cpu, self.ood_pow_bits);
@@ -147,7 +149,7 @@ impl CodeSwitch<'_> {
         fold_challenges: &[F],
         rng: &mut Rng,
     ) -> (ProverClaim<F>, Witness<F>) {
-        let (opened, witness) = self.commit_and_open(transcript, row, oracle, rng);
+        let (opened, witness) = self.commit_and_open(None, transcript, row, oracle, rng);
         let next =
             self.next_claim(claim, &opened.challenges, opened.ood_answer, &opened.opening, fold_challenges);
         (next, witness)

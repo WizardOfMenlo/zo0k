@@ -2,6 +2,7 @@ use crate::arch::{Isa, kernels};
 use crate::backend::Cpu;
 use crate::error::{Error, Result};
 use crate::field::Field;
+use crate::gpu::Gpu;
 use crate::hash::{Digest, Domain, Hasher};
 use crate::merkle::{self, MerkleTree};
 use crate::parallel;
@@ -18,10 +19,14 @@ pub struct Oracle<F> {
 
 impl<F: Field> Oracle<F> {
     pub fn commit<H: Hasher>(cpu: &Cpu, rows: Vec<Vec<F>>) -> Self {
+        Self::commit_with_gpu::<H>(cpu, None, rows)
+    }
+
+    pub(crate) fn commit_with_gpu<H: Hasher>(cpu: &Cpu, gpu: Option<&Gpu>, rows: Vec<Vec<F>>) -> Self {
         assert!(!rows.is_empty());
         let len = rows[0].len();
         assert!(rows.iter().all(|row| row.len() == len));
-        let tree = MerkleTree::from_rows::<H, F>(cpu, &rows);
+        let tree = MerkleTree::from_rows_with_gpu::<H, F>(cpu, gpu, &rows);
         Self { tree, rows }
     }
 

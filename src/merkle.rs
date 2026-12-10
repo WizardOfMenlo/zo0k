@@ -2,6 +2,7 @@ use crate::arch::{CacheProfile, Isa, kernels};
 use crate::backend::Cpu;
 use crate::error::{Error, Result};
 use crate::field::Field;
+use crate::gpu::{Gpu, MERKLE_GPU_BYTES_MIN, MERKLE_ROWS_MAX, MERKLE_SKIP_MAX};
 use crate::hash::{Digest, Domain, Hasher};
 use crate::parallel;
 use std::ptr;
@@ -279,6 +280,62 @@ pub struct MerkleTree {
     skip_levels: usize,
 }
 
+fn partial_block_root<H: Hasher, F: Field>(
+    cpu: &Cpu,
+    rows: &[Vec<F>],
+    start: usize,
+    count: usize,
+    skip_levels: usize,
+) -> Digest {
+    assert!(count >= 1 && skip_levels <= MERKLE_SKIP_MAX && count < (1usize << skip_levels));
+    let mut scratch = Vec::new();
+    let mut cur = vec![[0u8; 32]; count];
+    kernels::hash_rows::<H, F>(cpu.isa(), cpu.profile(), rows, start, &mut scratch, &mut cur);
+    for _ in 0..skip_levels {
+        let next_len = cur.len().div_ceil(2);
+        let mut next = vec![[0u8; 32]; next_len];
+        kernels::hash_nodes::<H>(cpu.isa(), &cur, &mut next);
+        cur = next;
+    }
+    assert_eq!(cur.len(), 1);
+    cur[0]
+}
+
+fn try_from_rows_gpu<H: Hasher, F: Field>(
+    cpu: &Cpu,
+    gpu: &Gpu,
+    rows: &[Vec<F>],
+    len: usize,
+    leaf_len_bytes: usize,
+    skip_levels: usize,
+) -> Option<MerkleTree> {
+    if !Gpu::has_merkle_kernel::<H, F>()
+        || !gpu.supports_merkle()
+        || rows.len() > MERKLE_ROWS_MAX
+        || skip_levels > MERKLE_SKIP_MAX
+        || len.saturating_mul(leaf_len_bytes) < MERKLE_GPU_BYTES_MIN
+    {
+        return None;
+    }
+    let block_size = 1usize << skip_levels;
+    let full_blocks = len / block_size;
+    if full_blocks == 0 {
+        return None;
+    }
+    let total_blocks = len.div_ceil(block_size);
+    let mut level0 = vec![[0u8; 32]; total_blocks];
+    gpu.hash_merkle_blocks::<H, F>(rows, 0, skip_levels, &mut level0[..full_blocks]).ok()?;
+    if full_blocks < total_blocks {
+        let tail_start = full_blocks * block_size;
+        level0[full_blocks] =
+            partial_block_root::<H, F>(cpu, rows, tail_start, len - tail_start, skip_levels);
+    }
+    let mut levels = vec![level0];
+    finish_levels::<H>(cpu.isa(), &mut levels);
+    assert_eq!(levels[0].len(), total_blocks);
+    Some(MerkleTree { levels, num_leaves: len, skip_levels })
+}
+
 impl MerkleTree {
     pub fn new<H: Hasher>(cpu: &Cpu, leaves: Vec<Digest>) -> Self {
         assert!(!leaves.is_empty());
@@ -289,7 +346,11 @@ impl MerkleTree {
         Self { levels, num_leaves, skip_levels: 0 }
     }
 
-    pub(crate) fn from_rows<H: Hasher, F: Field>(cpu: &Cpu, rows: &[Vec<F>]) -> Self {
+    pub(crate) fn from_rows_with_gpu<H: Hasher, F: Field>(
+        cpu: &Cpu,
+        gpu: Option<&Gpu>,
+        rows: &[Vec<F>],
+    ) -> Self {
         assert!(!rows.is_empty());
         let len = rows[0].len();
         assert!(len > 0);
@@ -303,6 +364,11 @@ impl MerkleTree {
         }
         let leaf_len_bytes = 8 + rows.len() * F::BYTES;
         let skip_levels = choose_skip_levels(len, leaf_len_bytes);
+        if let Some(gpu) = gpu
+            && let Some(tree) = try_from_rows_gpu::<H, F>(cpu, gpu, rows, len, leaf_len_bytes, skip_levels)
+        {
+            return tree;
+        }
         let lens = level_lengths(len, SUBTREE_HEIGHT + 1);
         let mut levels: Vec<Vec<Digest>> =
             lens[skip_levels..].iter().map(|&n| Vec::with_capacity(n)).collect();

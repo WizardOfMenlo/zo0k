@@ -133,7 +133,14 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         }
         let first = &self.layout.stages[0];
         let message = Message::new(first, table, Vec::new(), rng);
-        let witness = Witness::commit::<H>(&self.cpu, first, message, self.layout.stages.len() == 1, rng);
+        let witness = Witness::commit::<H>(
+            &self.cpu,
+            self.gpu.as_ref(),
+            first,
+            message,
+            self.layout.stages.len() == 1,
+            rng,
+        );
         Ok((Commitment(witness.oracle.root()), witness))
     }
 
@@ -246,7 +253,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         };
         let (_, (opened, next_witness)) = parallel::join(
             || drop(spent_main),
-            || switch.commit_and_open(&mut transcript, row, &oracle, rng),
+            || switch.commit_and_open(self.gpu.as_ref(), &mut transcript, row, &oracle, rng),
         );
         let (_, proof) = parallel::join(
             || drop(oracle),
@@ -372,7 +379,8 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         let next_is_last = stage_index + 2 == stages.len();
         let query_pow_bits = parameters.pow_bits;
         let switch = CodeSwitch { cpu, source: stage, next, next_is_last, ood_pow_bits, query_pow_bits };
-        let (opened, next_witness) = switch.commit_and_open(&mut transcript, row, &oracle, rng);
+        let (opened, next_witness) =
+            switch.commit_and_open(self.gpu.as_ref(), &mut transcript, row, &oracle, rng);
         let (_, proof) = parallel::join(
             || drop(oracle),
             || {

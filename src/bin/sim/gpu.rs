@@ -8,7 +8,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use zo0k::arch::kernels;
 use zo0k::gpu::{
-    POW_DISPATCH_NONCES_MAX, POW_DISPATCH_NONCES_MIN, POW_THREAD_NONCES_FROM, pow_dispatch_nonces,
+    MERKLE_GPU_BYTES_MIN, MERKLE_SKIP_MAX, POW_DISPATCH_NONCES_MAX, POW_DISPATCH_NONCES_MIN,
+    POW_THREAD_NONCES_FROM, pow_dispatch_nonces,
 };
 use zo0k::hash::Digest;
 use zo0k::parameters::{Parameters, StageParameters, Variant};
@@ -460,11 +461,149 @@ fn random_search<H: Hasher>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     })
 }
 
+fn cpu_merkle_blocks<H: Hasher, F: Field>(
+    cpu: &Cpu,
+    rows: &[Vec<F>],
+    start: usize,
+    skip_levels: usize,
+    blocks: usize,
+) -> Vec<Digest> {
+    let block_size = 1usize << skip_levels;
+    let count = blocks * block_size;
+    let mut cur = vec![[0u8; 32]; count];
+    let mut scratch = Vec::new();
+    kernels::hash_rows::<H, F>(cpu.isa(), cpu.profile(), rows, start, &mut scratch, &mut cur);
+    for _ in 0..skip_levels {
+        let next_len = cur.len() / 2;
+        let mut next = vec![[0u8; 32]; next_len];
+        kernels::hash_nodes::<H>(cpu.isa(), &cur, &mut next);
+        cur = next;
+    }
+    assert_eq!(cur.len(), blocks);
+    cur
+}
+
+fn merkle_cases_agree<H: Hasher, F: Field>(gpu: &Gpu, prng: &mut Prng) -> Result<(), String> {
+    let cpu = Cpu::detect();
+    let cases = [
+        (1usize, 32usize, 0usize, 0usize),
+        (4, 96, 16, 3),
+        (5, 352, 7, 5),
+        (3, 300, 3, 2),
+        (8, 160, 0, 5),
+        (16, 128, 32, 2),
+        (32, 64, 0, 5),
+        (33, 300, 8, 3),
+        (64, 40, 4, 1),
+        (96, 32, 0, 5),
+    ];
+    for (num_rows, len, start, skip_levels) in cases {
+        let rows: Vec<Vec<F>> = (0..num_rows).map(|_| uniforms(prng, len)).collect();
+        let blocks = (len - start) >> skip_levels;
+        let expected = cpu_merkle_blocks::<H, F>(&cpu, &rows, start, skip_levels, blocks);
+        let mut got = vec![[0u8; 32]; blocks];
+        let before = gpu.dispatches();
+        gpu.hash_merkle_blocks::<H, F>(&rows, start, skip_levels, &mut got)
+            .map_err(|e| format!("{}/{}: {e}", H::NAME, F::NAME))?;
+        ensure(got == expected, || {
+            format!(
+                "{}/{}: merkle mismatch for {num_rows} rows, len {len}, start {start}, skip {skip_levels}",
+                H::NAME,
+                F::NAME
+            )
+        })?;
+        ensure(gpu.dispatches() > before, || format!("{}/{}: merkle did not dispatch", H::NAME, F::NAME))?;
+    }
+    Ok(())
+}
+
+fn merkle_large_commit_agrees<H: Hasher, F: RsField>(gpu: &Gpu, seed: u64) -> Result<(), String> {
+    let tag = format!("merkle-commit/{}/{}", F::NAME, H::NAME);
+    let mut prng = Prng::new(seed);
+    let domain_size = (MERKLE_GPU_BYTES_MIN / (8 * F::BYTES)).next_power_of_two() + 37;
+    let params = parameters::<F>(14, &[(3, domain_size)], 0, Variant::ZeroKnowledge)?;
+    let (table, point): (Vec<F>, Vec<F>) = (uniforms(&mut prng, 1 << 14), uniforms(&mut prng, 14));
+    let on_cpu = Protocol::<F, H>::new(params.clone()).map_err(|e| format!("{tag}: {e}"))?;
+    let on_gpu = Protocol::<F, H>::new(params).map_err(|e| format!("{tag}: {e}"))?.with_gpu(gpu.clone());
+    let expected = prove(&on_cpu, table.clone(), &point, [23; 32]).map_err(|e| format!("{tag}: {e}"))?;
+    let before = gpu.dispatches();
+    let instance = prove(&on_gpu, table, &point, [23; 32]).map_err(|e| format!("{tag}: {e}"))?;
+    let dispatches = gpu.dispatches() - before;
+    ensure(instance.commitment == expected.commitment && instance.proof == expected.proof, || {
+        format!("{tag}: gpu commit gives another commitment or proof")
+    })?;
+    ensure(dispatches >= 2, || format!("{tag}: large commit ran only {dispatches} gpu dispatches"))?;
+    verify(&on_cpu, &instance).map_err(|e| format!("{tag}: {e}"))
+}
+
+pub fn merkle() -> Result<(), String> {
+    let Some(gpu) = device() else {
+        return Ok(());
+    };
+    if !gpu.supports_merkle() {
+        return Ok(());
+    }
+    let mut prng = Prng::new(0x5eed_6720);
+    let empty: Vec<Vec<Gf2_256>> = Vec::new();
+    let sample = vec![uniforms::<Gf2_256>(&mut prng, 32)];
+    let mut one = [[0u8; 32]; 1];
+    let bad = [
+        gpu.hash_merkle_blocks::<CustomHasher, Gf2_256>(&sample, 0, 0, &mut one),
+        gpu.hash_merkle_blocks::<Blake3, Gf2_256>(&empty, 0, 0, &mut one),
+        gpu.hash_merkle_blocks::<Blake3, Gf2_256>(&sample, 0, MERKLE_SKIP_MAX + 1, &mut one),
+        gpu.hash_merkle_blocks::<Keccak256, Gf2_256>(&sample, 32, 0, &mut one),
+    ];
+    for (index, outcome) in bad.into_iter().enumerate() {
+        ensure(matches!(outcome, Err(Error::InvalidInput(_))), || {
+            format!("invalid gpu merkle call {index} gives {outcome:?}")
+        })?;
+    }
+    merkle_cases_agree::<Blake3, Gf2_128>(gpu, &mut prng)?;
+    merkle_cases_agree::<Blake3, Gf2_256>(gpu, &mut prng)?;
+    merkle_cases_agree::<Keccak256, Gf2_128>(gpu, &mut prng)?;
+    merkle_cases_agree::<Keccak256, Gf2_256>(gpu, &mut prng)?;
+    merkle_large_commit_agrees::<Blake3, Gf2_256>(gpu, 0x5eed_6721)?;
+    merkle_large_commit_agrees::<Keccak256, Gf2_128>(gpu, 0x5eed_6722)
+}
+
+fn random_merkle<H: Hasher, F: Field>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
+    let Some(gpu) = device() else {
+        return Ok(());
+    };
+    if !gpu.supports_merkle() {
+        return Ok(());
+    }
+    let num_rows = prng.pick(&[1usize, 2, 4, 8, 16, 33]);
+    let skip_levels = prng.below(MERKLE_SKIP_MAX + 1);
+    let block_size = 1usize << skip_levels;
+    let blocks = prng.range(1, 9);
+    let start = prng.below(16);
+    let len = start + blocks * block_size + prng.below(8);
+    let rows: Vec<Vec<F>> = (0..num_rows).map(|_| uniforms(prng, len)).collect();
+    let expected = cpu_merkle_blocks::<H, F>(cpu, &rows, start, skip_levels, blocks);
+    let mut got = vec![[0u8; 32]; blocks];
+    gpu.hash_merkle_blocks::<H, F>(&rows, start, skip_levels, &mut got)
+        .map_err(|e| format!("{}/{}: {e}", H::NAME, F::NAME))?;
+    ensure(got == expected, || {
+        format!("{}/{}: random gpu merkle mismatch ({num_rows} rows, skip {skip_levels})", H::NAME, F::NAME)
+    })
+}
+
 pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
     let cpu = ctx.cpu;
     if ctx.prng.chance(50) {
-        ctx.check("gpu_proof_of_work_blake3", |prng| random_search::<Blake3>(&cpu, prng))
+        ctx.check("gpu_proof_of_work_blake3", |prng| random_search::<Blake3>(&cpu, prng))?;
     } else {
-        ctx.check("gpu_proof_of_work_keccak256", |prng| random_search::<Keccak256>(&cpu, prng))
+        ctx.check("gpu_proof_of_work_keccak256", |prng| random_search::<Keccak256>(&cpu, prng))?;
+    }
+    match ctx.prng.below(4) {
+        0 => ctx.check("gpu_merkle_blake3_gf2_128", |prng| random_merkle::<Blake3, Gf2_128>(&cpu, prng)),
+        1 => ctx.check("gpu_merkle_blake3_gf2_256", |prng| random_merkle::<Blake3, Gf2_256>(&cpu, prng)),
+        2 => {
+            ctx.check("gpu_merkle_keccak256_gf2_128", |prng| random_merkle::<Keccak256, Gf2_128>(&cpu, prng))
+        }
+        _ => {
+            ctx.check("gpu_merkle_keccak256_gf2_256", |prng| random_merkle::<Keccak256, Gf2_256>(&cpu, prng))
+        }
     }
 }

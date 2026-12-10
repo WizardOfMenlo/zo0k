@@ -122,8 +122,12 @@ const BENCH: &[Spec] = &[
 const CPU: &[Spec] =
     &[Spec::new("isa", "ISA", Kind::Isa, "Instruction-set tier for bulk kernels (default: best supported)")];
 
-const PROVER: &[Spec] =
-    &[Spec::new("gpu", "", Kind::Flag, "Grind the proofs of work on the GPU of this machine")];
+const PROVER: &[Spec] = &[Spec::new(
+    "gpu",
+    "",
+    Kind::Flag,
+    "Accelerate proofs of work and Merkle commitments on the GPU of this machine",
+)];
 
 const VERIFIER: &[Spec] =
     &[Spec::new("serial-verifier", "", Kind::Flag, "Use one thread for verification, keeping SIMD enabled")];

@@ -72,6 +72,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("protocol_proofs_independent_of_cpu", fixed_protocol::cpus_agree),
         ("cpu_default_tier_is_confined", confined::default_tier_is_confined),
         ("gpu_proof_of_work_matches_cpu", gpu::searches),
+        ("gpu_merkle_matches_cpu", gpu::merkle),
         ("gpu_transcripts_match_cpu", gpu::transcripts),
         ("gpu_proofs_match_cpu", gpu::protocols),
         ("cli_binary_is_fresh", cli::binary_is_fresh),
