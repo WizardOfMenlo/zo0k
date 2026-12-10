@@ -9,10 +9,10 @@ const ADVISED_SITES: [(&str, usize); 2] = [("bin/zo0k/bench.rs", 1), ("reed_solo
 const BUFFER_BYTES: usize = 16 << 20;
 const SMALL_LENS_BYTES: [usize; 5] = [0, 1, 4096, HUGE_PAGE_BYTES, HUGE_ADVISE_BYTES_MIN - 1];
 const CAPACITIES: [usize; 4] = [0, 1, 4097, HUGE_ADVISE_BYTES_MIN / size_of::<u64>()];
-const SMAPS_EXAMPLE: &str = "7f0000000000-7f0000200000 rw-p 00000000 00:00 0 \nSize: 2048 kB\nVmFlags: rd wr mr mw \
-    me ac sd \n7f0000200000-7f0001200000 rw-p 00000000 00:00 0 \nRss: 0 kB\nVmFlags: rd wr mr mw me ac sd hg \n\
-    7f0001200000-7f0001400000 rw-p 00000000 00:00 0 [heap]\nVmFlags: rd wr nh \n";
-const SMAPS_EXAMPLE_HUGE: [Range; 1] = [(0x7f00_0020_0000, 0x7f00_0120_0000)];
+const SMAPS_EXAMPLE: &str = "7f000000-7f200000 rw-p 00000000 00:00 0 \nSize: 2048 kB\nVmFlags: rd wr mr mw \
+    me ac sd \n7f200000-80200000 rw-p 00000000 00:00 0 \nRss: 0 kB\nVmFlags: rd wr mr mw me ac sd hg \n\
+    80200000-80400000 rw-p 00000000 00:00 0 [heap]\nVmFlags: rd wr nh \n";
+const SMAPS_EXAMPLE_HUGE: [Range; 1] = [(0x7f20_0000, 0x8020_0000)];
 
 type Range = (usize, usize);
 
