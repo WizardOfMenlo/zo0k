@@ -9,6 +9,7 @@ pub(crate) struct SsePclmulLane;
 impl Lane128 for SsePclmulLane {
     type V = __m128i;
     const HAS_CLMUL: bool = true;
+    type W = Self;
 
     #[inline(always)]
     unsafe fn pack_v(v: __m128i) -> __m128i {
@@ -107,4 +108,11 @@ pub(crate) mod sse {
     use super::SsePclmulLane;
 
     define_gf2_isa_kernels!(SsePclmulLane, #[target_feature(enable = "pclmulqdq")]);
+}
+
+pub(crate) mod avx2 {
+    use super::super::isa_macro::define_gf2_isa_kernels;
+    use super::SsePclmulLane;
+
+    define_gf2_isa_kernels!(SsePclmulLane, #[target_feature(enable = "pclmulqdq,avx2")]);
 }

@@ -2,6 +2,7 @@ use crate::fields::uniforms;
 use crate::isa::on_every_cpu;
 use crate::prng::Prng;
 use crate::report::{Ctx, Failure, ensure};
+use zo0k::arch::{CacheProfile, Isa};
 use zo0k::hash::{DIGEST_BYTES, Domain};
 use zo0k::merkle::{self, MerkleTree};
 use zo0k::oracle::{Opening, Oracle};
@@ -625,7 +626,41 @@ fn per_hash<H: Hasher>(ctx: &mut Ctx) -> Result<(), Failure> {
     Ok(())
 }
 
+pub fn leaf_tiles(prng: &mut Prng) -> Result<(), String> {
+    let lanes_all: Vec<usize> = Isa::ALL.iter().map(|isa| isa.hash_lanes()).collect();
+    let lanes_valid = |&lanes: &usize| lanes.is_power_of_two() && (8..=Isa::HASH_LANES_MAX).contains(&lanes);
+    ensure(lanes_all.iter().all(lanes_valid), || format!("the tiers hash {lanes_all:?} leaves at once"))?;
+    let caps = [1024, 16384, 16512, 32896, 65664, prng.range(1024, 1 << 17)];
+    let cap = prng.pick(&caps);
+    let profile = CacheProfile { merkle_leaf_tile_bytes_max: cap, ..CacheProfile::detect() };
+    ensure(profile.is_valid(), || format!("a leaf tile of {cap} bytes is not a valid profile"))?;
+    let edge = cap / prng.pick(&[4usize, 8, 16]);
+    let leaf_len_bytes = if prng.chance(50) {
+        prng.range(edge.saturating_sub(2).max(8), edge + 2)
+    } else {
+        prng.range(8, cap)
+    };
+    for lanes_max in [4usize, 8, 16] {
+        let lanes = profile.merkle_leaf_tile_len_for(leaf_len_bytes, lanes_max);
+        let fitting = [16usize, 8, 4].into_iter().find(|&l| l <= lanes_max && l * leaf_len_bytes <= cap);
+        ensure(lanes == fitting.unwrap_or(4), || {
+            format!(
+                "{lanes} of at most {lanes_max} leaves of {leaf_len_bytes} bytes in a tile of {cap} bytes"
+            )
+        })?;
+    }
+    let eight = if 8 * leaf_len_bytes <= cap { 8 } else { 4 };
+    ensure(profile.merkle_leaf_tile_len(leaf_len_bytes) == eight, || {
+        format!("the tile of {leaf_len_bytes} byte leaves in {cap} bytes is not {eight} leaves")
+    })
+}
+
 pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.check("hash_functions_differ", hash_functions_differ)?;
-    if ctx.prng.chance(50) { per_hash::<Blake3>(ctx) } else { per_hash::<Keccak256>(ctx) }
+    if ctx.prng.chance(50) {
+        per_hash::<Blake3>(ctx)?
+    } else {
+        per_hash::<Keccak256>(ctx)?
+    }
+    ctx.check("merkle_leaf_tile_lanes", leaf_tiles)
 }

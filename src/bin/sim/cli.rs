@@ -4,7 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::SystemTime;
+use zo0k::arch::CacheProfile;
 use zo0k::arch::Isa;
+use zo0k::{Blake3, Field, Gf2_256, Parameters, Protocol, Rng, Variant};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
@@ -125,6 +127,281 @@ pub fn bench_and_verify() -> Result<(), String> {
     for altered in [flipped, truncated] {
         fs::write(&proof_file, altered).map_err(|e| e.to_string())?;
         fails(&["verify", out])?;
+    }
+    bench_flags()
+}
+
+fn bench_flags() -> Result<(), String> {
+    let checks: [crate::OneOff; 4] = [
+        ("cli_seed_flag", seed_flag),
+        ("cli_profile_flag", profile_flag),
+        ("cli_bench_repeat_times", repeat_times),
+        ("cli_threads_warning", threads_warning),
+    ];
+    for (name, check) in checks {
+        check().map_err(|detail| format!("{name}: {detail}"))?;
+    }
+    Ok(())
+}
+
+const BENCH_SMALL: [&str; 5] = ["bench", "--num-variables", "8", "--security", "30"];
+const BENCH_FIXTURE_SEED: [u8; 32] = [
+    85, 228, 50, 142, 68, 98, 107, 21, 202, 255, 35, 3, 56, 126, 157, 131, 236, 177, 17, 12, 28, 43, 23, 181,
+    178, 135, 143, 164, 242, 170, 236, 79,
+];
+const SEEDED_NOTICE: &str = "the proof is not zero-knowledge";
+const COMMITMENT_BYTES: usize = 32;
+const THREADS_NOTICE: &str = "warning: --threads";
+
+fn rejects(arguments: &[&str]) -> Result<(), String> {
+    let output = fails(arguments)?;
+    let stderr = String::from_utf8_lossy(&output.stderr).replace('\n', " ");
+    ensure(output.status.code() == Some(2) && stderr.starts_with("error: "), || {
+        format!("zo0k {} does not end as a usage error: {:?} {stderr}", arguments.join(" "), output.status)
+    })
+}
+
+struct Saved {
+    report: Json,
+    stderr: String,
+    proof: Vec<u8>,
+    statement: Vec<u8>,
+    seed_file: Option<String>,
+}
+
+fn bench_saved(scratch: &Scratch, name: &str, options: &[&str]) -> Result<Saved, String> {
+    let directory = scratch.0.join(name);
+    let out = directory.to_str().ok_or("non-UTF-8 path")?;
+    let output = succeeds(&[&BENCH_SMALL[..], options, &["--out", out]].concat())?;
+    succeeds(&["verify", out])?;
+    let read = |file: &str| fs::read(directory.join(file)).map_err(|e| format!("{name}/{file}: {e}"));
+    let saved = Saved {
+        report: document(&output)?,
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        proof: read("proof.bin")?,
+        statement: read("statement.json")?,
+        seed_file: fs::read_to_string(directory.join("prover_seed.txt")).ok(),
+    };
+    ensure(saved.proof.len() > 100 && !saved.statement.is_empty(), || {
+        format!("bench {} saves a short proof or statement", options.join(" "))
+    })?;
+    Ok(saved)
+}
+
+fn seeded_reference(seed: u64) -> Result<(String, Vec<u8>), String> {
+    let variant = Variant::ZeroKnowledge;
+    let parameters = Parameters::standard_for(8, 30, variant, Gf2_256::SIZE).map_err(|e| e.to_string())?;
+    let protocol =
+        Protocol::<Gf2_256, Blake3>::with_variant(parameters, variant).map_err(|e| e.to_string())?;
+    let mut fixture = Rng::from_seed(BENCH_FIXTURE_SEED);
+    let table: Vec<Gf2_256> = fixture.fields(1 << 8);
+    let point: Vec<Gf2_256> = fixture.fields(8);
+    let mut seed_bytes = [0; 32];
+    seed_bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    let mut rng = Rng::from_seed(seed_bytes);
+    let (commitment, witness) = protocol.commit(table, &mut rng).map_err(|e| e.to_string())?;
+    let (_, proof) = protocol.prove(&commitment, witness, &point, &mut rng).map_err(|e| e.to_string())?;
+    let commitment_hex: String = commitment.0.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(commitment_hex.len(), 2 * COMMITMENT_BYTES);
+    assert!(!proof.0.is_empty());
+    Ok((commitment_hex, proof.0))
+}
+
+fn seeded_run_is_marked(saved: &Saved, seed: u64) -> Result<(), String> {
+    let text = format!("{seed:#018x}");
+    ensure(saved.report.text(&["prover_seed"])? == text, || {
+        format!("bench --seed {text} reports another prover_seed")
+    })?;
+    ensure(saved.seed_file.as_deref() == Some(format!("{text}\n").as_str()), || {
+        format!("bench --seed {text} --out writes prover_seed.txt as {:?}", saved.seed_file)
+    })?;
+    let notices = saved.stderr.lines().filter(|line| line.contains(SEEDED_NOTICE)).count();
+    ensure(notices == 1, || format!("bench --seed {text} says {notices} times that {SEEDED_NOTICE}"))?;
+    let (commitment, proof) = seeded_reference(seed)?;
+    ensure(saved.proof == proof, || {
+        format!("bench --seed {text} saves another proof than the library proves from that seed")
+    })?;
+    let statement = String::from_utf8_lossy(&saved.statement);
+    ensure(statement.contains(&format!("\"commitment\": \"{commitment}\"")), || {
+        format!("bench --seed {text} saves another commitment than the library commits to from that seed")
+    })
+}
+
+pub fn seed_flag() -> Result<(), String> {
+    let scratch = Scratch::new("seed");
+    fs::create_dir(&scratch.0).map_err(|e| e.to_string())?;
+    let first = bench_saved(&scratch, "first", &["--repeats", "2", "--seed", "0x1"])?;
+    let again = bench_saved(&scratch, "again", &["--repeats", "2", "--seed", "0x1"])?;
+    let decimal = bench_saved(&scratch, "decimal", &["--repeats", "1", "--seed", "1"])?;
+    let other = bench_saved(&scratch, "other", &["--repeats", "2", "--seed", "0x2"])?;
+    let fresh = bench_saved(&scratch, "fresh", &["--repeats", "2"])?;
+    for (run, same) in [("a second run", &again), ("one repeat with the seed in decimal", &decimal)] {
+        ensure(same.proof == first.proof && same.statement == first.statement, || {
+            format!("{run} of bench --seed 0x1 saves another proof or statement")
+        })?;
+    }
+    ensure(other.proof != first.proof, || "bench --seed 0x2 saves the proof of --seed 0x1".into())?;
+    ensure(fresh.proof != first.proof, || "bench without --seed saves the proof of --seed 0x1".into())?;
+    let fresh_again = bench_saved(&scratch, "fresh-again", &["--repeats", "2"])?;
+    ensure(fresh_again.proof != fresh.proof && fresh_again.statement != fresh.statement, || {
+        "two runs of bench without --seed save the same proof or statement".into()
+    })?;
+    seeded_run_is_marked(&first, 1)?;
+    seeded_run_is_marked(&other, 2)?;
+    seeded_without_out(&first, 1)?;
+    seeded_without_out(&other, 2)?;
+    let unmarked = fresh.report.path(&["prover_seed"]).is_none()
+        && fresh.seed_file.is_none()
+        && !fresh.stderr.contains(SEEDED_NOTICE);
+    ensure(unmarked, || "bench without --seed reports a prover seed".into())?;
+    let plain = succeeds(&[&BENCH_SMALL[..], &["--repeats", "1"]].concat())?;
+    let unmarked = document(&plain)?.path(&["prover_seed"]).is_none()
+        && !String::from_utf8_lossy(&plain.stderr).contains(SEEDED_NOTICE);
+    ensure(unmarked, || "bench without --seed and without --out reports a prover seed".into())?;
+    seed_values(&scratch)
+}
+
+fn seeded_without_out(saved: &Saved, seed: u64) -> Result<(), String> {
+    let text = format!("{seed:#018x}");
+    let output = succeeds(&[&BENCH_SMALL[..], &["--repeats", "2", "--seed", &text]].concat())?;
+    let report = document(&output)?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let notices = stderr.lines().filter(|line| line.contains(SEEDED_NOTICE)).count();
+    ensure(report.text(&["prover_seed"])? == text && notices == 1, || {
+        format!(
+            "bench --seed {text} without --out says {notices} times that {SEEDED_NOTICE} or reports another seed"
+        )
+    })?;
+    let (printed, saved_bytes) = (report.number(&["argument_bytes"])?, saved.proof.len() + COMMITMENT_BYTES);
+    ensure(printed == saved_bytes as f64, || {
+        format!(
+            "bench --seed {text} proves an argument of {printed} bytes without --out and of {saved_bytes} with it"
+        )
+    })
+}
+
+fn seed_values(scratch: &Scratch) -> Result<(), String> {
+    let accepted = [
+        ("zero", "0", 0),
+        ("mixed", "0x0123456789ABCDEF", 0x0123_4567_89ab_cdef),
+        ("padded", "0x0000000000000002", 2),
+        ("hex-max", "0xffffffffffffffff", u64::MAX),
+        ("decimal-max", "18446744073709551615", u64::MAX),
+        ("decimal-padded", "00000000000000000001", 1),
+    ];
+    for (name, text, seed) in accepted {
+        let saved = bench_saved(scratch, name, &["--repeats", "1", "--seed", text])?;
+        seeded_run_is_marked(&saved, seed)?;
+        seeded_without_out(&saved, seed)?;
+    }
+    let rejected = [
+        "0x10000000000000000",
+        "0x00000000000000001",
+        "18446744073709551616",
+        "000000000000000000001",
+        "zz",
+        "",
+        "0x",
+        "+1",
+        "0x+1",
+        "0X1",
+        "0b1",
+        "1e3",
+        "1_000",
+        " 1",
+        "1 ",
+        "\u{661}",
+    ];
+    for text in rejected {
+        rejects(&[&BENCH_SMALL[..], &["--seed", text]].concat())?;
+    }
+    rejects(&[&BENCH_SMALL[..], &["--seed"]].concat())?;
+    rejects(&[&BENCH_SMALL[..], &["--seed", "1", "--seed", "1"]].concat())?;
+    rejects(&["--seed", "1", "bench", "--num-variables", "8"])?;
+    rejects(&["analyze", "--num-variables", "8", "--seed", "1"])?;
+    rejects(&["verify", scratch.0.join("zero").to_str().ok_or("non-UTF-8 path")?, "--seed", "1"])
+}
+
+pub fn profile_flag() -> Result<(), String> {
+    let scratch = Scratch::new("profile");
+    fs::create_dir(&scratch.0).map_err(|e| e.to_string())?;
+    let seeded = ["--repeats", "1", "--seed", "0x3"];
+    let detected = bench_saved(&scratch, "detected", &seeded)?;
+    ensure(detected.report.text(&["profile"])? == CacheProfile::detect().name, || {
+        "bench reports another default profile".into()
+    })?;
+    for profile in CacheProfile::PRESETS {
+        let saved =
+            bench_saved(&scratch, profile.name, &[&seeded[..], &["--profile", profile.name]].concat())?;
+        ensure(saved.report.text(&["profile"])? == profile.name, || {
+            format!("bench --profile {} reports another profile", profile.name)
+        })?;
+        ensure(saved.proof == detected.proof && saved.statement == detected.statement, || {
+            format!("bench --profile {} saves another proof or statement", profile.name)
+        })?;
+        let name = format!("portable-{}", profile.name);
+        let options = [&seeded[..], &["--isa", "portable", "--profile", profile.name]].concat();
+        let portable = bench_saved(&scratch, &name, &options)?;
+        let kept = portable.report.text(&["isa"])? == "portable"
+            && portable.report.text(&["profile"])? == profile.name
+            && portable.proof == detected.proof
+            && portable.statement == detected.statement;
+        ensure(kept, || format!("bench --isa portable --profile {} runs on another cpu", profile.name))?;
+    }
+    rejects(&[&BENCH_SMALL[..], &["--profile", "bogus"]].concat())?;
+    rejects(&[&BENCH_SMALL[..], &["--profile", ""]].concat())?;
+    rejects(&[&BENCH_SMALL[..], &["--profile"]].concat())?;
+    rejects(&["--profile", "x86_64", "bench", "--num-variables", "8"])?;
+    rejects(&["analyze", "--num-variables", "8", "--profile", "x86_64"])?;
+    rejects(&["verify", scratch.0.join("detected").to_str().ok_or("non-UTF-8 path")?, "--profile", "x86_64"])
+}
+
+pub fn repeat_times() -> Result<(), String> {
+    for repeats in 1..=3usize {
+        let count = repeats.to_string();
+        let report = document(&succeeds(&[&BENCH_SMALL[..], &["--repeats", &count]].concat())?)?;
+        ensure(report.number(&["repeats"])? == repeats as f64, || {
+            "bench reports another repeat count".into()
+        })?;
+        for phase in ["commit", "prove", "verify"] {
+            let (each, median) = (format!("{phase}_seconds_each"), format!("{phase}_seconds"));
+            ensure(report.len(&[&each])? == repeats, || format!("{each} has not {repeats} entries"))?;
+            let mut times = Vec::with_capacity(repeats);
+            for index in 0..repeats {
+                times.push(report.number(&[&each, &index.to_string()])?);
+            }
+            ensure(times.iter().all(|&time| time > 0.0 && time < 60.0), || format!("{each} is {times:?}"))?;
+            times.sort_by(f64::total_cmp);
+            let expected = (times[(repeats - 1) / 2] + times[repeats / 2]) / 2.0;
+            let reported = report.number(&[&median])?;
+            ensure((reported - expected).abs() <= 1e-9 * expected, || {
+                format!("{median} is {reported}, and the median of {each} is {expected}")
+            })?;
+        }
+    }
+    Ok(())
+}
+
+pub fn threads_warning() -> Result<(), String> {
+    let warns = |threads: Option<usize>| {
+        let count = threads.map(|threads| threads.to_string());
+        let global: Vec<&str> = count.iter().flat_map(|count| ["--threads", count.as_str()]).collect();
+        let output = succeeds(&[&global[..], &BENCH_SMALL[..], &["--repeats", "1"]].concat())?;
+        Ok::<bool, String>(String::from_utf8_lossy(&output.stderr).contains(THREADS_NOTICE))
+    };
+    ensure(!warns(None)?, || "bench without --threads warns about its thread count".into())?;
+    ensure(!warns(Some(1))?, || "bench on one thread warns about its thread count".into())?;
+    let Ok(available) = std::thread::available_parallelism().map(|available| available.get()) else {
+        return Ok(());
+    };
+    let threads_max = zo0k::parallel::THREADS_MAX;
+    ensure(!warns(Some(available.min(threads_max)))?, || {
+        format!("bench warns about --threads {available}, which this machine has")
+    })?;
+    if available < threads_max {
+        ensure(warns(Some(available + 1))?, || {
+            format!("bench does not warn about --threads {}, which this machine has not", available + 1)
+        })?;
     }
     Ok(())
 }

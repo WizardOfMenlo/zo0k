@@ -9,7 +9,7 @@ use crate::parallel;
 use crate::transcript::{ProverTranscript, VerifierTranscript};
 
 const PARALLEL_THRESHOLD: usize = 1 << 12;
-const LEAF_BATCH: usize = 8;
+const LEAF_BATCH_MAX: usize = Isa::HASH_LANES_MAX;
 const PARALLEL_LEAF_MIN: usize = 8;
 
 pub struct Oracle<F> {
@@ -90,12 +90,14 @@ fn hash_leaf_slice<H: Hasher, F: Field>(
             .collect();
     }
     let leaf_len_bytes = 8 + (width + rest_len) * F::BYTES;
-    let mut scratch = vec![0u8; LEAF_BATCH * leaf_len_bytes];
-    let mut digests = [[0u8; 32]; LEAF_BATCH];
+    let leaf_batch = isa.hash_lanes();
+    assert!(leaf_batch.is_power_of_two() && leaf_batch <= LEAF_BATCH_MAX);
+    let mut scratch = vec![0u8; leaf_batch * leaf_len_bytes];
+    let mut digests = [[0u8; 32]; LEAF_BATCH_MAX];
     let mut leaves = Vec::with_capacity(positions.len());
     let mut done = 0;
     while done < positions.len() {
-        let batch = (positions.len() - done).min(LEAF_BATCH);
+        let batch = (positions.len() - done).min(leaf_batch);
         for lane in 0..batch {
             let index = done + lane;
             let base = lane * leaf_len_bytes;

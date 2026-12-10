@@ -247,6 +247,7 @@ pub fn hash_rows<H: Hasher, F: Field>(
         start + done,
         count - done,
         profile,
+        isa.hash_lanes(),
         scratch,
         &mut out[done..],
         |inputs, input_len, dst| hash_equal_len_batch::<H>(isa, Domain::MerkleLeaf, inputs, input_len, dst),

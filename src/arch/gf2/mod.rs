@@ -81,13 +81,19 @@ macro_rules! dispatch_gf2 {
         let isa: Isa = $isa;
         assert!(isa.is_supported());
         match isa {
-            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-            Isa::NeonAesSha3 => unsafe { aarch64::sha3::$fn_name($($arg),*) },
+            Isa::Portable | Isa::Neon => unsafe { portable::$fn_name($($arg),*) },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             Isa::NeonAes => unsafe { aarch64::aes::$fn_name($($arg),*) },
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            Isa::NeonAesSha3 => unsafe { aarch64::sha3::$fn_name($($arg),*) },
+            #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+            Isa::NeonAes | Isa::NeonAesSha3 => unreachable!(),
             #[cfg(target_arch = "x86_64")]
             Isa::SsePclmul => unsafe { x86_64::sse::$fn_name($($arg),*) },
-            _ => unsafe { portable::$fn_name($($arg),*) },
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2Pclmul => unsafe { x86_64::avx2::$fn_name($($arg),*) },
+            #[cfg(not(target_arch = "x86_64"))]
+            Isa::SsePclmul | Isa::Avx2Pclmul => unreachable!(),
         }
     }};
 }

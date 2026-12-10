@@ -1,6 +1,8 @@
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub(crate) mod aarch64;
 pub(crate) mod portable;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod x86_64;
 
 use crate::arch::Isa;
 use crate::field::Field;
@@ -103,6 +105,10 @@ pub fn find_pow_nonce(
     if isa == Isa::NeonAesSha3 {
         return unsafe { aarch64::find_pow_nonce_3x(key_lanes, seed, bits, start, count) };
     }
+    #[cfg(target_arch = "x86_64")]
+    if isa != Isa::Portable {
+        return x86_64::find_pow_nonce(isa, key_lanes, seed, bits, start, count);
+    }
     portable::find_pow_nonce(key_lanes, seed, bits, start, count)
 }
 
@@ -133,9 +139,39 @@ pub fn hash_rows_direct<F: Field>(
     0
 }
 
+#[inline(always)]
+fn wide_parents(isa: Isa, key_lanes: &[u64; 4], children: &[Digest], out: &mut [Digest]) -> usize {
+    assert!(out.len() == children.len().div_ceil(2));
+    #[cfg(target_arch = "x86_64")]
+    let done = x86_64::node_pairs(isa, key_lanes, children, out);
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = {
+        let _ = (isa, key_lanes);
+        0
+    };
+    assert!(done <= children.len() / 2);
+    done
+}
+
+#[inline(always)]
+fn wide_batch(isa: Isa, key_lanes: &[u64; 4], inputs: &[u8], input_len: usize, out: &mut [Digest]) -> usize {
+    assert!(inputs.len() == input_len * out.len());
+    #[cfg(target_arch = "x86_64")]
+    let done = x86_64::hash_batch(isa, key_lanes, inputs, input_len, out);
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = {
+        let _ = (isa, key_lanes);
+        0
+    };
+    assert!(done <= out.len());
+    done
+}
+
 pub fn hash_nodes(isa: Isa, key_lanes: &[u64; 4], children: &[Digest], out: &mut [Digest]) {
     assert!(out.len() == children.len().div_ceil(2));
     assert!(isa.is_supported());
+    let done = wide_parents(isa, key_lanes, children, out);
+    let (children, out) = (&children[2 * done..], &mut out[done..]);
     let (c2, c_rem2) = children.as_chunks::<4>();
     let (o2, o_rem2) = out.split_at_mut(c2.len() * 2);
     for (grp, dst) in c2.iter().zip(o2.as_chunks_mut::<2>().0.iter_mut()) {
@@ -160,6 +196,8 @@ pub fn hash_equal_len_batch(
 ) {
     assert!(inputs.len() == input_len * out.len());
     assert!(isa.is_supported());
+    let done = wide_batch(isa, key_lanes, inputs, input_len, out);
+    let (inputs, out) = (&inputs[done * input_len..], &mut out[done..]);
     let (o2, o_rem2) = out.as_chunks_mut::<2>();
     let mut offset = 0;
     for dst in o2 {

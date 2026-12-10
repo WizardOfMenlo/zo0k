@@ -1,23 +1,45 @@
 use crate::algebra::horner;
-use crate::fields::{special, uniform, uniforms};
+use crate::fields::{from_limbs, limbs, special, uniform, uniforms};
 use crate::prng::Prng;
 use crate::report::{Ctx, Failure, ensure};
+use crate::vectors::POW_LADDER_BITS_MIN;
 use zo0k::arch::{CacheProfile, Isa, kernels};
 use zo0k::hash::{Digest, Domain};
 use zo0k::merkle::leaf_digest;
 use zo0k::{Blake3, Cpu, Field, Gf2_128, Gf2_256, Hasher, Keccak256, RsField};
 
 const KERNEL_LEN_MAX: usize = 150;
-const HASH_INPUT_LEN_MAX: usize = 2200;
-const POW_COUNT_MAX: usize = 96;
-const POW_BITS_MAX: usize = 7;
+const KERNEL_LONG_LEN_MAX: usize = 1100;
+const HASH_INPUT_LEN_MAX: usize = 10240;
+const HASH_LONG_LEN_MIN: usize = 40 << 10;
+const HASH_LONG_LEN_MAX: usize = 110 << 10;
+const HASH_CHILDREN_MAX: usize = 137;
+const HASH_BATCH_COUNT_MAX: usize = 37;
+const BLAKE3_SPECIAL_LENS: [usize; 4] = [64, 1024, 2048, 3072];
+const KECCAK_SPECIAL_LENS: [usize; 3] = [104, 240, 376];
+const CHUNK_LEN: usize = 1024;
+const CHUNKS_MAX: usize = 9;
+const CHUNK_TAIL_LENS: [usize; 6] = [0, 1, 63, 64, 65, 1023];
+const LEAF_ROWS_MAX: usize = 66;
+const LEAF_NARROW_ROWS_MAX: usize = 9;
+const LEAF_LEN_MAX: usize = 80;
+const LEAF_WIDE_PAYLOAD_BYTES_MIN: usize = 8192;
+const LEAF_WIDE_PAYLOAD_BYTES_MAX: usize = 9600;
+const LEAF_WIDE_LEN_MAX: usize = 40;
+const LEAF_WIDE_COUNT_MIN: usize = 16;
+const POW_COUNT_MAX: usize = 200;
+const POW_LONG_COUNT_MAX: usize = 4127;
+const POW_BITS_MAX: usize = 12;
+const POW_SEQUENTIAL_PREFIX: u64 = 1536;
+const POW_SMALL_START_MAX: usize = 64;
+const POW_WRAP_LEAD_MAX: usize = 40;
 const LARGE_BYTES: usize = 4 << 20;
 const SMALL_ELEMS: usize = 1 << 12;
 const TRANSPOSED_LEN: usize = 1 << 13;
 const TRANSPOSED_QUERIES: usize = 40;
 const TRANSPOSED_DENSE_QUERIES: usize = 140;
 
-fn kernel_len(prng: &mut Prng) -> usize {
+fn short_kernel_len(prng: &mut Prng) -> usize {
     let len = match prng.below(4) {
         0 => prng.range(0, 9),
         1 => prng.pick(&[8usize, 16, 32, 64, 128]) + prng.range(0, 2) - 1,
@@ -27,8 +49,31 @@ fn kernel_len(prng: &mut Prng) -> usize {
     len
 }
 
+fn long_kernel_len(prng: &mut Prng) -> usize {
+    let len = match prng.below(4) {
+        0 => prng.range(159, 161),
+        1 => prng.range(767, 769),
+        _ => 768 + 32 * prng.range(1, 10) + prng.range(0, 2) - 1,
+    };
+    assert!(len > KERNEL_LEN_MAX && len <= KERNEL_LONG_LEN_MAX);
+    len
+}
+
+fn kernel_len(prng: &mut Prng) -> usize {
+    let len = if prng.below(4) == 0 { long_kernel_len(prng) } else { short_kernel_len(prng) };
+    assert!(len <= KERNEL_LONG_LEN_MAX);
+    len
+}
+
 fn scalar<F: Field>(prng: &mut Prng) -> F {
     if prng.chance(30) { special(prng) } else { uniform(prng) }
+}
+
+fn base_scalar<F: Field>(prng: &mut Prng) -> F {
+    let (low, _) = limbs(uniform::<F>(prng));
+    let element: F = from_limbs(low, 0);
+    assert_eq!(limbs(element), (low, 0));
+    element
 }
 
 fn label<F: Field>(kernel: &str, len: usize, isa: Isa) -> String {
@@ -40,7 +85,7 @@ fn reductions<F: Field>(prng: &mut Prng) -> Result<(), String> {
     let len = kernel_len(prng);
     let (a, b): (Vec<F>, Vec<F>) = (uniforms(prng, len), uniforms(prng, len));
     let (c, d): (Vec<F>, Vec<F>) = (uniforms(prng, len), uniforms(prng, len));
-    let x: F = scalar(prng);
+    let (x, base): (F, F) = (scalar(prng), base_scalar(prng));
     let mut dot = F::ZERO;
     let (mut constant, mut quadratic) = (F::ZERO, F::ZERO);
     for i in 0..len {
@@ -48,32 +93,42 @@ fn reductions<F: Field>(prng: &mut Prng) -> Result<(), String> {
         constant += a[i] * c[i];
         quadratic += (b[i] - a[i]) * (d[i] - c[i]);
     }
-    let evaluation = horner(&a, x);
+    let (evaluation, base_evaluation) = (horner(&a, x), horner(&a, base));
     for &isa in Isa::available() {
         ensure(kernels::inner_product(isa, &a, &b) == dot, || label::<F>("inner_product", len, isa))?;
         ensure(kernels::round_coefficients(isa, &a, &b, &c, &d) == (constant, quadratic), || {
             label::<F>("round_coefficients", len, isa)
         })?;
         ensure(kernels::eval_horner(isa, &a, x) == evaluation, || label::<F>("eval_horner", len, isa))?;
+        ensure(kernels::eval_horner(isa, &a, base) == base_evaluation, || {
+            label::<F>("eval_horner at a base-field point", len, isa)
+        })?;
     }
+    assert!(a.len() == len && d.len() == len);
     Ok(())
+}
+
+fn with_powers<F: Field>(values: &[F], x: F, scale: F) -> Vec<F> {
+    let mut power = scale;
+    let mut sums = values.to_vec();
+    for entry in &mut sums {
+        *entry += power;
+        power *= x;
+    }
+    assert_eq!(sums.len(), values.len());
+    sums
 }
 
 fn updates<F: Field>(prng: &mut Prng) -> Result<(), String> {
     let len = kernel_len(prng);
     let (a, b): (Vec<F>, Vec<F>) = (uniforms(prng, len), uniforms(prng, len));
-    let (x, s): (F, F) = (scalar(prng), scalar(prng));
+    let (x, s, base): (F, F, F) = (scalar(prng), scalar(prng), base_scalar(prng));
     let folded: Vec<F> = a.iter().zip(&b).map(|(&l, &h)| l + (h - l) * x).collect();
     let scaled: Vec<F> = a.iter().map(|&l| l * x).collect();
     let kept: Vec<F> = a.iter().zip(&scaled).map(|(&l, &h)| l - h).collect();
     let added: Vec<F> = a.iter().zip(&b).map(|(&l, &h)| l + h * s).collect();
     let summed: Vec<F> = a.iter().zip(&b).map(|(&l, &h)| l + h).collect();
-    let mut power = s;
-    let mut powers = a.clone();
-    for entry in &mut powers {
-        *entry += power;
-        power *= x;
-    }
+    let (powers, base_powers) = (with_powers(&a, x, s), with_powers(&a, base, s));
     for &isa in Isa::available() {
         let run = |kernel: &dyn Fn(&mut Vec<F>)| {
             let mut values = a.clone();
@@ -90,6 +145,9 @@ fn updates<F: Field>(prng: &mut Prng) -> Result<(), String> {
         ensure(run(&|v| kernels::scale_to(isa, v, &a, x)) == scaled, || label::<F>("scale_to", len, isa))?;
         ensure(run(&|v| kernels::add_powers_slice(isa, v, x, s)) == powers, || {
             label::<F>("add_powers_slice", len, isa)
+        })?;
+        ensure(run(&|v| kernels::add_powers_slice(isa, v, base, s)) == base_powers, || {
+            label::<F>("add_powers_slice at a base-field point", len, isa)
         })?;
         ensure(run(&|v| kernels::xor_slice(isa, v, &b)) == summed, || label::<F>("xor_slice", len, isa))?;
         let (mut low, mut high) = (a.clone(), b.clone());
@@ -168,29 +226,49 @@ fn codes<F: RsField>(prng: &mut Prng) -> Result<(), String> {
     Ok(())
 }
 
-fn hash_input_len(prng: &mut Prng) -> usize {
-    let len = match prng.below(4) {
-        0 => prng.range(0, 70),
-        1 => prng.pick(&[64usize, 136, 1024, 2048]) + prng.range(0, 2) - 1,
+fn hash_input_len(prng: &mut Prng, special_lens: &[usize]) -> usize {
+    assert!(special_lens.iter().all(|special| (1..HASH_INPUT_LEN_MAX).contains(special)));
+    let len = match prng.below(8) {
+        0 => CHUNK_LEN * prng.range(1, CHUNKS_MAX) + prng.pick(&CHUNK_TAIL_LENS),
+        1 | 2 => prng.range(0, 70),
+        3 | 4 => prng.pick(special_lens) + prng.range(0, 2) - 1,
         _ => prng.range(0, 400),
     };
     assert!(len <= HASH_INPUT_LEN_MAX);
     len
 }
 
-fn nodes_and_batches<H: Hasher>(prng: &mut Prng) -> Result<(), String> {
-    let children: Vec<Digest> = (0..prng.range(1, 41)).map(|_| prng.seed_bytes()).collect();
+fn long_input_len(prng: &mut Prng) -> usize {
+    let len = if prng.below(8) == 0 {
+        let drawn = prng.range(HASH_LONG_LEN_MIN, HASH_LONG_LEN_MAX);
+        if prng.chance(25) { drawn / CHUNK_LEN * CHUNK_LEN } else { drawn }
+    } else {
+        prng.range(0, HASH_INPUT_LEN_MAX) * prng.range(1, 4)
+    };
+    assert!(len <= HASH_LONG_LEN_MAX);
+    len
+}
+
+fn portable_hash<H: Hasher>(domain: Domain, bytes: &[u8]) -> Digest {
+    assert!(Isa::Portable.is_supported());
+    let digest = kernels::hash::<H>(Isa::Portable, domain, bytes);
+    assert_eq!(digest.len(), 32);
+    digest
+}
+
+fn nodes_and_batches<H: Hasher>(prng: &mut Prng, special_lens: &[usize]) -> Result<(), String> {
+    let children: Vec<Digest> = (0..prng.range(1, HASH_CHILDREN_MAX)).map(|_| prng.seed_bytes()).collect();
     let parents: Vec<Digest> =
-        children.chunks(2).map(|pair| H::hash(Domain::MerkleNode, pair.as_flattened())).collect();
+        children.chunks(2).map(|pair| portable_hash::<H>(Domain::MerkleNode, pair.as_flattened())).collect();
     let domain = prng.pick(&[Domain::MerkleLeaf, Domain::MerkleNode, Domain::Transcript, Domain::Challenge]);
-    let (input_len, count) = (hash_input_len(prng), prng.range(1, 21));
+    let (input_len, count) = (hash_input_len(prng, special_lens), prng.range(1, HASH_BATCH_COUNT_MAX));
     let inputs = prng.bytes(input_len * count);
     let digests: Vec<Digest> = (0..count)
-        .map(|index| H::hash(domain, &inputs[index * input_len..(index + 1) * input_len]))
+        .map(|index| portable_hash::<H>(domain, &inputs[index * input_len..(index + 1) * input_len]))
         .collect();
-    let long_len = prng.range(0, HASH_INPUT_LEN_MAX) * prng.range(1, 4);
+    let long_len = long_input_len(prng);
     let long = prng.bytes(long_len);
-    let long_digest = H::hash(domain, &long);
+    let long_digest = portable_hash::<H>(domain, &long);
     for &isa in Isa::available() {
         let show = || format!("{} on {}", H::NAME, isa.name());
         let mut out = vec![[0u8; 32]; parents.len()];
@@ -206,25 +284,90 @@ fn nodes_and_batches<H: Hasher>(prng: &mut Prng) -> Result<(), String> {
     Ok(())
 }
 
-fn leaves<H: Hasher, F: Field>(prng: &mut Prng) -> Result<(), String> {
-    let (rows_count, len) = (prng.range(1, 9), prng.range(1, 60));
-    let rows: Vec<Vec<F>> = (0..rows_count).map(|_| uniforms(prng, len)).collect();
+struct LeafShape {
+    rows_count: usize,
+    len: usize,
+    start: usize,
+    count: usize,
+}
+
+fn leaf_window(prng: &mut Prng, len: usize) -> (usize, usize) {
+    assert!(len >= 1);
     let start = prng.below(len);
     let count = prng.range(0, len - start);
-    let profile = prng.pick(&CacheProfile::PRESETS);
+    assert!(start < len && start + count <= len);
+    (start, count)
+}
+
+fn wide_leaf_shape<F: Field>(prng: &mut Prng) -> LeafShape {
+    let rows_max = LEAF_WIDE_PAYLOAD_BYTES_MAX / F::BYTES;
+    let rows_min = if prng.chance(50) { LEAF_WIDE_PAYLOAD_BYTES_MIN / F::BYTES } else { 1 };
+    assert!(rows_max * F::BYTES > 8 * CHUNK_LEN && rows_max >= LEAF_WIDE_PAYLOAD_BYTES_MIN / F::BYTES);
+    let rows_count = prng.range(rows_min, rows_max);
+    let len = prng.range(LEAF_WIDE_COUNT_MIN, LEAF_WIDE_LEN_MAX);
+    let (start, count) = if prng.chance(75) {
+        let start = prng.range(0, len - LEAF_WIDE_COUNT_MIN);
+        (start, prng.range(LEAF_WIDE_COUNT_MIN, len - start))
+    } else {
+        leaf_window(prng, len)
+    };
+    assert!((rows_min..=rows_max).contains(&rows_count) && start + count <= len);
+    LeafShape { rows_count, len, start, count }
+}
+
+fn leaf_shape<F: Field>(prng: &mut Prng) -> LeafShape {
+    let class = prng.below(16);
+    if class == 0 {
+        return wide_leaf_shape::<F>(prng);
+    }
+    let rows_max = if class <= 4 { LEAF_NARROW_ROWS_MAX } else { LEAF_ROWS_MAX };
+    let (rows_count, len) = (prng.range(1, rows_max), prng.range(1, LEAF_LEN_MAX));
+    let (start, count) = leaf_window(prng, len);
+    assert!((1..=LEAF_ROWS_MAX).contains(&rows_count));
+    assert!((1..=LEAF_LEN_MAX).contains(&len) && start + count <= len);
+    LeafShape { rows_count, len, start, count }
+}
+
+fn leaf_bytes<F: Field>(position: usize, rows: &[Vec<F>]) -> Vec<u8> {
+    assert!(rows.iter().all(|row| position < row.len()));
+    let mut bytes = (position as u64).to_le_bytes().to_vec();
+    for row in rows {
+        let filled = bytes.len();
+        bytes.resize(filled + F::BYTES, 0);
+        row[position].write_bytes(&mut bytes[filled..]);
+    }
+    assert_eq!(bytes.len(), 8 + rows.len() * F::BYTES);
+    bytes
+}
+
+fn leaves<H: Hasher, F: Field>(prng: &mut Prng) -> Result<(), String> {
+    let LeafShape { rows_count, len, start, count } = leaf_shape::<F>(prng);
+    let rows: Vec<Vec<F>> = (0..rows_count).map(|_| uniforms(prng, len)).collect();
+    let profile = prng.pick(&sim_profiles());
     let expected: Vec<Digest> = (start..start + count)
-        .map(|position| leaf_digest::<H, F>(position, rows.iter().map(|row| row[position])))
+        .map(|position| portable_hash::<H>(Domain::MerkleLeaf, &leaf_bytes(position, &rows)))
         .collect();
+    for (position, digest) in (start..start + count).zip(&expected) {
+        let streamed = leaf_digest::<H, F>(position, rows.iter().map(|row| row[position]));
+        ensure(streamed == *digest, || {
+            format!(
+                "{} leaf_digest of {rows_count} {} rows at {position} differs from the portable hash",
+                H::NAME,
+                F::NAME
+            )
+        })?;
+    }
     for &isa in Isa::available() {
         let mut out = vec![[0u8; 32]; count];
         let mut scratch = Vec::new();
         kernels::hash_rows::<H, F>(isa, profile, &rows, start, &mut scratch, &mut out);
         ensure(out == expected, || {
             format!(
-                "{} leaves of {rows_count} {} rows, {count} from {start}, on {}",
+                "{} leaves of {rows_count} {} rows, {count} from {start}, on {} ({})",
                 H::NAME,
                 F::NAME,
-                isa.name()
+                isa.name(),
+                profile.name
             )
         })?;
     }
@@ -236,30 +379,84 @@ fn work_bits<H: Hasher>(seed: &Digest, nonce: u64) -> u32 {
     let mut input = [0u8; 40];
     input[..32].copy_from_slice(seed);
     input[32..].copy_from_slice(&nonce.to_le_bytes());
-    let digest = H::hash(Domain::ProofOfWork, &input);
+    let digest = portable_hash::<H>(Domain::ProofOfWork, &input);
     let bits = u64::from_be_bytes(digest[..8].try_into().expect("eight bytes")).leading_zeros();
     assert!(bits <= 64);
     bits
 }
 
+fn start_before(prng: &mut Prng, boundary: u64, count: usize) -> u64 {
+    assert!(boundary >= 1 << 31 && count <= POW_LONG_COUNT_MAX);
+    let lead_max = if prng.chance(75) { count.min(POW_WRAP_LEAD_MAX) } else { count };
+    let start = boundary - prng.range(0, lead_max) as u64;
+    assert!(start <= boundary && boundary - start <= count as u64);
+    start
+}
+
+fn work_range(prng: &mut Prng) -> (u64, usize) {
+    let count_max = if prng.below(8) == 0 { POW_LONG_COUNT_MAX } else { POW_COUNT_MAX };
+    let count = prng.range(0, count_max);
+    let last = count.saturating_sub(1) as u64;
+    let start = match prng.below(8) {
+        0 => 0,
+        1 => prng.range(0, POW_SMALL_START_MAX) as u64,
+        2 => POW_SEQUENTIAL_PREFIX,
+        3 | 4 => {
+            let multiple = if prng.chance(50) { 1 } else { prng.range(1, u32::MAX as usize) as u64 };
+            start_before(prng, multiple << 32, count)
+        }
+        5 => u64::MAX - last - prng.range(0, 2) as u64,
+        6 => {
+            let odd = if prng.chance(50) { 1 } else { 2 * prng.range(0, i32::MAX as usize) as u64 + 1 };
+            start_before(prng, odd << 31, count)
+        }
+        _ => prng.next_u64() >> 1,
+    };
+    assert!(count <= POW_LONG_COUNT_MAX);
+    assert!(count == 0 || start <= u64::MAX - last);
+    (start, count)
+}
+
+fn work_threshold(prng: &mut Prng) -> u32 {
+    const { assert!(POW_BITS_MAX as u32 + 1 >= POW_LADDER_BITS_MIN) };
+    let bits =
+        if prng.below(16) == 0 { prng.range(POW_BITS_MAX + 1, 64) } else { prng.below(POW_BITS_MAX + 1) };
+    assert!(bits <= 64);
+    bits as u32
+}
+
 fn work<H: Hasher>(prng: &mut Prng) -> Result<(), String> {
     let seed = prng.seed_bytes();
-    let start = if prng.chance(20) { u64::MAX - POW_COUNT_MAX as u64 } else { prng.next_u64() >> 1 };
-    let (count, bits) = (prng.range(0, POW_COUNT_MAX), prng.below(POW_BITS_MAX + 1) as u32);
-    let scores: Vec<u32> = (0..count as u64).map(|offset| work_bits::<H>(&seed, start + offset)).collect();
-    let expected = scores.iter().position(|&score| score >= bits).map(|offset| start + offset as u64);
+    let ((start, count), bits) = (work_range(prng), work_threshold(prng));
+    let hits: Vec<u64> = (0..count as u64)
+        .map(|offset| start + offset)
+        .filter(|&nonce| work_bits::<H>(&seed, nonce) >= bits)
+        .collect();
+    let scored = [(count > 0).then_some(start), hits.first().copied(), hits.last().copied()];
     for &isa in Isa::available() {
         let show = || format!("{} on {}", H::NAME, isa.name());
-        let found = kernels::find_pow_nonce::<H>(isa, &seed, bits, start, count);
-        ensure(found == expected, || {
-            format!("the first nonce of {bits} bits among {count} from {start:#x}, {}", show())
-        })?;
-        if let Some(&score) = scores.first() {
-            ensure(kernels::pow_bits::<H>(isa, &seed, start) == score, || {
-                format!("the work of nonce {start:#x}, {}", show())
+        let (mut from, mut left) = (start, count);
+        for expected in hits.iter().copied().map(Some).chain([None]) {
+            let found = kernels::find_pow_nonce::<H>(isa, &seed, bits, from, left);
+            ensure(found == expected, || {
+                format!(
+                    "the first nonce of {bits} bits among {left} from {from:#x} is {found:?}, not {expected:?}, {}",
+                    show()
+                )
+            })?;
+            if let Some(nonce) = found {
+                left -= (nonce - from) as usize + 1;
+                from = nonce.wrapping_add(1);
+            }
+        }
+        for nonce in scored.into_iter().flatten() {
+            ensure(kernels::pow_bits::<H>(isa, &seed, nonce) == work_bits::<H>(&seed, nonce), || {
+                format!("the work of nonce {nonce:#x}, {}", show())
             })?;
         }
     }
+    assert!(hits.len() <= count && hits.is_sorted());
+    assert!(hits.iter().all(|&nonce| nonce >= start && nonce - start < count as u64));
     Ok(())
 }
 
@@ -268,6 +465,9 @@ fn per_field<F: RsField>(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.check("isa_update_kernels", updates::<F>)?;
     ctx.check("isa_four_way_kernel", four_way::<F>)?;
     ctx.check("isa_reed_solomon", codes::<F>)?;
+    if ctx.prng.below(8) == 0 {
+        ctx.check("isa_transposed_queries", transposed::<F>)?;
+    }
     if ctx.prng.chance(50) {
         ctx.check("isa_merkle_leaves_blake3", leaves::<Blake3, F>)
     } else {
@@ -281,8 +481,10 @@ pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
     } else {
         per_field::<Gf2_256>(ctx)?;
     }
-    ctx.check("isa_hash_batches_blake3", nodes_and_batches::<Blake3>)?;
-    ctx.check("isa_hash_batches_keccak256", nodes_and_batches::<Keccak256>)?;
+    ctx.check("isa_hash_batches_blake3", |prng| nodes_and_batches::<Blake3>(prng, &BLAKE3_SPECIAL_LENS))?;
+    ctx.check("isa_hash_batches_keccak256", |prng| {
+        nodes_and_batches::<Keccak256>(prng, &KECCAK_SPECIAL_LENS)
+    })?;
     ctx.check("isa_proof_of_work_blake3", work::<Blake3>)?;
     ctx.check("isa_proof_of_work_keccak256", work::<Keccak256>)
 }
@@ -573,6 +775,25 @@ fn transposed_agree<F: RsField>(
     Ok(())
 }
 
+fn carryless_tiers() -> Vec<Isa> {
+    let mut tiers: Vec<Isa> =
+        Isa::available().iter().copied().filter(|isa| isa.has_carryless_mul()).collect();
+    if tiers.is_empty() {
+        tiers.push(Isa::detect());
+    }
+    assert!(!tiers.is_empty() && tiers.iter().all(|isa| isa.is_supported()));
+    tiers
+}
+
+fn transposed<F: RsField>(prng: &mut Prng) -> Result<(), String> {
+    let tiers = [&[Isa::Portable][..], &carryless_tiers()[..]].concat();
+    let all = combinations(&tiers, &small_profiles());
+    let (len, dense) = (prng.pick(&[TRANSPOSED_LEN / 2, TRANSPOSED_LEN]), prng.chance(50));
+    assert!(len.is_power_of_two() && len >= SMALL_ELEMS);
+    assert!(all.len() >= 2 * small_profiles().len());
+    transposed_agree::<F>(prng, &all, len, dense)
+}
+
 fn every_tier_for_field<F: RsField>() -> Result<(), String> {
     let mut prng = Prng::new(0x5eed_0031);
     let all = combinations(Isa::available(), &small_profiles());
@@ -591,7 +812,7 @@ fn every_tier_for_field<F: RsField>() -> Result<(), String> {
 
 fn every_preset_for_field<F: RsField>() -> Result<(), String> {
     let mut prng = Prng::new(0x5eed_0032);
-    let all = combinations(&[Isa::detect()], &CacheProfile::PRESETS);
+    let all = combinations(&carryless_tiers(), &CacheProfile::PRESETS);
     let full = LARGE_BYTES / F::BYTES;
     let threads = zo0k::parallel::threads();
     assert!(full.is_power_of_two() && full >= 1 << 17);
@@ -604,12 +825,35 @@ fn every_preset_for_field<F: RsField>() -> Result<(), String> {
     transposed_agree::<F>(&mut prng, &all, TRANSPOSED_LEN / 2, true)
 }
 
+fn architecture(isa: Isa) -> &'static str {
+    let name = isa.name();
+    let prefix = name.split('-').next().unwrap_or(name);
+    assert!(!prefix.is_empty() && name.starts_with(prefix));
+    prefix
+}
+
+fn tier_order() -> Result<(), String> {
+    for isa in Isa::ALL {
+        let family: Vec<Isa> =
+            Isa::ALL.into_iter().filter(|other| architecture(*other) == architecture(isa)).collect();
+        let supported = family.iter().filter(|tier| tier.is_supported()).count();
+        assert!(family.contains(&isa) && supported <= family.len());
+        ensure(family[..supported].iter().all(|tier| tier.is_supported()), || {
+            format!("the supported tiers of {} are not a prefix of {family:?}", architecture(isa))
+        })?;
+    }
+    ensure(Isa::available().last() == Some(&Isa::detect()), || {
+        format!("the detected tier {} is not the last of {:?}", Isa::detect().name(), Isa::available())
+    })
+}
+
 pub fn tiers_and_profiles() -> Result<(), String> {
     ensure(Isa::available().first() == Some(&Isa::Portable), || "portable is not the first tier".into())?;
     ensure(Isa::available().contains(&Isa::detect()), || "the detected tier is not available".into())?;
     ensure(Isa::ALL.iter().all(|isa| isa.is_supported() == Isa::available().contains(isa)), || {
         "the available tiers differ from the supported ones".into()
     })?;
+    tier_order()?;
     ensure(CacheProfile::PRESETS.contains(&CacheProfile::detect()), || {
         "the detected cache profile is not a preset".into()
     })?;

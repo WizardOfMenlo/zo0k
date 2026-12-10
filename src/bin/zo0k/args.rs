@@ -1,6 +1,7 @@
 use crate::{FieldChoice, HashChoice};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use zo0k::arch::CacheProfile;
 use zo0k::arch::Isa;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +16,8 @@ pub enum Kind {
     Field,
     Hash,
     Isa,
+    Seed,
+    Profile,
 }
 
 pub struct Spec {
@@ -61,6 +64,8 @@ pub enum Typed {
     Field(FieldChoice),
     Hash(HashChoice),
     Isa(Isa),
+    Seed(u64),
+    Profile(CacheProfile),
 }
 
 pub const GLOBAL: &[Spec] = &[
@@ -117,6 +122,19 @@ const BENCH: &[Spec] = &[
     .with_default("3"),
     Spec::new("out", "OUT", Kind::Path, "Save the statement and the last proof to this new directory"),
     Spec::new("no-zk", "", Kind::Flag, "Run the protocol without zero knowledge"),
+    Spec::new(
+        "seed",
+        "SEED",
+        Kind::Seed,
+        "Seed of the prover's randomness, a 64-bit number in decimal or as 0x and hexadecimal digits. Every \
+         repeat then gives the same proof, which is not zero-knowledge (default: fresh entropy)",
+    ),
+    Spec::new(
+        "profile",
+        "PROFILE",
+        Kind::Profile,
+        "Cache profile of the bulk kernels (default: the profile of this machine)",
+    ),
 ];
 
 const CPU: &[Spec] =
@@ -428,6 +446,22 @@ impl Matches {
         }
     }
 
+    pub fn seed(&self, name: &str) -> Option<u64> {
+        match self.value(name) {
+            Some(Typed::Seed(seed)) => Some(seed),
+            None => None,
+            Some(other) => unreachable!("{other:?} is not a seed"),
+        }
+    }
+
+    pub fn profile(&self, name: &str) -> Option<CacheProfile> {
+        match self.value(name) {
+            Some(Typed::Profile(profile)) => Some(profile),
+            None => None,
+            Some(other) => unreachable!("{other:?} is not a cache profile"),
+        }
+    }
+
     fn take_option(&mut self, arguments: &[String], index: usize) -> Result<usize, Exit> {
         let token = arguments[index].as_str();
         assert!(token.starts_with('-'));
@@ -517,8 +551,45 @@ fn parse_value(spec: &Spec, text: &str) -> Result<Typed, Exit> {
                 return Err(invalid_choice(spec, text, &names));
             }
         },
+        Kind::Seed => match parse_seed(text) {
+            Some(seed) => Typed::Seed(seed),
+            None => return Err(invalid(&SEED_EXPECTED)),
+        },
+        Kind::Profile => match CacheProfile::from_name(text) {
+            Some(profile) => Typed::Profile(profile),
+            None => return Err(invalid_choice(spec, text, &profile_names())),
+        },
     };
     Ok(typed)
+}
+
+const SEED_HEX_DIGITS_MAX: usize = 16;
+const SEED_DECIMAL_DIGITS_MAX: usize = 20;
+const SEED_EXPECTED: &str =
+    "expected a 64-bit number in at most 20 decimal digits, or 0x followed by at most 16 hexadecimal digits";
+
+fn parse_seed(text: &str) -> Option<u64> {
+    let (digits, radix, digits_max) = match text.strip_prefix("0x") {
+        Some(hex) => (hex, 16, SEED_HEX_DIGITS_MAX),
+        None => (text, 10, SEED_DECIMAL_DIGITS_MAX),
+    };
+    assert!(digits.len() <= text.len());
+    let is_number = !digits.is_empty()
+        && digits.len() <= digits_max
+        && digits.bytes().all(|byte| char::from(byte).is_digit(radix));
+    if !is_number {
+        return None;
+    }
+    let seed = u64::from_str_radix(digits, radix).ok()?;
+    assert!(radix == 10 || seed.checked_shr(4 * digits.len() as u32).is_none_or(|rest| rest == 0));
+    Some(seed)
+}
+
+fn profile_names() -> Vec<&'static str> {
+    let names: Vec<&'static str> = CacheProfile::PRESETS.iter().map(|profile| profile.name).collect();
+    assert!(!names.is_empty());
+    assert!(names.iter().all(|name| CacheProfile::from_name(name).is_some()));
+    names
 }
 
 fn invalid_choice(spec: &Spec, text: &str, names: &[&str]) -> Exit {
@@ -672,6 +743,7 @@ fn option_rows(specs: &[&Spec]) -> Vec<(String, String)> {
                 let names: Vec<&str> = Isa::ALL.into_iter().map(Isa::name).collect();
                 help += &format!(" [possible values: {}]", names.join(", "));
             }
+            Kind::Profile => help += &format!(" [possible values: {}]", profile_names().join(", ")),
             _ => {}
         }
         rows.push((format!("    {}", spec.display()), help));

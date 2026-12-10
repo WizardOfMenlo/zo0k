@@ -3,6 +3,7 @@ use crate::{FieldChoice, HashChoice, Result, Source, with_types};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use zo0k::arch::CacheProfile;
 use zo0k::arch::Isa;
 use zo0k::json::{FromJson, Shape, ToJson, Unknown, Value, object};
 use zo0k::tuning::Analysis;
@@ -16,6 +17,8 @@ pub struct Bench {
     isa: Option<Isa>,
     gpu: bool,
     variant: Variant,
+    seed: Option<u64>,
+    profile: Option<CacheProfile>,
 }
 
 impl Bench {
@@ -28,10 +31,48 @@ impl Bench {
             isa: matches.isa("isa"),
             gpu: matches.flag("gpu"),
             variant: if matches.flag("no-zk") { Variant::Baseline } else { Variant::ZeroKnowledge },
+            seed: matches.seed("seed"),
+            profile: matches.profile("profile"),
         };
         assert!(bench.out.as_ref().is_none_or(|out| !out.as_os_str().is_empty()));
+        assert!(bench.profile.is_none_or(|profile| profile.is_valid()));
         bench
     }
+
+    fn cpu(&self) -> Result<Cpu> {
+        let cpu = crate::cpu(self.isa)?;
+        let Some(profile) = self.profile else {
+            return Ok(cpu);
+        };
+        let cpu = cpu.with_profile(profile)?;
+        assert_eq!(cpu.profile(), profile);
+        assert!(self.isa.is_none_or(|isa| cpu.isa() == isa));
+        Ok(cpu)
+    }
+
+    fn prover_rng(&self) -> Rng {
+        match self.seed {
+            Some(seed) => Rng::from_seed(prover_seed_bytes(seed)),
+            None => Rng::from_entropy(),
+        }
+    }
+}
+
+const SEEDED_NOTICE: &str = "warning: --seed fixes the prover's randomness: the proof is not zero-knowledge";
+
+fn prover_seed_bytes(seed: u64) -> [u8; 32] {
+    let mut bytes = [0; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    assert!(bytes[8..].iter().all(|&byte| byte == 0));
+    assert!(bytes != FIXTURE_SEED);
+    bytes
+}
+
+fn prover_seed_text(seed: u64) -> String {
+    let text = format!("{seed:#018x}");
+    assert_eq!(text.len(), 18);
+    assert!(text.starts_with("0x"));
+    text
 }
 
 const FIXTURE_SEED: [u8; 32] = [
@@ -139,11 +180,19 @@ fn write_statement<F: RsField, H: Hasher>(
     Ok(())
 }
 
+#[derive(Default)]
+struct Repeats {
+    commit_seconds: Vec<f64>,
+    prove_seconds: Vec<f64>,
+    verify_seconds: Vec<f64>,
+    argument_bytes: Vec<f64>,
+}
+
 pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let variant = arguments.variant;
     let parameters = arguments.source.parameters(variant, F::SIZE)?;
     let analysis = Analysis::new(&parameters, variant, F::SIZE)?;
-    let cpu = crate::cpu(arguments.isa)?;
+    let cpu = arguments.cpu()?;
     let gpu = crate::gpu(arguments.gpu)?;
     let protocol =
         crate::on_backend(Protocol::<F, H>::with_variant(parameters.clone(), variant)?, cpu, gpu.as_ref());
@@ -153,35 +202,59 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     if let Some(directory) = arguments.out.as_ref().filter(|directory| directory.exists()) {
         return Err(format!("{} exists already", directory.display()).into());
     }
+    if arguments.seed.is_some() {
+        eprintln!("{SEEDED_NOTICE}");
+    }
 
     let mut fixture = Rng::from_seed(FIXTURE_SEED);
     let table: Vec<F> = fixture.fields(1 << parameters.num_variables);
     let point: Vec<F> = fixture.fields(parameters.num_variables);
-    let mut rng = Rng::from_entropy();
+    assert_eq!(table.len(), 1 << parameters.num_variables);
+    assert_eq!(point.len(), parameters.num_variables);
 
-    let (mut commit_times, mut prove_times, mut verify_times, mut sizes) = (vec![], vec![], vec![], vec![]);
+    let mut repeats = Repeats::default();
     let mut last = None;
     for _ in 0..arguments.repeats {
         let table = table.clone();
+        let mut rng = arguments.prover_rng();
         let start = Instant::now();
         let (commitment, witness) = protocol.commit(table, &mut rng)?;
-        commit_times.push(start.elapsed().as_secs_f64());
+        repeats.commit_seconds.push(start.elapsed().as_secs_f64());
         let start = Instant::now();
         let (value, proof) = protocol.prove(&commitment, witness, &point, &mut rng)?;
-        prove_times.push(start.elapsed().as_secs_f64());
-        verify_times.push(crate::with_verifier(arguments.serial_verifier, || {
+        repeats.prove_seconds.push(start.elapsed().as_secs_f64());
+        repeats.verify_seconds.push(crate::with_verifier(arguments.serial_verifier, || {
             let start = Instant::now();
             protocol.verify(&commitment, &point, value, &proof)?;
             Ok::<_, zo0k::Error>(start.elapsed().as_secs_f64())
         })?);
-        sizes.push((proof.0.len() + commitment.0.len()) as f64);
+        repeats.argument_bytes.push((proof.0.len() + commitment.0.len()) as f64);
         last = Some((commitment, value, proof));
     }
 
     let (commitment, value, proof) = last.expect("at least one repeat");
     if let Some(directory) = &arguments.out {
         write_statement::<F, H>(directory, variant, &parameters, &commitment, &point, value, &proof)?;
+        if let Some(seed) = arguments.seed {
+            fs::write(directory.join("prover_seed.txt"), format!("{}\n", prover_seed_text(seed)))?;
+        }
     }
+    let report = report(arguments, &protocol, gpu.as_ref(), &analysis, &repeats);
+    println!("{}", report.sorted().to_string_pretty());
+    Ok(())
+}
+
+fn report<F: RsField, H: Hasher>(
+    arguments: &Bench,
+    protocol: &Protocol<F, H>,
+    gpu: Option<&Gpu>,
+    analysis: &Analysis,
+    repeats: &Repeats,
+) -> Value {
+    assert_eq!(repeats.commit_seconds.len(), arguments.repeats);
+    assert_eq!(repeats.prove_seconds.len(), arguments.repeats);
+    assert_eq!(repeats.verify_seconds.len(), arguments.repeats);
+    assert_eq!(repeats.argument_bytes.len(), arguments.repeats);
     let verifier_threads = crate::with_verifier(arguments.serial_verifier, zo0k::parallel::threads);
     assert!(!arguments.serial_verifier || verifier_threads == 1);
     assert!(zo0k::parallel::threads() >= verifier_threads);
@@ -189,24 +262,40 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let report = object([
         ("field", F::NAME.to_json()),
         ("hash", H::NAME.to_json()),
-        ("variant", variant.to_json()),
-        ("parameters", parameters.to_json()),
+        ("variant", arguments.variant.to_json()),
+        ("parameters", protocol.parameters().to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
         ("verifier_threads", verifier_threads.to_json()),
         ("isa", protocol.cpu().isa().name().to_json()),
-        ("gpu", gpu.as_ref().map_or("none", Gpu::name).to_json()),
-        ("gpu_dispatches", gpu.as_ref().map_or(0, Gpu::dispatches).to_json()),
+        ("profile", protocol.cpu().profile().name.to_json()),
+        ("gpu", gpu.map_or("none", Gpu::name).to_json()),
+        ("gpu_dispatches", gpu.map_or(0, Gpu::dispatches).to_json()),
         ("repeats", arguments.repeats.to_json()),
-        ("commit_seconds", median(commit_times).to_json()),
-        ("prove_seconds", median(prove_times).to_json()),
-        ("verify_seconds", median(verify_times).to_json()),
-        ("argument_bytes", median(sizes).to_json()),
+        ("commit_seconds", median(repeats.commit_seconds.clone()).to_json()),
+        ("prove_seconds", median(repeats.prove_seconds.clone()).to_json()),
+        ("verify_seconds", median(repeats.verify_seconds.clone()).to_json()),
+        ("commit_seconds_each", repeats.commit_seconds.to_json()),
+        ("prove_seconds_each", repeats.prove_seconds.to_json()),
+        ("verify_seconds_each", repeats.verify_seconds.to_json()),
+        ("argument_bytes", median(repeats.argument_bytes.clone()).to_json()),
         ("expected_argument_bytes", costs.expected_argument_bytes.to_json()),
         ("iop_bytes", costs.iop_bytes.to_json()),
         ("soundness_bits", analysis.soundness.total_bits.to_json()),
     ]);
-    println!("{}", report.sorted().to_string_pretty());
-    Ok(())
+    match arguments.seed {
+        Some(seed) => with_prover_seed(report, seed),
+        None => report,
+    }
+}
+
+fn with_prover_seed(report: Value, seed: u64) -> Value {
+    let Value::Object(mut entries) = report else {
+        unreachable!("a report is an object");
+    };
+    assert!(entries.iter().all(|(key, _)| key != "prover_seed"));
+    entries.push(("prover_seed".to_string(), prover_seed_text(seed).to_json()));
+    assert!(entries.len() > 1);
+    Value::Object(entries)
 }
 
 pub fn verify(directory: &Path, cpu: Cpu) -> Result<()> {

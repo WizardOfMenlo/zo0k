@@ -1,4 +1,5 @@
-use zo0k::hash::Domain;
+use zo0k::arch::{Isa, kernels};
+use zo0k::hash::{Digest, Domain};
 use zo0k::{Blake3, Field, Gf2_128, Hasher, Keccak256, Rng, blake3, keccak};
 
 const KEY: [u8; 32] = *b"whats the Elvish word for friend";
@@ -72,6 +73,20 @@ const PIECE_LENS: [usize; 4] = [1, 7, 64, 1000];
 
 const XOF_READ_LENS: [usize; 11] = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 89];
 
+const BATCH_LANES_MAX: usize = 37;
+
+const POW_WINDOW: u64 = 64;
+
+const POW_BLAKE3_BITS_MIN: u32 = 33;
+
+const POW_KECCAK256_BITS_MIN: u32 = 28;
+
+pub const POW_LADDER_BITS_MIN: u32 = 13;
+
+const POW_LADDER_BITS_MAX: u32 = 32;
+
+const POW_LADDER_ROWS: usize = 20;
+
 const KECCAK_256: [(usize, &str); 13] = [
     (0, "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"),
     (1, "bc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a"),
@@ -88,7 +103,7 @@ const KECCAK_256: [(usize, &str); 13] = [
     (4097, "59d5015ba6ac9c99a37af8425c89d4236df348aee58f4e9e9ddd6e75330e8611"),
 ];
 
-const BLAKE3_KEYED: [(usize, &str); 12] = [
+const BLAKE3_KEYED: [(usize, &str); 15] = [
     (0, "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26"),
     (1, "6d7878dfff2f485635d39013278ae14f1454b8c0a3a2d34bc1ab38228a80c95b"),
     (63, "bb1eb5d4afa793c1ebdd9fb08def6c36d10096986ae0cfe148cd101170ce37ae"),
@@ -101,13 +116,19 @@ const BLAKE3_KEYED: [(usize, &str); 12] = [
     (2049, "9f29700902f7c86e514ddc4df1e3049f258b2472b6dd5267f61bf13983b78dd5"),
     (4096, "befc660aea2f1718884cd8deb9902811d332f4fc4a38cf7c7300d597a081bfc0"),
     (8193, "954a2a75420c8d6547e3ba5b98d963e6fa6491addc8c023189cc519821b4a1f5"),
+    (16384, "9e9fc4eb7cf081ea7c47d1807790ed211bfec56aa25bb7037784c13c4b707b0d"),
+    (31744, "efa53b389ab67c593dba624d898d0f7353ab99e4ac9d42302ee64cbf9939a419"),
+    (102400, "1c35d1a5811083fd7119f5d5d1ba027b4d01c0c6c49fb6ff2cf75393ea5db4a7"),
 ];
 
-const BLAKE3_PLAIN: [(usize, &str); 4] = [
+const BLAKE3_PLAIN: [(usize, &str); 7] = [
     (0, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"),
     (1, "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"),
     (1024, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"),
     (3073, "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"),
+    (16384, "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"),
+    (31744, "62b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47"),
+    (102400, "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"),
 ];
 
 const XOF_PREFIX: &str = "357dc55de0c7e382c900fd6e320acc04146be01db6a8ce7210b7189bd664ea69362396b77fdc0d2634a552970843722066c3c15902ae5097e00ff53f1e116f1cd5352720113a837ab2452cafbde4d54085d9cf5d21ca613071551b25d52e69d6c81123872b6f19cd3bc1333edf0c52b94de23ba772cf82636cff4542540a7738d5b93052f650937d4ccc06fde34cd9b002cdb2b4ca347bf78646951682db460f75e8642508ab9add0c1f624567f7528aefd001e49d8c625b754409726de6f7e486880f6a09518e416245ef53dfd1a1260d898b25434990dbd83ff3b02da432ea4a55af778167eec37aad66d6b5f8144439fddd508da09b7897b19b8c23e9647634c85fc393d43ff845f8e49f62b0a972fe182600783d4b794faa8139dd21ab92c450bfd3ca7ceacea13f3206689b0fff2bbfcb9c3dbec717f10387c1cefdeecb";
@@ -142,7 +163,7 @@ const RNG_BELOW: [(usize, usize); 10] = [
     (6, 1),
 ];
 
-const HASHER_BLAKE3: [(usize, usize, &str); 15] = [
+const HASHER_BLAKE3: [(usize, usize, &str); 21] = [
     (0, 0, "b61d3085c7ea5894c541523cae9d0b1c01034f1666d3df7eefb3a3612b9880fe"),
     (0, 3, "f41c2e5225b708ad16c11db3725e7a8f024680c63a28df6f4579395d16d15070"),
     (0, 2000, "952dd426b8ba85780dab24b57ec78a72c974f92bfe82f573449d047059d07e45"),
@@ -158,9 +179,15 @@ const HASHER_BLAKE3: [(usize, usize, &str); 15] = [
     (4, 0, "345fa593424b1fb5c362f4e3d5ac291bbaf054a28d4d37d062cd496dc9a4f317"),
     (4, 3, "7ecceb87113a2b7f31148b2d8fb3af3b39b5a0ff708bd2657f3e00174dc78373"),
     (4, 2000, "361405f8635a6cb13af6d5a2dea1c84c39b21f1e27180d5021c92d994eab05b5"),
+    (0, 1025, "3babe70daec3c6a54f5e9c022fe3c232e3fe665943e6cf0581af04a52c7d367a"),
+    (0, 3073, "c61e0174f2f22b843d8922e1c7bce42adb99f1963eb65394d19daf3c5b5fb8bb"),
+    (0, 5121, "9c45163b3eff737ac4a2107b5d631b58ba13fac34c39e838feb3d9e4cfae81e9"),
+    (2, 1025, "05011fabb77c8b9ef11393b8bed5e46a28385c23fdba55647c0a8b50dfbae939"),
+    (2, 3073, "9c3a65e052333f6929c58476ae2fda4c109999a7e0dcdf746a7e849645fd0360"),
+    (2, 5121, "eadc81afef03529a7af81b92fe86c63e6327d22094023a1064e086f8063b2178"),
 ];
 
-const HASHER_KECCAK256: [(usize, usize, &str); 15] = [
+const HASHER_KECCAK256: [(usize, usize, &str); 27] = [
     (0, 0, "88fd017a5b4b1ee9731ef94afb6d2d3cda2d6cdd294b007749ffe36f907e159d"),
     (0, 3, "88f154cb8fe21b74b653988c26ab506ae502fddf82017df26eac54a290b3a24b"),
     (0, 2000, "0cd4341cf54002a83a851500dde569ae260da994820c9c94f322e6d124a1892e"),
@@ -176,6 +203,101 @@ const HASHER_KECCAK256: [(usize, usize, &str); 15] = [
     (4, 0, "a75bc89cf2b8f2a04ab0a1c9da6e0f65e1d9231a202aca8b269b7088b0232332"),
     (4, 3, "b7b62f095ca11aa45d82e73602da20419a4f6491470619f3b803b7f37ca7dc93"),
     (4, 2000, "b546419f480b984f5043f71de5b934ef5bd43218ee04c3ac177ee8054711e3ac"),
+    (0, 103, "874f0d550724bc2572ab1d39703383c7524c2d59c501d3e7674cab2f9428fc2e"),
+    (0, 104, "8116cbf3185043aab5d1fc213d089a74cf230753499bd64046bbd866af9f6480"),
+    (2, 103, "a4e30cb4954c7fc2f8f1a483cd5ee110ee7199f893ca8c14a76ff5612cbba327"),
+    (2, 104, "8479fac396d81f22bf979b1fe90766db9d53c984cce91a48f7e78acd31b04afc"),
+    (0, 239, "b01bf6969729a3a6e91fe080e962d7677cfcf50319411ace86c4f2ca7694a2af"),
+    (0, 240, "6e817e46f67147c869f8678cb74bf4296519d73d47eef8a52b4dad54830ecb9a"),
+    (0, 375, "116e4b149a05d46292e0794404ecc76f08b72112461e6d3227f91d94d74c9982"),
+    (0, 376, "2e0c84d49668bf7c030099bac71c90fd7b12cde174973f5496023d6d456f27e4"),
+    (2, 239, "e51b42ae2c1c1e5a017380af6ec312b4be6b7254e62c76c2aef6e6335dabfe78"),
+    (2, 240, "20d717830503060b849991c58b5804fa25415a653ca7be46721165af047b71f6"),
+    (2, 375, "80b786cceee953330468f0dab3fc1487a88085f5d6e3b3cb667d360b7d69c9c8"),
+    (2, 376, "9ac3bfecc943efe1049eed5dbc6bcb843aa812403bced27a71f0bc2eafad0f77"),
+];
+
+const POW_BLAKE3: [(u64, u64, u32); 5] = [
+    (0x243f_6a88_85a3_08d3, 0x85f9_6854, 33),
+    (0x243f_6a88_860e_6d91, 0x1_0000_0022, 34),
+    (0x243f_6a88_85a3_08d3, 0xfedc_ba9a_bff5_5815, 36),
+    (0x243f_6a8a_8106_3687, 0x1_0000_0000, 33),
+    (0x243f_6a8e_365d_eace, 0x8000_0000, 34),
+];
+
+const POW_KECCAK256: [(u64, u64, u32); 3] = [
+    (0x243f_6a88_85a3_08d3, 0x0287_c8d0, 29),
+    (0x243f_6a88_85dd_9e25, 0x1_0000_0015, 28),
+    (0x243f_6a88_85a3_08d3, 0xfedc_ba98_8404_c2d0, 28),
+];
+
+const POW_BLAKE3_LADDER_LOW: [(u64, u64, u32); POW_LADDER_ROWS] = [
+    (0x243f_6a88_85a3_08d3, 0x1689, 13),
+    (0x243f_6a88_85a3_08d3, 0x1_0784, 14),
+    (0x243f_6a88_85a3_08d3, 0xd8fd, 15),
+    (0x243f_6a88_85a3_08d3, 0x1_061d, 16),
+    (0x243f_6a88_85a3_08d3, 0x6d73, 17),
+    (0x243f_6a88_85a3_08d3, 0xe_3f26, 18),
+    (0x243f_6a88_85a3_08d3, 0xb_bb94, 19),
+    (0x243f_6a88_85a3_08d3, 0xd_e624, 20),
+    (0x243f_6a88_85a3_08d3, 0x18_af79, 21),
+    (0x243f_6a88_85a3_08d3, 0x147_f589, 22),
+    (0x243f_6a88_85a3_08d3, 0x28f_0c71, 23),
+    (0x243f_6a88_85a3_08d3, 0xbc_115e, 24),
+    (0x243f_6a88_85a3_08d3, 0x2c9_0b24, 25),
+    (0x243f_6a88_85a3_08d3, 0x19bb_2501, 26),
+    (0x243f_6a88_85a3_08d3, 0xb7f_3dbb, 27),
+    (0x243f_6a88_85a3_08d3, 0x122_89cb, 28),
+    (0x243f_6a88_85a3_08d3, 0x7895_e491, 29),
+    (0x243f_6a88_85a3_08d3, 0x6166_b955, 30),
+    (0x243f_6a88_85a3_08d5, 0x562e_b6d8, 31),
+    (0x243f_6a88_85a3_08d6, 0x9e26_2e68, 32),
+];
+
+const POW_BLAKE3_LADDER_HIGH: [(u64, u64, u32); POW_LADDER_ROWS] = [
+    (0x243f_6a88_85a3_08d3, 0x1_0000_1818, 13),
+    (0x243f_6a88_85a3_08d3, 0x1_0000_093e, 14),
+    (0x243f_6a88_85a3_08d3, 0x1_0000_114e, 15),
+    (0x243f_6a88_85a3_08d3, 0x1_0008_7217, 16),
+    (0x243f_6a88_85a3_08d3, 0x1_0004_0467, 17),
+    (0x243f_6a88_85a3_08d3, 0x1_000b_82fc, 18),
+    (0x243f_6a88_85a3_08d3, 0x1_0003_2e55, 19),
+    (0x243f_6a88_85a3_08d3, 0x1_004d_67c5, 20),
+    (0x243f_6a88_85a3_08d3, 0x1_00b3_8326, 21),
+    (0x243f_6a88_85a3_08d3, 0x1_006c_a26a, 22),
+    (0x243f_6a88_85a3_08d3, 0x1_0058_189d, 23),
+    (0x243f_6a88_85a3_08d3, 0x1_021c_11bc, 24),
+    (0x243f_6a88_85a3_08d3, 0x1_0560_3381, 25),
+    (0x243f_6a88_85a3_08d3, 0x1_0838_3c5a, 26),
+    (0x243f_6a88_85a3_08d3, 0x1_1421_0330, 27),
+    (0x243f_6a88_85a3_08d3, 0x1_2139_3f31, 28),
+    (0x243f_6a88_85a3_08d3, 0x1_28b8_eb8e, 29),
+    (0x243f_6a88_85a3_08d3, 0x1_fb6c_77e6, 30),
+    (0x243f_6a88_85a3_08d3, 0x1_188e_37b8, 31),
+    (0x243f_6a88_85a3_08d3, 0x1_0ef2_a0fd, 32),
+];
+
+const POW_KECCAK256_LADDER: [(u64, u64, u32); POW_LADDER_ROWS] = [
+    (0x243f_6a88_85a3_08d3, 0x228d, 13),
+    (0x243f_6a88_85a3_08d3, 0x2aa8, 14),
+    (0x243f_6a88_85a3_08d3, 0x1_e2e2, 15),
+    (0x243f_6a88_85a3_08d3, 0x2_afd5, 16),
+    (0x243f_6a88_85a3_08d3, 0x2_fb7c, 17),
+    (0x243f_6a88_85a3_08d3, 0x150b, 18),
+    (0x243f_6a88_85a3_08d3, 0x2_4410, 19),
+    (0x243f_6a88_85a3_08d3, 0x41_98a2, 20),
+    (0x243f_6a88_85a3_08d3, 0x47_5601, 21),
+    (0x243f_6a88_85a3_08d3, 0x88_5bb1, 22),
+    (0x243f_6a88_85a3_08d3, 0x103_a81b, 23),
+    (0x243f_6a88_85a3_08d3, 0x1bb_1cbb, 24),
+    (0x243f_6a88_85a3_08d3, 0x586_105e, 25),
+    (0x243f_6a88_85a3_08d3, 0xd4_792d, 26),
+    (0x243f_6a88_85a3_08d3, 0xb8b_7492, 27),
+    (0x243f_6a88_85a3_08d3, 0xa18_653c, 28),
+    (0x243f_6a88_85a3_08d3, 0x287_c8d0, 29),
+    (0x243f_6a88_85a3_08d3, 0x8f78_3a3a, 30),
+    (0x243f_6a88_85a3_08d3, 0xd08c_7605, 31),
+    (0x243f_6a88_85a3_08d6, 0x9457_1226, 32),
 ];
 
 pub fn check() -> Result<(), String> {
@@ -187,6 +309,13 @@ pub fn check() -> Result<(), String> {
     check_rng()?;
     check_hasher::<Blake3>(&HASHER_BLAKE3)?;
     check_hasher::<Keccak256>(&HASHER_KECCAK256)?;
+    check_hasher_tiers::<Blake3>(&HASHER_BLAKE3)?;
+    check_hasher_tiers::<Keccak256>(&HASHER_KECCAK256)?;
+    check_pow::<Blake3>(&POW_BLAKE3, POW_BLAKE3_BITS_MIN)?;
+    check_pow::<Keccak256>(&POW_KECCAK256, POW_KECCAK256_BITS_MIN)?;
+    check_pow_ladder::<Blake3>(&POW_BLAKE3_LADDER_LOW, 0, u32::MAX as u64)?;
+    check_pow_ladder::<Blake3>(&POW_BLAKE3_LADDER_HIGH, 1 << 32, u64::MAX)?;
+    check_pow_ladder::<Keccak256>(&POW_KECCAK256_LADDER, 0, u64::MAX)?;
     Ok(())
 }
 
@@ -363,8 +492,9 @@ fn check_rng() -> Result<(), String> {
     Ok(())
 }
 
-fn check_hasher<H: Hasher>(table: &[(usize, usize, &str); 15]) -> Result<(), String> {
-    assert!(table.len() == DOMAINS.len() * 3);
+fn check_hasher<H: Hasher>(table: &[(usize, usize, &str)]) -> Result<(), String> {
+    assert!(table.len() >= DOMAINS.len() * 3);
+    assert!(table.iter().all(|row| row.0 < DOMAINS.len() && row.2.len() == 64));
     for &(domain_index, len_bytes, expected) in table {
         let domain = DOMAINS[domain_index];
         let bytes = input(len_bytes);
@@ -384,4 +514,108 @@ fn check_hasher<H: Hasher>(table: &[(usize, usize, &str); 15]) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+fn check_hasher_tiers<H: Hasher>(table: &[(usize, usize, &str)]) -> Result<(), String> {
+    assert!(table.len() >= DOMAINS.len() * 3);
+    assert!(table.iter().all(|row| row.0 < DOMAINS.len() && row.2.len() == 64));
+    for &(domain_index, len_bytes, expected) in table {
+        let domain = DOMAINS[domain_index];
+        let bytes = input(len_bytes);
+        let lanes = bytes.repeat(BATCH_LANES_MAX);
+        for &isa in Isa::available() {
+            let label = format!("{} {domain:?} len {len_bytes} on tier {}", H::NAME, isa.name());
+            expect(&label, &kernels::hash::<H>(isa, domain, &bytes), expected)?;
+            for count in 1..=BATCH_LANES_MAX {
+                let mut out = vec![[0u8; 32]; count];
+                let inputs = &lanes[..count * len_bytes];
+                kernels::hash_equal_len_batch::<H>(isa, domain, inputs, len_bytes, &mut out);
+                if let Some(lane) = out.iter().position(|digest| hex(digest) != expected) {
+                    return expect(
+                        &format!("{label}, lane {lane} of a batch of {count}"),
+                        &out[lane],
+                        expected,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pow_seed(seed_word: u64) -> Digest {
+    let mut seed = [0u8; 32];
+    for word in seed.as_chunks_mut::<8>().0 {
+        *word = seed_word.to_le_bytes();
+    }
+    assert!(seed[..8] == seed[24..] && seed[..8] == seed_word.to_le_bytes());
+    seed
+}
+
+fn expect_nonce<H: Hasher>(
+    isa: Isa,
+    seed_word: u64,
+    bits: u32,
+    start: u64,
+    count: usize,
+    expected: Option<u64>,
+) -> Result<(), String> {
+    assert!(bits <= 64 && count >= 1);
+    assert!(start <= u64::MAX - (count as u64 - 1));
+    let found = kernels::find_pow_nonce::<H>(isa, &pow_seed(seed_word), bits, start, count);
+    if found == expected {
+        return Ok(());
+    }
+    Err(format!(
+        "{} proof of work seed {seed_word:#x} on tier {}: the first nonce of {bits} bits among {count} from {start:#x} is {found:?}, expected {expected:?}",
+        H::NAME,
+        isa.name()
+    ))
+}
+
+fn check_pow<H: Hasher>(table: &[(u64, u64, u32)], bits_min: u32) -> Result<(), String> {
+    assert!(!table.is_empty() && bits_min >= 1);
+    assert!(table.iter().all(|row| row.1 >= POW_WINDOW && row.1 <= u64::MAX - POW_WINDOW));
+    let window = POW_WINDOW as usize;
+    for &(seed_word, nonce, bits) in table {
+        assert!(bits >= bits_min && bits < 64);
+        for &isa in Isa::available() {
+            let scored = kernels::pow_bits::<H>(isa, &pow_seed(seed_word), nonce);
+            if scored != bits {
+                return Err(format!(
+                    "{} proof of work seed {seed_word:#x} nonce {nonce:#x} on tier {}: {scored} bits, expected {bits}",
+                    H::NAME,
+                    isa.name()
+                ));
+            }
+            for back in 0..=window {
+                let start = nonce - back as u64;
+                expect_nonce::<H>(isa, seed_word, bits, start, back + 1, Some(nonce))?;
+                expect_nonce::<H>(isa, seed_word, bits, start, back + 1 + window, Some(nonce))?;
+                expect_nonce::<H>(isa, seed_word, bits + 1, start, back + 1, None)?;
+                expect_nonce::<H>(isa, seed_word, bits + 1, start, back + 1 + window, None)?;
+                if back >= 1 {
+                    expect_nonce::<H>(isa, seed_word, bits, start, back, None)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_pow_ladder<H: Hasher>(
+    table: &[(u64, u64, u32); POW_LADDER_ROWS],
+    nonce_min: u64,
+    nonce_max: u64,
+) -> Result<(), String> {
+    const { assert!(POW_LADDER_BITS_MIN + POW_LADDER_ROWS as u32 == POW_LADDER_BITS_MAX + 1) };
+    const { assert!(POW_BLAKE3_BITS_MIN <= POW_LADDER_BITS_MAX + 1) };
+    const { assert!(POW_KECCAK256_BITS_MIN <= POW_LADDER_BITS_MAX + 1) };
+    assert!(nonce_min <= nonce_max);
+    for (index, &(_, nonce, bits)) in table.iter().enumerate() {
+        assert!(bits == POW_LADDER_BITS_MIN + index as u32);
+        assert!(nonce >= POW_WINDOW && nonce - POW_WINDOW >= nonce_min);
+        assert!(nonce <= u64::MAX - POW_WINDOW && nonce + POW_WINDOW <= nonce_max);
+    }
+    check_pow::<H>(table, POW_LADDER_BITS_MIN)
 }

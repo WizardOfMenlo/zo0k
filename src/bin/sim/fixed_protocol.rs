@@ -430,6 +430,154 @@ pub fn cpus_agree() -> Result<(), String> {
     agree_on_cpus::<Gf2_128, Blake3>(transposed, hiding, &ends, 0x5eed_0307)
 }
 
+type Fingerprint = (String, usize, String, String);
+
+const RECORDED_LEN_BYTES_MIN: usize = 128 << 10;
+const RECORDED_WIDE_QUERIES_MIN: usize = 20;
+
+const RECORDED_PROOFS: [(&str, usize, &str, &str); 12] = [
+    (
+        "gf2_256/blake3/ZeroKnowledge/9",
+        12520,
+        "e443f8b7c72dc862c894e492b30ab49125a440d3adaa0f7b3598ec97d9df687b",
+        "33ffcc277a13bb1cd8d2d431c5afb4a20de6aaa9423662e506319ae7afd1e92b",
+    ),
+    (
+        "gf2_128/blake3/ZeroKnowledge/9",
+        8392,
+        "65644e44355980659c7d9ba07d8e01c3919fe1e9b44aa8a9dbf4570a8f7722a2",
+        "c67143d515e12129ebf9588deaebc1c3f3b80c734f0cb462d80d90a0d60370ed",
+    ),
+    (
+        "gf2_256/keccak256/ZeroKnowledge/9",
+        12776,
+        "62a7449c2af8303161993fa6ba020fa0e64e36682f7625b8d6c187119468f9e9",
+        "7c412bd1699d4e07f6e54a920339e50d38a52f0e3463e830bfe07dbb7f31a7ef",
+    ),
+    (
+        "gf2_128/keccak256/ZeroKnowledge/9",
+        8488,
+        "a112eaf53cd70ace6a6b33d2e9bf2e3366f5c5c731182e9f4a35186e4c3a5210",
+        "55e125cbf40f67c5c28baadfcfc3937be0b94057d8196e4bb9c885334c30aa6e",
+    ),
+    (
+        "gf2_256/blake3/Baseline/9",
+        9952,
+        "f242dc40d57c676fb908ceb3223fe7e163948b45488312f03af7f4be3da1c218",
+        "f6e401b770de9b55e17c1155166354c07560bec7861d9fc440c235f805e861d8",
+    ),
+    (
+        "gf2_128/blake3/Baseline/9",
+        7184,
+        "c33257680496e8da0c68a85827994025508144d0dcb7e726080ee6e35b4f6406",
+        "c0308ce32ac50ba4d43a1540addf119679b51629cacdc73ff18daa74e5ea7c15",
+    ),
+    (
+        "gf2_256/keccak256/Baseline/9",
+        9696,
+        "a5ee1fbe4d1672120eecf014bef826ae15196694ae1d826a6444b5c11216f122",
+        "7fb015741647be111e8238728c79f70a8c24ec89a0a89040698d8dfb5305a107",
+    ),
+    (
+        "gf2_128/keccak256/Baseline/9",
+        6928,
+        "46c01648eefeb8de2b378c219a3deebbf5996a824433280b5502d9dec8cb282e",
+        "889910191bca7f044f035a6d4f976f5d715687fe9cbce725225946e61c6e8899",
+    ),
+    (
+        "gf2_128/blake3/ZeroKnowledge/15",
+        35232,
+        "aa1ec6f4ac1bfaa24cd402431bcd7bd33b3275ed7beafadcbfd2a7ff6685c19f",
+        "5e3125b8ef3260b912a9e8e86e1a63a68d58c7034312ba222f449271113de864",
+    ),
+    (
+        "gf2_256/keccak256/Baseline/15",
+        46664,
+        "2be74d209a9d48578eb93c70f229852d9e945856efa1a255502b2ac55c14efd4",
+        "89b184db463392c87c0ef5f47648e855d828228180f08b58a76499069c6dbb6a",
+    ),
+    (
+        "gf2_256/blake3/ZeroKnowledge/12",
+        160096,
+        "ea34c6a62f79f7eadeb3f21fd9dfd0cfeb6a719dd1edee339f9506ba1135fba3",
+        "21f480f0f64689adf64eb7bd40a6f8fc0e9c0bfb37a707dfbe02c6794a6ea7e1",
+    ),
+    (
+        "gf2_128/blake3/ZeroKnowledge/17",
+        66128,
+        "7479ca10dcf0fa5a690a709114cde1cccfd83c29afcc18eda35acc8002d32a6b",
+        "73cc5532f2d71d88d046d63e9fae27c7720c1b7d35fdb0a4b8035d85d29b970e",
+    ),
+];
+
+fn hex(bytes: &[u8]) -> String {
+    let text: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(text.len(), 2 * bytes.len());
+    text
+}
+
+fn fingerprint<F: RsField, H: Hasher>(
+    parameters: Parameters,
+    variant: Variant,
+    seed: u64,
+) -> Result<Fingerprint, String> {
+    let n = parameters.num_variables;
+    let tag = format!("{}/{}/{variant:?}/{n}", F::NAME, H::NAME);
+    let mut prng = Prng::new(seed);
+    let (table, point): (Vec<F>, Vec<F>) = (uniforms(&mut prng, 1 << n), uniforms(&mut prng, n));
+    let protocol = Protocol::<F, H>::with_variant(parameters, variant).map_err(|e| format!("{tag}: {e}"))?;
+    let instance = prove(&protocol, table, &point, [9; 32]).map_err(|e| format!("{tag}: {e}"))?;
+    verify(&protocol, &instance).map_err(|e| format!("{tag}: {e}"))?;
+    let (commitment, proof) = (&instance.commitment.0[..], &instance.proof.0[..]);
+    assert!(!commitment.is_empty() && !proof.is_empty());
+    Ok((tag, proof.len(), hex(&zo0k::blake3::hash(commitment)), hex(&zo0k::blake3::hash(proof))))
+}
+
+fn fingerprints() -> Result<Vec<Fingerprint>, String> {
+    let (hiding, plain) = (Variant::ZeroKnowledge, Variant::Baseline);
+    let mut proofs = Vec::with_capacity(RECORDED_PROOFS.len());
+    for variant in [hiding, plain] {
+        proofs.push(fingerprint::<Gf2_256, Blake3>(ground::<Gf2_256>(variant)?, variant, 0x5eed_0301)?);
+        proofs.push(fingerprint::<Gf2_128, Blake3>(ground::<Gf2_128>(variant)?, variant, 0x5eed_0302)?);
+        proofs.push(fingerprint::<Gf2_256, Keccak256>(ground::<Gf2_256>(variant)?, variant, 0x5eed_0303)?);
+        proofs.push(fingerprint::<Gf2_128, Keccak256>(ground::<Gf2_128>(variant)?, variant, 0x5eed_0304)?);
+    }
+    proofs.push(fingerprint::<Gf2_128, Blake3>(large::<Gf2_128>(hiding)?, hiding, 0x5eed_0305)?);
+    proofs.push(fingerprint::<Gf2_256, Keccak256>(large::<Gf2_256>(plain)?, plain, 0x5eed_0306)?);
+    let mut wide = parameters::<Gf2_256>(12, &[(8, 512)], 0, hiding)?;
+    wide.stages[0].queries = wide.stages[0].queries.max(RECORDED_WIDE_QUERIES_MIN);
+    proofs.push(fingerprint::<Gf2_256, Blake3>(wide, hiding, 0x5eed_0308)?);
+    let _guard = ThreadsGuard::set(TRANSPOSED_THREADS);
+    let transposed = parameters::<Gf2_128>(17, &[(1, 140000), (3, 20000), (3, 2500)], 0, hiding)?;
+    assert!(transposed.stages[0].queries >= TRANSPOSED_QUERIES_MIN);
+    proofs.push(fingerprint::<Gf2_128, Blake3>(transposed, hiding, 0x5eed_0307)?);
+    assert!(proofs.len() >= 10 && proofs.iter().all(|proof| proof.1 > 32));
+    Ok(proofs)
+}
+
+pub fn recorded_proofs() -> Result<(), String> {
+    let proofs = fingerprints()?;
+    ensure(proofs.iter().any(|proof| proof.1 > RECORDED_LEN_BYTES_MIN), || {
+        format!("no recorded proof is longer than {RECORDED_LEN_BYTES_MIN} bytes")
+    })?;
+    let mut differing = Vec::new();
+    for (proof, recorded) in proofs.iter().zip(RECORDED_PROOFS) {
+        let (tag, len, commitment, digest) = proof;
+        if tag != recorded.0 || commitment != recorded.2 {
+            differing.push(format!("{tag} from the commitment on"));
+        } else if (*len, digest.as_str()) != (recorded.1, recorded.3) {
+            differing.push(format!("{tag} in the proof"));
+        }
+    }
+    ensure(proofs.len() == RECORDED_PROOFS.len() && differing.is_empty(), || {
+        format!(
+            "{} proofs are recorded, {} are made, these differ: {differing:?}; all of them are now {proofs:?}",
+            RECORDED_PROOFS.len(),
+            proofs.len()
+        )
+    })
+}
+
 pub fn reference_proof(variant: Variant) -> Result<Vec<u8>, String> {
     let parameters = parameters::<Gf2_256>(9, &[(2, 1100), (3, 300)], 6, variant)?;
     let protocol =

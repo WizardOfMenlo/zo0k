@@ -195,12 +195,27 @@ fn with_verifier<T>(serial: bool, f: impl FnOnce() -> T) -> T {
     if serial { zo0k::parallel::with_single_thread(f) } else { f() }
 }
 
+fn warn_if_oversubscribed(threads: usize) {
+    assert!(threads <= zo0k::parallel::THREADS_MAX);
+    let Ok(available) = std::thread::available_parallelism() else {
+        return;
+    };
+    assert!(available.get() >= 1);
+    if threads > available.get() {
+        eprintln!(
+            "warning: --threads {threads} exceeds the {available} CPUs available to this process: times will \
+             be longer and noisier"
+        );
+    }
+}
+
 fn run(invocation: &Invocation) -> Result<()> {
     if let Some(threads) = invocation.threads {
         if threads > zo0k::parallel::THREADS_MAX {
             return Err(format!("--threads is at most {}", zo0k::parallel::THREADS_MAX).into());
         }
         zo0k::parallel::set_threads(threads);
+        warn_if_oversubscribed(threads);
     }
     let field = invocation.field.size();
     let matches = &invocation.matches;

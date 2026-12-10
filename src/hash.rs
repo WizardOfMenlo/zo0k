@@ -58,6 +58,7 @@ fn hash_rows_scratch<H: Hasher, F: Field>(
         start,
         count,
         CacheProfile::detect(),
+        Isa::detect().hash_lanes(),
         scratch,
         out,
         |inputs, input_len, dst| H::hash_equal_len_batch(Domain::MerkleLeaf, inputs, input_len, dst),

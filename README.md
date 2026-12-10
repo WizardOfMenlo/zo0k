@@ -53,15 +53,19 @@ applies only to that call on the current thread. Run `zo0k help` for all options
 Building needs Rust 1.88 or later and a 64-bit target. Bulk kernels dispatch at
 run time to the best instruction-set tier supported by the machine (`portable`,
 `aarch64-neon`, `aarch64-neon-aes`, `aarch64-neon-aes-sha3`,
-`x86_64-sse-pclmul`), and `bench`, `verify`, `r1cs-bench`, and `r1cs-verify`
-accept `--isa <ISA>` (and library users can pass `Protocol::with_cpu`) to pin a
-tier. Scalar field arithmetic uses carry-less multiplication instructions
+`x86_64-sse-pclmul`, `x86_64-avx2-pclmul`), and `bench`, `verify`,
+`r1cs-bench`, and `r1cs-verify` accept `--isa <ISA>` (and library users can
+pass `Protocol::with_cpu`) to pin a tier. On x86-64 the tier is detected when
+the program runs, whatever the build flags: `x86_64-sse-pclmul` needs
+PCLMULQDQ, SSE4.1 and SSSE3, and `x86_64-avx2-pclmul` needs AVX2 as well.
+Scalar field arithmetic uses carry-less multiplication instructions
 (PCLMULQDQ on x86-64, PMULL on AArch64) when the build enables them, and a slow
 portable implementation otherwise. `.cargo/config.toml` enables them. That file
 applies to builds in this repository only: a crate that depends on this one has
 to enable them itself, with `RUSTFLAGS="-C target-feature=+pclmulqdq"` on x86-64
 and `RUSTFLAGS="-C target-feature=+aes"` on AArch64, or with
-`RUSTFLAGS="-C target-cpu=native"`.
+`RUSTFLAGS="-C target-cpu=native"`. On x86-64 these flags choose the scalar
+arithmetic only: they do not change the tier of the bulk kernels.
 
 On macOS the prover can offload proofs of work and large Merkle commitments to
 the GPU, through Metal: pass `--gpu` to `bench` or `r1cs-bench`, or give a

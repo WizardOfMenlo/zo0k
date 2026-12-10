@@ -181,7 +181,7 @@ impl Hasher {
         self.push_stack(new_cv);
     }
 
-    pub(crate) fn update_with_isa(&mut self, isa: Isa, mut input: &[u8]) -> &mut Self {
+    pub fn update_with_isa(&mut self, isa: Isa, mut input: &[u8]) -> &mut Self {
         assert!(isa.is_supported());
         let multi_chunk = kernel::supports_multi_chunk(isa);
         while !input.is_empty() {
@@ -292,8 +292,13 @@ pub fn hash(input: &[u8]) -> [u8; OUT_LEN] {
     hash_with_key_words_isa(Isa::detect(), IV, 0, input)
 }
 
+pub fn keyed_hash_with_isa(isa: Isa, key: &[u8; KEY_LEN], input: &[u8]) -> [u8; OUT_LEN] {
+    assert!(isa.is_supported());
+    hash_with_key_words_isa(isa, words_from_key(key), KEYED_HASH, input)
+}
+
 pub fn keyed_hash(key: &[u8; KEY_LEN], input: &[u8]) -> [u8; OUT_LEN] {
-    hash_with_key_words_isa(Isa::detect(), words_from_key(key), KEYED_HASH, input)
+    keyed_hash_with_isa(Isa::detect(), key, input)
 }
 
 #[derive(Clone)]

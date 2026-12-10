@@ -3,10 +3,12 @@ mod analysis;
 mod cli;
 mod composed;
 mod confined;
+mod features;
 mod fields;
 mod fixed;
 mod fixed_protocol;
 mod gpu;
+mod guard;
 mod hashes;
 mod isa;
 mod json;
@@ -21,7 +23,7 @@ mod vectors;
 mod zk;
 
 use prng::mix;
-use report::{Ctx, Failure, guarded};
+use report::{Ctx, Failure, ensure, guarded, run_self};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::process::ExitCode;
@@ -32,7 +34,9 @@ const GATE_FRESH_SEEDS: usize = 1000;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
-const USAGE: &str = "usage: sim [--fresh N] | sim --seed S | sim --hunt [--seconds T]";
+const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]]";
+const UNKNOWN_ISA: &str = "x86_64-avx99";
+const FORCED_CHILD_SEED: u64 = 0xa;
 
 type OneOff = (&'static str, fn() -> Result<(), String>);
 
@@ -51,6 +55,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("reed_solomon_shapes_and_blocks", algebra::encodings),
         ("reed_solomon_batch_pow2", algebra::batch_pow2_encodings),
         ("isa_tiers_and_cache_profiles_agree", isa::tiers_and_profiles),
+        ("isa_tier_features_are_detected", features::tier_features_are_detected),
         ("zero_knowledge_rank_conditions", zk::zero_knowledge_fixed),
         ("parameters_recorded_layout", fixed::recorded_layout),
         ("parameters_invalid_rejected", fixed::invalid_parameters),
@@ -70,6 +75,9 @@ fn one_off_checks() -> Vec<OneOff> {
         ("single_thread_scope", threads::single_thread_scope),
         ("protocol_proofs_independent_of_threads", fixed_protocol::threads_agree),
         ("protocol_proofs_independent_of_cpu", fixed_protocol::cpus_agree),
+        ("sim_isa_flag_and_corpus_token", isa_flag_and_corpus_token),
+        ("isa_kernels_stay_in_bounds", guard::kernels_stay_in_bounds),
+        ("protocol_recorded_proofs", fixed_protocol::recorded_proofs),
         ("cpu_default_tier_is_confined", confined::default_tier_is_confined),
         ("gpu_proof_of_work_matches_cpu", gpu::searches),
         ("gpu_merkle_matches_cpu", gpu::merkle),
@@ -95,11 +103,15 @@ fn one_off_checks() -> Vec<OneOff> {
     ]
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Gate { fresh: usize },
     Seed(u64),
     Hunt { seconds: u64 },
+    Guard(guard::Stage),
 }
+
+type Replay = (u64, Option<Isa>);
 
 fn parse_seed(text: &str) -> Result<u64, String> {
     let parsed = match text.strip_prefix("0x") {
@@ -109,17 +121,58 @@ fn parse_seed(text: &str) -> Result<u64, String> {
     parsed.map_err(|_| format!("not a seed: {text:?}"))
 }
 
-fn parse_mode(arguments: &[String]) -> Result<Mode, String> {
-    let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+fn parse_mode(words: &[&str]) -> Result<Mode, String> {
     let number = |text: &str| text.parse::<u64>().map_err(|_| format!("not a number: {text:?}"));
-    match words.as_slice() {
+    match words {
         [] => Ok(Mode::Gate { fresh: GATE_FRESH_SEEDS }),
         ["--fresh", count] => Ok(Mode::Gate { fresh: number(count)? as usize }),
         ["--seed", seed] => Ok(Mode::Seed(parse_seed(seed)?)),
         ["--hunt"] => Ok(Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }),
         ["--hunt", "--seconds", seconds] => Ok(Mode::Hunt { seconds: number(seconds)? }),
+        ["--guard", stage] => guard::Stage::from_name(stage).map(Mode::Guard),
         _ => Err(format!("unknown arguments {words:?}")),
     }
+}
+
+fn split_isa(arguments: &[String]) -> Result<(Vec<&str>, Option<&str>), String> {
+    let mut rest = Vec::with_capacity(arguments.len());
+    let mut name = None;
+    let mut words = arguments.iter().map(String::as_str);
+    for _ in 0..arguments.len() {
+        let Some(word) = words.next() else { break };
+        if word != "--isa" {
+            rest.push(word);
+            continue;
+        }
+        let value = words.next().ok_or("--isa needs the name of a tier")?;
+        if name.replace(value).is_some() {
+            return Err("--isa is given twice".into());
+        }
+    }
+    assert!(rest.len() <= arguments.len());
+    assert!(name.is_none() || rest.len() + 2 == arguments.len());
+    Ok((rest, name))
+}
+
+fn parse_arguments(arguments: &[String]) -> Result<(Mode, Option<Isa>), String> {
+    let (rest, name) = split_isa(arguments)?;
+    let mode = parse_mode(&rest)?;
+    let Some(name) = name else {
+        return Ok((mode, None));
+    };
+    let known: Vec<&str> = Isa::ALL.iter().map(|isa| isa.name()).collect();
+    assert!(!known.is_empty());
+    let isa = Isa::from_name(name)
+        .ok_or_else(|| format!("unknown isa {name:?}: the tiers are {}", known.join(", ")))?;
+    if matches!(mode, Mode::Guard(_)) {
+        return Err("--guard takes no --isa".into());
+    }
+    Ok((mode, Some(isa)))
+}
+
+fn isa_flag(forced: Option<Isa>) -> String {
+    assert!(forced.is_none_or(|isa| isa.is_supported()));
+    forced.map_or_else(String::new, |isa| format!(" --isa {}", isa.name()))
 }
 
 fn entropy_seed() -> u64 {
@@ -133,7 +186,7 @@ fn entropy_seed() -> u64 {
     seed
 }
 
-pub fn run_scenario(seed: u64, verbose: bool) -> Result<usize, Failure> {
+pub fn run_scenario(seed: u64, verbose: bool, forced: Option<Isa>) -> Result<usize, Failure> {
     type Module = fn(&mut Ctx) -> Result<(), Failure>;
     let modules: [(u64, Module); 12] = [
         (1, fields::scenario),
@@ -151,7 +204,7 @@ pub fn run_scenario(seed: u64, verbose: bool) -> Result<usize, Failure> {
     ];
     let mut checks = 0;
     for (stream, module) in modules {
-        let mut ctx = Ctx::new(mix(seed, stream), verbose);
+        let mut ctx = Ctx::new(mix(seed, stream), verbose, forced);
         let outcome = module(&mut ctx);
         checks += ctx.checks_run;
         outcome?;
@@ -160,35 +213,186 @@ pub fn run_scenario(seed: u64, verbose: bool) -> Result<usize, Failure> {
     Ok(checks)
 }
 
-fn repro(seed: u64) -> String {
-    format!("cargo run --release --bin sim -- --seed {seed:#018x}")
+fn repro(seed: u64, forced: Option<Isa>) -> String {
+    format!("cargo run --release --bin sim -- --seed {seed:#018x}{}", isa_flag(forced))
 }
 
-fn report_seed_failure(seed: u64, failure: &Failure) {
+fn report_seed_failure(seed: u64, forced: Option<Isa>, failure: &Failure) {
     assert!(!failure.check.is_empty());
-    println!("FAIL seed={seed:#018x} check={}: {} | repro: {}", failure.check, failure.detail, repro(seed));
+    let repro = repro(seed, forced);
+    println!("FAIL seed={seed:#018x} check={}: {} | repro: {repro}", failure.check, failure.detail);
 }
 
-fn load_corpus() -> Result<Vec<u64>, String> {
-    let text = std::fs::read_to_string(SEEDS_FILE).map_err(|e| format!("{SEEDS_FILE}: {e}"))?;
-    let mut seeds = Vec::new();
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
-        let token = line.split_whitespace().next().expect("a non-empty line has a token");
-        seeds.push(parse_seed(token)?);
+fn parse_corpus_line(line: &str) -> Result<Replay, String> {
+    let mut tokens = line.split_whitespace();
+    let seed = parse_seed(tokens.next().ok_or("a corpus line without a seed")?)?;
+    let check = tokens.next().unwrap_or("");
+    if check.starts_with("isa=") {
+        return Err(format!("{seed:#018x}: {check} stands before the name of the check"));
     }
-    assert!(seeds.len() <= text.lines().count());
-    Ok(seeds)
+    let third = tokens.next().unwrap_or("");
+    if let Some(stray) = tokens.find(|token| token.starts_with("isa=")) {
+        return Err(format!("{seed:#018x}: {stray} does not follow the name of the check"));
+    }
+    let Some(name) = third.strip_prefix("isa=") else {
+        return Ok((seed, None));
+    };
+    let isa = Isa::from_name(name).ok_or_else(|| format!("{seed:#018x}: unknown isa {name:?}"))?;
+    assert_eq!(isa.name(), name);
+    Ok((seed, Some(isa)))
 }
 
-fn append_corpus(seed: u64, check: &str) -> Result<(), String> {
+fn corpus_line(seed: u64, check: &str, forced: Option<Isa>) -> String {
+    assert!(!check.is_empty() && !check.contains(char::is_whitespace) && !check.starts_with("isa="));
+    let token = forced.map_or_else(String::new, |isa| format!(" isa={}", isa.name()));
+    let line = format!("{seed:#018x} {check}{token}");
+    assert!(line.split_whitespace().count() == 2 + usize::from(forced.is_some()));
+    line
+}
+
+fn load_corpus() -> Result<Vec<Replay>, String> {
+    let text = std::fs::read_to_string(SEEDS_FILE).map_err(|e| format!("{SEEDS_FILE}: {e}"))?;
+    let mut replays = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        replays.push(parse_corpus_line(line)?);
+    }
+    assert!(replays.len() <= text.lines().count());
+    Ok(replays)
+}
+
+fn append_corpus(seed: u64, check: &str, forced: Option<Isa>) -> Result<(), String> {
     let known = load_corpus()?;
-    if known.contains(&seed) {
+    if known.contains(&(seed, forced)) {
         return Ok(());
     }
+    let line = corpus_line(seed, check, forced);
     let mut file = OpenOptions::new().append(true).open(SEEDS_FILE).map_err(|e| e.to_string())?;
-    writeln!(file, "{seed:#018x} {check}").map_err(|e| e.to_string())?;
-    assert!(!check.is_empty());
+    writeln!(file, "{line}").map_err(|e| e.to_string())?;
+    assert!(parse_corpus_line(&line) == Ok((seed, forced)));
     Ok(())
+}
+
+fn corpus_tokens() -> Result<(), String> {
+    let portable = Some(Isa::Portable);
+    let cases: [(&str, Option<Replay>); 13] = [
+        ("0x7", Some((7, None))),
+        ("7 some_check", Some((7, None))),
+        ("0x7 some_check (a cause)", Some((7, None))),
+        ("0x7 some_check (isa=portable is a cause)", Some((7, None))),
+        ("0x7 some_check isa=portable", Some((7, portable))),
+        ("0x7 some_check isa=portable (a cause)", Some((7, portable))),
+        ("0x7 isa=portable some_check", None),
+        ("0x7 some_check (a cause) isa=portable", None),
+        ("0x7 some_check isa=portable isa=portable", None),
+        ("0x7 some_check isa=x86_64-avx99", None),
+        ("0x7 some_check isa=", None),
+        ("some_check isa=portable", None),
+        ("", None),
+    ];
+    for (line, expected) in cases {
+        let parsed = parse_corpus_line(line).ok();
+        ensure(parsed == expected, || format!("the corpus line {line:?} parses as {parsed:?}"))?;
+    }
+    for forced in Isa::ALL.into_iter().map(Some).chain([None]) {
+        let line = corpus_line(7, "some_check", forced);
+        let parsed = parse_corpus_line(&format!("{line} (a cause)"));
+        ensure(parsed == Ok((7, forced)), || format!("the corpus line {line:?} parses as {parsed:?}"))?;
+    }
+    let lacking = Isa::ALL.into_iter().find(|isa| !isa.is_supported());
+    let corpus: Vec<Replay> =
+        [(1, None), (2, portable)].into_iter().chain(lacking.map(|isa| (3, Some(isa)))).collect();
+    assert!(corpus.len() == 2 + usize::from(lacking.is_some()));
+    assert!(lacking.is_none_or(|isa| !Isa::available().contains(&isa)));
+    for forced in [None, portable, Some(Isa::detect())] {
+        let replays = corpus_replays(&corpus, forced);
+        ensure(replays == [(1, forced), (2, portable)], || {
+            format!("the corpus {corpus:?} is replayed as {replays:?} under {forced:?}")
+        })?;
+    }
+    Ok(())
+}
+
+fn argument_forms() -> Result<(), String> {
+    const { assert!(GATE_FRESH_SEEDS != 50 && HUNT_SECONDS_DEFAULT != 20) };
+    let portable = Some(Isa::Portable);
+    let accepted: [(&[&str], Mode, Option<Isa>); 6] = [
+        (&["--fresh", "50"], Mode::Gate { fresh: 50 }, None),
+        (&["--isa", "portable"], Mode::Gate { fresh: GATE_FRESH_SEEDS }, portable),
+        (&["--isa", "portable", "--fresh", "50"], Mode::Gate { fresh: 50 }, portable),
+        (&["--seed", "0x1", "--isa", "portable"], Mode::Seed(1), portable),
+        (&["--hunt", "--isa", "portable"], Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }, portable),
+        (&["--hunt", "--seconds", "20", "--isa", "portable"], Mode::Hunt { seconds: 20 }, portable),
+    ];
+    let rejected: [&[&str]; 6] = [
+        &["--isa"],
+        &["--fresh", "50", "--isa"],
+        &["--isa", "portable", "--isa", "portable"],
+        &["--isa", UNKNOWN_ISA],
+        &["--isa", "portable", "--guard", "kernels"],
+        &["--isa", "portable", "--bogus"],
+    ];
+    let parse = |words: &[&str]| {
+        let arguments: Vec<String> = words.iter().map(|word| word.to_string()).collect();
+        parse_arguments(&arguments)
+    };
+    for (words, mode, forced) in accepted {
+        let parsed = parse(words);
+        ensure(parsed == Ok((mode, forced)), || format!("the arguments {words:?} parse as {parsed:?}"))?;
+    }
+    for words in rejected {
+        let parsed = parse(words);
+        ensure(parsed.is_err(), || format!("the arguments {words:?} parse as {parsed:?}"))?;
+    }
+    for isa in Isa::ALL {
+        let parsed = parse(&["--seed", "0x1", "--isa", isa.name()]);
+        ensure(parsed == Ok((Mode::Seed(1), Some(isa))), || format!("--isa {isa} parses as {parsed:?}"))?;
+    }
+    assert!(Isa::from_name(UNKNOWN_ISA).is_none() && Isa::Portable.is_supported());
+    ensure(repro(7, portable).ends_with(" --seed 0x0000000000000007 --isa portable"), || {
+        format!("the repro line of a forced seed is {:?}", repro(7, portable))
+    })?;
+    ensure(!repro(7, None).contains("--isa") && tiers(portable).starts_with("--isa portable, "), || {
+        format!("the forced tier is misreported: {:?}, {:?}", repro(7, None), tiers(portable))
+    })
+}
+
+fn forced_children() -> Result<(), String> {
+    assert!(Isa::from_name(UNKNOWN_ISA).is_none());
+    let seed = format!("{FORCED_CHILD_SEED:#x}");
+    let ran = |arguments: &[&str]| {
+        let output = run_self(arguments)?;
+        Ok::<_, String>((output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned()))
+    };
+    let (code, printed) = ran(&["--seed", &seed, "--isa", UNKNOWN_ISA])?;
+    ensure(code == Some(2) && printed.is_empty(), || {
+        format!("--isa {UNKNOWN_ISA} exits with {code:?} after printing {printed:?}")
+    })?;
+    if let Some(lacking) = Isa::ALL.into_iter().find(|isa| !isa.is_supported()) {
+        let (code, printed) = ran(&["--seed", &seed, "--isa", lacking.name()])?;
+        let skip = format!("sim SKIP: this machine lacks isa {lacking}, ");
+        ensure(code == Some(0) && printed.starts_with(&skip) && printed.lines().count() == 1, || {
+            format!("--isa {lacking} exits with {code:?} after printing {printed:?}")
+        })?;
+    }
+    let (code, printed) = ran(&["--isa", "portable", "--seed", &seed])?;
+    let cpus: Vec<&str> = printed.lines().filter_map(|line| line.strip_prefix("  cpu ")).collect();
+    let detected = format!("{} ", Isa::detect());
+    let moved = cpus.iter().filter(|cpu| cpu.starts_with("portable ")).count();
+    let kept = cpus.iter().filter(|cpu| cpu.starts_with(&detected)).count();
+    let verdict = format!("sim PASS: seed {FORCED_CHILD_SEED:#018x} --isa portable, ");
+    let passed = printed.lines().last().is_some_and(|line| line.starts_with(&verdict));
+    let failure = printed.lines().find(|line| line.starts_with("FAIL")).unwrap_or("no check of it fails");
+    assert!(moved <= cpus.len() && kept <= cpus.len());
+    ensure(code == Some(0) && passed && moved > 0 && (kept == 0 || Isa::detect() == Isa::Portable), || {
+        format!("--isa portable --seed {seed} exits with {code:?} on the cpus {cpus:?}: {failure}")
+    })
+}
+
+fn isa_flag_and_corpus_token() -> Result<(), String> {
+    corpus_tokens()?;
+    argument_forms()?;
+    report::forced_cpus()?;
+    forced_children()
 }
 
 fn run_one_offs() -> (usize, usize) {
@@ -204,17 +408,45 @@ fn run_one_offs() -> (usize, usize) {
     (checks.len(), failures)
 }
 
-fn run_seeds(seeds: impl Iterator<Item = u64>) -> (usize, usize) {
+fn run_seeds(replays: impl Iterator<Item = Replay>) -> (usize, usize) {
     let (mut count, mut failures) = (0, 0);
-    for seed in seeds {
+    for (seed, forced) in replays {
         count += 1;
-        if let Err(failure) = run_scenario(seed, false) {
-            report_seed_failure(seed, &failure);
+        if let Err(failure) = run_scenario(seed, false, forced) {
+            report_seed_failure(seed, forced, &failure);
             failures += 1;
         }
     }
     assert!(failures <= count);
     (count, failures)
+}
+
+fn corpus_replays(corpus: &[Replay], forced: Option<Isa>) -> Vec<Replay> {
+    assert!(forced.is_none_or(|isa| isa.is_supported()));
+    let replays: Vec<Replay> = corpus
+        .iter()
+        .map(|&(seed, isa)| (seed, isa.or(forced)))
+        .filter(|(_, isa)| isa.is_none_or(|isa| isa.is_supported()))
+        .collect();
+    assert!(replays.len() <= corpus.len());
+    replays
+}
+
+fn run_corpus(forced: Option<Isa>) -> (usize, usize) {
+    let corpus = match load_corpus() {
+        Ok(corpus) => corpus,
+        Err(error) => {
+            println!("FAIL corpus: {error}");
+            return (1, 1);
+        }
+    };
+    let replays = corpus_replays(&corpus, forced);
+    let skipped = corpus.len() - replays.len();
+    if skipped > 0 {
+        println!("sim corpus: skipped {skipped} of {} seeds, this machine lacks their isa", corpus.len());
+    }
+    assert!(replays.len() <= corpus.len());
+    run_seeds(replays.into_iter())
 }
 
 fn arithmetic() -> &'static str {
@@ -228,64 +460,75 @@ fn arithmetic() -> &'static str {
     }
 }
 
-fn run_gate(fresh: usize) -> usize {
+fn tiers(forced: Option<Isa>) -> String {
+    let detected = format!("isa {} of {} tiers", Isa::detect().name(), Isa::available().len());
+    assert!(forced.is_none_or(|isa| isa.is_supported()));
+    match forced {
+        Some(isa) => format!("--isa {}, detected {detected}", isa.name()),
+        None => detected,
+    }
+}
+
+fn run_gate(fresh: usize, forced: Option<Isa>) -> usize {
     let start = Instant::now();
-    let (one_offs, one_off_failures) = run_one_offs();
-    let corpus = load_corpus().unwrap_or_else(|error| {
-        println!("FAIL corpus: {error}");
-        Vec::new()
-    });
-    let (corpus_count, corpus_failures) = run_seeds(corpus.into_iter());
+    let (one_offs, one_off_failures) = if forced.is_none() { run_one_offs() } else { (0, 0) };
+    let passed = if forced.is_none() {
+        format!("{}/{one_offs}", one_offs - one_off_failures)
+    } else {
+        "not run".to_string()
+    };
+    let (corpus_count, corpus_failures) = run_corpus(forced);
     let base = entropy_seed();
-    let (fresh_count, fresh_failures) = run_seeds((0..fresh as u64).map(|i| base.wrapping_add(i)));
+    let (fresh_count, fresh_failures) = run_seeds((0..fresh as u64).map(|i| (base.wrapping_add(i), forced)));
     let failures = one_off_failures + corpus_failures + fresh_failures;
     let verdict = if failures == 0 { "PASS" } else { "FAIL" };
     println!(
-        "sim {verdict}: one-offs {}/{one_offs}, corpus {}/{corpus_count}, fresh {}/{fresh_count} (seeds {base:#018x}..+{fresh}), {:.1} s, {} arithmetic, isa {} of {} tiers, {}",
-        one_offs - one_off_failures,
+        "sim {verdict}: one-offs {passed}, corpus {}/{corpus_count}, fresh {}/{fresh_count} (seeds {base:#018x}..+{fresh}), {:.1} s, {} arithmetic, {}, {}",
         corpus_count - corpus_failures,
         fresh_count - fresh_failures,
         start.elapsed().as_secs_f64(),
         arithmetic(),
-        Isa::detect().name(),
-        Isa::available().len(),
+        tiers(forced),
         gpu::describe(),
     );
     failures
 }
 
-fn run_single(seed: u64) -> usize {
-    println!("sim seed {seed:#018x}");
+fn run_single(seed: u64, forced: Option<Isa>) -> usize {
+    let flag = isa_flag(forced);
+    println!("sim seed {seed:#018x}{flag}");
     let start = Instant::now();
-    match run_scenario(seed, true) {
+    match run_scenario(seed, true, forced) {
         Ok(checks) => {
-            println!("sim PASS: seed {seed:#018x}, {checks} checks, {:.1} s", start.elapsed().as_secs_f64());
+            let seconds = start.elapsed().as_secs_f64();
+            println!("sim PASS: seed {seed:#018x}{flag}, {checks} checks, {seconds:.1} s");
             0
         }
         Err(failure) => {
-            report_seed_failure(seed, &failure);
+            report_seed_failure(seed, forced, &failure);
             1
         }
     }
 }
 
-fn run_hunt(seconds: u64) -> usize {
+fn run_hunt(seconds: u64, forced: Option<Isa>) -> usize {
     let start = Instant::now();
     let budget = Duration::from_secs(seconds);
     let base = entropy_seed();
-    println!("sim hunt: seeds from {base:#018x} for {seconds} s");
+    let flag = isa_flag(forced);
+    println!("sim hunt: seeds from {base:#018x} for {seconds} s{flag}");
     for i in 0..HUNT_SEEDS_MAX {
         if start.elapsed() >= budget {
             println!(
-                "sim PASS: hunt of {i} seeds {base:#018x}..+{i}, {:.1} s",
+                "sim PASS: hunt of {i} seeds {base:#018x}..+{i}{flag}, {:.1} s",
                 start.elapsed().as_secs_f64()
             );
             return 0;
         }
         let seed = base.wrapping_add(i);
-        if let Err(failure) = run_scenario(seed, false) {
-            report_seed_failure(seed, &failure);
-            if let Err(error) = append_corpus(seed, &failure.check) {
+        if let Err(failure) = run_scenario(seed, false, forced) {
+            report_seed_failure(seed, forced, &failure);
+            if let Err(error) = append_corpus(seed, &failure.check, forced) {
                 println!("FAIL corpus: cannot record {seed:#018x}: {error}");
             }
             return 1;
@@ -297,17 +540,23 @@ fn run_hunt(seconds: u64) -> usize {
 fn main() -> ExitCode {
     report::install_panic_hook();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let mode = match parse_mode(&arguments) {
-        Ok(mode) => mode,
+    let (mode, forced) = match parse_arguments(&arguments) {
+        Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("error: {error}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
+    if let Some(isa) = forced.filter(|isa| !isa.is_supported()) {
+        let available: Vec<&str> = Isa::available().iter().map(|isa| isa.name()).collect();
+        println!("sim SKIP: this machine lacks isa {}, it has {}", isa.name(), available.join(", "));
+        return ExitCode::SUCCESS;
+    }
     let failures = match mode {
-        Mode::Gate { fresh } => run_gate(fresh),
-        Mode::Seed(seed) => run_single(seed),
-        Mode::Hunt { seconds } => run_hunt(seconds),
+        Mode::Gate { fresh } => run_gate(fresh, forced),
+        Mode::Seed(seed) => run_single(seed, forced),
+        Mode::Hunt { seconds } => run_hunt(seconds, forced),
+        Mode::Guard(stage) => return guard::run_child(stage),
     };
     if failures == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

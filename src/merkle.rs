@@ -54,11 +54,13 @@ pub fn leaf_digest<H: Hasher, F: Field>(position: usize, column: impl IntoIterat
     hasher.finalize()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn hash_rows_scratch_with<F: Field>(
     rows: &[Vec<F>],
     start: usize,
     count: usize,
     profile: CacheProfile,
+    lanes: usize,
     scratch: &mut Vec<u8>,
     out: &mut [Digest],
     mut hash_batch: impl FnMut(&[u8], usize, &mut [Digest]),
@@ -66,7 +68,7 @@ pub(crate) fn hash_rows_scratch_with<F: Field>(
     assert!(!rows.is_empty());
     assert!(out.len() == count);
     let leaf_len_bytes = 8 + rows.len() * F::BYTES;
-    let tile_cap = profile.merkle_leaf_tile_len(leaf_len_bytes);
+    let tile_cap = profile.merkle_leaf_tile_len_for(leaf_len_bytes, lanes);
     let need_bytes = tile_cap * leaf_len_bytes;
     if scratch.len() < need_bytes {
         scratch.resize(need_bytes, 0);

@@ -1,9 +1,11 @@
 use crate::isa;
 use crate::prng::{Prng, mix};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::{Command, Output};
 use std::sync::Mutex;
 use std::time::Instant;
 use zo0k::Cpu;
+use zo0k::arch::Isa;
 
 static PANIC_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
 
@@ -20,6 +22,7 @@ pub struct Ctx {
 }
 
 const CPU_STREAM: u64 = 0x0063_7075;
+const FORCED_SEEDS: u64 = 64;
 
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
@@ -50,11 +53,54 @@ pub fn ensure(condition: bool, detail: impl FnOnce() -> String) -> Result<(), St
     if condition { Ok(()) } else { Err(detail()) }
 }
 
+pub fn run_self(arguments: &[&str]) -> Result<Output, String> {
+    assert!(!arguments.is_empty());
+    let binary = std::env::current_exe().map_err(|e| format!("no current executable: {e}"))?;
+    let output = Command::new(&binary)
+        .args(arguments)
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
+    assert!(output.status.code().is_some() || !output.status.success());
+    Ok(output)
+}
+
+pub fn forced_cpus() -> Result<(), String> {
+    let detected = Isa::detect();
+    assert!(Isa::available().contains(&detected));
+    let mut moved = 0;
+    for &isa in Isa::available() {
+        for seed in 0..FORCED_SEEDS {
+            let seeded = isa::seeded_cpu(mix(seed, CPU_STREAM));
+            let on_detected = seeded.isa() == detected;
+            let expected = Cpu::new(if on_detected { isa } else { seeded.isa() }, seeded.profile());
+            let (drawn, forced) = (Ctx::new(seed, false, None).cpu, Ctx::new(seed, false, Some(isa)).cpu);
+            ensure(drawn == seeded && Ok(forced) == expected.map_err(|e| e.to_string()), || {
+                format!(
+                    "seed {seed:#x} draws {}, runs on {} and under --isa {isa} on {}",
+                    isa::describe(&seeded),
+                    isa::describe(&drawn),
+                    isa::describe(&forced)
+                )
+            })?;
+            moved += usize::from(on_detected);
+        }
+    }
+    assert!(moved <= Isa::available().len() * FORCED_SEEDS as usize);
+    ensure(moved >= Isa::available().len(), || format!("{moved} seeds draw the detected tier {detected}"))
+}
+
 impl Ctx {
-    pub fn new(seed: u64, verbose: bool) -> Self {
-        let cpu = isa::seeded_cpu(mix(seed, CPU_STREAM));
+    pub fn new(seed: u64, verbose: bool, forced: Option<Isa>) -> Self {
+        let seeded = isa::seeded_cpu(mix(seed, CPU_STREAM));
+        let cpu = match forced {
+            Some(isa) if seeded.isa() == Isa::detect() => {
+                seeded.with_isa(isa).expect("a forced tier is one this machine has")
+            }
+            _ => seeded,
+        };
         let ctx = Self { prng: Prng::new(seed), cpu, verbose, checks_run: 0 };
         assert_eq!(ctx.checks_run, 0);
+        assert!(forced.is_none_or(|isa| ctx.cpu.isa() == isa || seeded.isa() != Isa::detect()));
         ctx.note(|| format!("cpu {}", isa::describe(&ctx.cpu)));
         ctx
     }

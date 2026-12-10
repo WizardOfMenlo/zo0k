@@ -21,6 +21,7 @@ pub(crate) struct NeonAesLane;
 impl Lane128 for NeonAesLane {
     type V = uint64x2_t;
     const HAS_CLMUL: bool = true;
+    type W = Self;
 
     #[inline(always)]
     unsafe fn pack_v(v: uint64x2_t) -> uint64x2_t {
@@ -120,6 +121,7 @@ pub(crate) struct NeonAesSha3Lane;
 impl Lane128 for NeonAesSha3Lane {
     type V = uint64x2_t;
     const HAS_CLMUL: bool = true;
+    type W = Self;
 
     #[inline(always)]
     unsafe fn pack_v(v: uint64x2_t) -> uint64x2_t {

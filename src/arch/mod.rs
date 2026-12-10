@@ -14,11 +14,14 @@ pub enum Isa {
     NeonAes,
     NeonAesSha3,
     SsePclmul,
+    Avx2Pclmul,
 }
 
 impl Isa {
-    pub const ALL: [Self; 5] =
-        [Self::Portable, Self::Neon, Self::NeonAes, Self::NeonAesSha3, Self::SsePclmul];
+    pub const ALL: [Self; 6] =
+        [Self::Portable, Self::Neon, Self::NeonAes, Self::NeonAesSha3, Self::SsePclmul, Self::Avx2Pclmul];
+
+    pub const HASH_LANES_MAX: usize = 16;
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -27,6 +30,7 @@ impl Isa {
             Self::NeonAes => "aarch64-neon-aes",
             Self::NeonAesSha3 => "aarch64-neon-aes-sha3",
             Self::SsePclmul => "x86_64-sse-pclmul",
+            Self::Avx2Pclmul => "x86_64-avx2-pclmul",
         }
     }
 
@@ -37,7 +41,17 @@ impl Isa {
     }
 
     pub const fn has_carryless_mul(self) -> bool {
-        matches!(self, Self::NeonAes | Self::NeonAesSha3 | Self::SsePclmul)
+        matches!(self, Self::NeonAes | Self::NeonAesSha3 | Self::SsePclmul | Self::Avx2Pclmul)
+    }
+
+    #[expect(clippy::match_single_binding)]
+    pub const fn hash_lanes(self) -> usize {
+        let lanes: usize = match self {
+            _ => 8,
+        };
+        assert!(lanes >= 8 && lanes.is_power_of_two());
+        assert!(lanes <= Self::HASH_LANES_MAX);
+        lanes
     }
 
     #[inline(always)]
@@ -52,19 +66,12 @@ impl Isa {
         {
             Self::NeonAesSha3
         }
-        #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
-        {
-            Self::SsePclmul
-        }
-        #[cfg(not(any(
-            all(
-                target_arch = "aarch64",
-                target_endian = "little",
-                target_feature = "neon",
-                target_feature = "aes",
-                target_feature = "sha3"
-            ),
-            all(target_arch = "x86_64", target_feature = "pclmulqdq")
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            target_feature = "neon",
+            target_feature = "aes",
+            target_feature = "sha3"
         )))]
         {
             static DETECTED: OnceLock<Isa> = OnceLock::new();
@@ -89,7 +96,18 @@ impl Isa {
                     && std::arch::is_aarch64_feature_detected!("sha3")
             }
             #[cfg(target_arch = "x86_64")]
-            Self::SsePclmul => std::arch::is_x86_feature_detected!("pclmulqdq"),
+            Self::SsePclmul => {
+                std::arch::is_x86_feature_detected!("pclmulqdq")
+                    && std::arch::is_x86_feature_detected!("sse4.1")
+                    && std::arch::is_x86_feature_detected!("ssse3")
+            }
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2Pclmul => {
+                std::arch::is_x86_feature_detected!("pclmulqdq")
+                    && std::arch::is_x86_feature_detected!("sse4.1")
+                    && std::arch::is_x86_feature_detected!("ssse3")
+                    && std::arch::is_x86_feature_detected!("avx2")
+            }
             _ => false,
         }
     }
@@ -115,36 +133,19 @@ impl fmt::Display for Isa {
     }
 }
 
-#[cfg(not(any(
-    all(
-        target_arch = "aarch64",
-        target_endian = "little",
-        target_feature = "neon",
-        target_feature = "aes",
-        target_feature = "sha3"
-    ),
-    all(target_arch = "x86_64", target_feature = "pclmulqdq")
+#[cfg(not(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon",
+    target_feature = "aes",
+    target_feature = "sha3"
 )))]
 fn detect_runtime() -> Isa {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        if Isa::NeonAesSha3.is_supported() {
-            return Isa::NeonAesSha3;
-        }
-        if Isa::NeonAes.is_supported() {
-            return Isa::NeonAes;
-        }
-        if Isa::Neon.is_supported() {
-            return Isa::Neon;
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if Isa::SsePclmul.is_supported() {
-            return Isa::SsePclmul;
-        }
-    }
-    Isa::Portable
+    let available = Isa::available();
+    assert!(!available.is_empty() && available.len() <= Isa::ALL.len());
+    let detected = available[available.len() - 1];
+    assert!(detected.is_supported());
+    detected
 }
 
 const _: () = assert!(
@@ -342,9 +343,24 @@ impl CacheProfile {
 
     #[inline(always)]
     pub fn merkle_leaf_tile_len(self, leaf_len_bytes: usize) -> usize {
+        self.merkle_leaf_tile_len_for(leaf_len_bytes, 8)
+    }
+
+    #[inline(always)]
+    pub fn merkle_leaf_tile_len_for(self, leaf_len_bytes: usize, lanes_max: usize) -> usize {
         assert!(leaf_len_bytes >= 8);
         assert!(self.merkle_leaf_tile_bytes_max >= 1024);
-        if 8 * leaf_len_bytes <= self.merkle_leaf_tile_bytes_max { 8 } else { 4 }
+        assert!(lanes_max.is_power_of_two() && (4..=Isa::HASH_LANES_MAX).contains(&lanes_max));
+        let mut lanes = lanes_max;
+        for _ in 0..Isa::HASH_LANES_MAX.ilog2() {
+            if lanes == 4 || leaf_len_bytes <= self.merkle_leaf_tile_bytes_max / lanes {
+                break;
+            }
+            lanes /= 2;
+        }
+        assert!(lanes >= 4 && lanes <= lanes_max);
+        assert!(lanes == 4 || lanes * leaf_len_bytes <= self.merkle_leaf_tile_bytes_max);
+        lanes
     }
 }
 

@@ -63,7 +63,13 @@ zero knowledge. The simulator exists to catch exactly that.
 
 - the simulator again over the portable field arithmetic, which uses no
   carry-less multiplication;
-- the MSRV check, `cargo +1.88`.
+- the MSRV check, `cargo +1.88`: the script reads the version from
+  `rust-version` in `Cargo.toml`;
+- on a host that is not x86-64, `cargo check` and `cargo clippy -D warnings`
+  for `x86_64-unknown-linux-gnu`, so every machine type-checks the x86 code;
+- on an Apple-silicon Mac, the simulator built for `x86_64-apple-darwin` and
+  run under Rosetta 2, where the detected tier is `x86_64-sse-pclmul`. The
+  step prints `SKIP` when Rosetta 2 or the Rust target is missing.
 
 ## Invariants that need care
 
@@ -84,6 +90,19 @@ zero knowledge. The simulator exists to catch exactly that.
   checks. `src/bin/sim/isa.rs` runs every kernel of `zo0k::arch::kernels` on
   every tier of `Isa::available()` against scalar references. A new kernel or
   a new tier is not done until that module reaches it on every tier.
+  `Isa::ALL` lists the tiers of each architecture from the weakest to the
+  strongest, each needs the features of the one before it, and the detected
+  tier is the last element of `Isa::available()`. On x86-64 the tier is
+  always detected at run time: the build flags choose the scalar field
+  arithmetic only. `dispatch_gf2!` (`src/arch/gf2/mod.rs`) has no wildcard
+  arm, so a new tier does not build until it has one.
+  A tier runs only what it detects. A machine that has the stronger features
+  cannot see a kernel that needs more than its tier tests for, and Rosetta 2
+  executes AVX2 code although it does not report AVX2. So
+  `src/bin/sim/features.rs` holds the features of every tier and reads the
+  sources: `Isa::is_supported` tests exactly those features, and the kernels
+  that `dispatch_gf2!` gives the tier enable no others. A new tier needs a
+  row there.
 - **Bulk work runs on the protocol's `Cpu`.** A `Protocol` carries a `Cpu`
   (`src/backend.rs`): an ISA tier and a cache profile. A function that runs a
   bulk kernel takes `cpu: &Cpu` and calls `arch::kernels` with `cpu.isa()` and

@@ -25,6 +25,7 @@ fn clmul(a: u64, mut b: u64) -> u128 {
 impl Lane128 for PortableLane {
     type V = u128;
     const HAS_CLMUL: bool = false;
+    type W = Self;
 
     #[inline(always)]
     unsafe fn pack_v(v: u128) -> u128 {

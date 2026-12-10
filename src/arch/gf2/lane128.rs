@@ -5,6 +5,44 @@ use std::mem::MaybeUninit;
 pub(crate) trait Lane128: Copy + 'static {
     type V: Copy;
     const HAS_CLMUL: bool;
+    type W: Lane128;
+    #[allow(dead_code)]
+    const LANES: usize = 1;
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    unsafe fn load_run(p: *const u128) -> Self::V {
+        const { assert!(Self::LANES == 1) };
+        unsafe { Self::load(p.read_unaligned()) }
+    }
+    #[allow(dead_code)]
+    #[inline(always)]
+    unsafe fn store_run(p: *mut u128, v: Self::V) {
+        const { assert!(Self::LANES == 1) };
+        unsafe { p.write_unaligned(Self::store(v)) }
+    }
+    #[allow(dead_code)]
+    #[inline(always)]
+    unsafe fn radix8_steps_wide(
+        _values: &mut [Gf2_128],
+        _base4: u128,
+        _base2: u128,
+        _base1: u128,
+        _steps: &[[(u128, u128); 16]; 3],
+    ) -> bool {
+        false
+    }
+    #[allow(dead_code)]
+    #[inline(always)]
+    unsafe fn radix8_steps_wide_256(
+        _values: &mut [Gf2_256],
+        _base4: u128,
+        _base2: u128,
+        _base1: u128,
+        _steps: &[[(u128, u128); 16]; 3],
+    ) -> bool {
+        false
+    }
 
     unsafe fn pack_v(v: Self::V) -> Self::V;
     unsafe fn zero() -> Self::V;

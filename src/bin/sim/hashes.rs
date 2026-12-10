@@ -1,8 +1,10 @@
 use crate::prng::Prng;
 use crate::report::{Ctx, Failure, ensure};
+use zo0k::arch::Isa;
 use zo0k::{blake3, keccak};
 
 const INPUT_LEN_MAX: usize = 5000;
+const TIER_INPUT_LEN_MAX: usize = 20000;
 
 fn splits(prng: &mut Prng, len: usize) -> Vec<usize> {
     let mut cuts: Vec<usize> = (0..prng.range(0, 6)).map(|_| prng.range(0, len)).collect();
@@ -88,7 +90,38 @@ pub fn keccak_streams(prng: &mut Prng) -> Result<(), String> {
     Ok(())
 }
 
+pub fn blake3_tiers(prng: &mut Prng) -> Result<(), String> {
+    let len = prng.range(0, TIER_INPUT_LEN_MAX);
+    let input = prng.bytes(len);
+    let key = prng.seed_bytes();
+    let cuts = splits(prng, len);
+    let expected = blake3::keyed_hash_with_isa(Isa::Portable, &key, &input);
+    ensure(blake3::keyed_hash(&key, &input) == expected, || {
+        format!("keyed blake3 of {len} bytes differs from the portable tier")
+    })?;
+    for &isa in Isa::available() {
+        ensure(blake3::keyed_hash_with_isa(isa, &key, &input) == expected, || {
+            format!("keyed blake3 of {len} bytes differs on {}", isa.name())
+        })?;
+        let mut keyed = blake3::Hasher::new_keyed(&key);
+        let mut previous = 0;
+        for &cut in &cuts {
+            keyed.update_with_isa(isa, &input[previous..cut]);
+            previous = cut;
+        }
+        ensure(keyed.finalize() == expected, || {
+            format!("keyed blake3 of {len} bytes cut at {cuts:?} differs on {}", isa.name())
+        })?;
+    }
+    let mut other_key = key;
+    other_key[prng.below(32)] ^= 1 << prng.below(8);
+    ensure(blake3::keyed_hash_with_isa(Isa::Portable, &other_key, &input) != expected, || {
+        "keyed blake3 on a tier ignores a key bit".into()
+    })
+}
+
 pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.check("blake3_incremental_keyed_and_extended", blake3_streams)?;
-    ctx.check("keccak256_incremental_and_permutation", keccak_streams)
+    ctx.check("keccak256_incremental_and_permutation", keccak_streams)?;
+    ctx.check("blake3_keyed_on_every_tier", blake3_tiers)
 }
