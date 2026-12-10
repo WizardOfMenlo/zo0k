@@ -118,7 +118,7 @@ pub fn xor_slice<F: Field>(isa: Isa, dst: &mut [F], src: &[F]) {
 
 pub fn encode_parts<F: RsField>(isa: Isa, profile: CacheProfile, parts: &[&[F]], len: usize) -> Vec<F> {
     assert!(isa.is_supported() && profile.is_valid());
-    assert!(len <= reed_solomon::MAX_DOMAIN_SIZE);
+    assert!(len as u64 <= reed_solomon::MAX_DOMAIN_SIZE);
     assert!(parts.iter().map(|part| part.len()).sum::<usize>() <= len);
     let encoded = reed_solomon::encode_parts_rs(parts, len, true, isa, profile);
     assert_eq!(encoded.len(), len);
@@ -132,7 +132,7 @@ pub fn encode_batch<F: RsField, const P: usize>(
     len: usize,
 ) -> Vec<Vec<F>> {
     assert!(isa.is_supported() && profile.is_valid());
-    assert!(!rows.is_empty() && len <= reed_solomon::MAX_DOMAIN_SIZE);
+    assert!(!rows.is_empty() && len as u64 <= reed_solomon::MAX_DOMAIN_SIZE);
     let encoded = reed_solomon::encode_batch_rs(rows, len, isa, profile);
     assert_eq!(encoded.len(), rows.len());
     encoded
@@ -141,7 +141,7 @@ pub fn encode_batch<F: RsField, const P: usize>(
 #[inline]
 pub fn evaluate_at<F: RsField>(isa: Isa, coefficients: &[F], index: usize) -> F {
     assert!(isa.is_supported());
-    assert!(index < reed_solomon::MAX_DOMAIN_SIZE);
+    assert!((index as u64) < reed_solomon::MAX_DOMAIN_SIZE);
     reed_solomon::evaluate_at_rs(coefficients, index, isa)
 }
 
@@ -152,7 +152,7 @@ pub fn add_transposed_queries<F: RsField>(
     queries: &[(usize, F)],
 ) {
     assert!(isa.is_supported() && profile.is_valid());
-    assert!(queries.iter().all(|&(position, _)| position < reed_solomon::MAX_DOMAIN_SIZE));
+    assert!(queries.iter().all(|&(position, _)| (position as u64) < reed_solomon::MAX_DOMAIN_SIZE));
     reed_solomon::add_transposed_queries_rs(dst, queries, isa, profile);
 }
 

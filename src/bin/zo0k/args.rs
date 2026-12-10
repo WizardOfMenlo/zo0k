@@ -69,7 +69,12 @@ pub enum Typed {
 }
 
 pub const GLOBAL: &[Spec] = &[
-    Spec::new("threads", "THREADS", Kind::Count, "Number of worker threads (default: all cores)"),
+    Spec::new(
+        "threads",
+        "THREADS",
+        Kind::Count,
+        "Number of worker threads (default: all cores; 1 on WebAssembly)",
+    ),
     Spec::new("field", "FIELD", Kind::Field, "The field of the protocol").with_default("gf2_256"),
     Spec::new(
         "hash",

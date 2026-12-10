@@ -1,6 +1,6 @@
 use crate::fields::{from_limbs, limbs, uniform};
 use crate::prng::Prng;
-use crate::report::{ensure, run_self};
+use crate::report::{SKIP_WITHOUT_GUARD_PAGES, ensure, run_self, skip};
 use std::fmt::{self, Arguments, Display, Formatter};
 use std::hint::black_box;
 use std::process::{ExitCode, ExitStatus};
@@ -475,6 +475,7 @@ fn run_stage(stage: Stage) -> Result<(ExitStatus, Vec<String>, String), String> 
 
 pub fn kernels_stay_in_bounds() -> Result<(), String> {
     if !os::SUPPORTED {
+        skip(SKIP_WITHOUT_GUARD_PAGES);
         return Ok(());
     }
     for side in Side::ALL {

@@ -1,9 +1,10 @@
 use crate::analysis::{VARIANTS, exact_expected_opening, layout_invariants, soundness_invariants};
 use crate::prng::Prng;
 use crate::report::ensure;
-use zo0k::costs::ExpectedOpening;
+use zo0k::costs::{Costs, ExpectedOpening};
 use zo0k::merkle::MerkleTree;
 use zo0k::parameters::{Layout, MASK_LEN, MAX_QUERIES, Parameters, Round, StageParameters, Variant};
+use zo0k::reed_solomon::MAX_DOMAIN_SIZE;
 use zo0k::soundness::{CodeBounds, Soundness, analyze};
 use zo0k::tuning::{
     Analysis, STANDARD_MAX_NUM_VARIABLES, assign_pow_bits, assign_pow_bits_and_slack, optimize_queries,
@@ -85,16 +86,16 @@ pub fn invalid_parameters() -> Result<(), String> {
         |p| p.stages[0].folding = 12,
         |p| p.stages[2].queries = 0,
         |p| p.stages[3].domain_size = 291,
-        |p| p.stages[0].domain_size = (1 << 32) + 1,
+        |p| p.stages[0].domain_size = usize::try_from(MAX_DOMAIN_SIZE + 1).unwrap_or(0),
         |p| p.stages[0].folding = usize::MAX,
-        |p| p.stages.iter_mut().for_each(|stage| stage.folding = 1 << 62),
+        |p| p.stages.iter_mut().for_each(|stage| stage.folding = 1 << (usize::BITS - 2)),
         |p| p.num_variables = 41,
         |p| p.security_bits = 0,
         |p| p.security_bits = 257,
         |p| p.security_bits = u32::MAX,
         |p| p.stages[0].queries = usize::MAX,
         |p| p.stages[0].queries = MAX_QUERIES + 1,
-        |p| p.stages[0].domain_size = usize::MAX,
+        |p| p.stages[0].domain_size = if usize::BITS > 32 { usize::MAX } else { 0 },
         |p| p.johnson_slack = f64::NAN,
         |p| p.johnson_slack = 0.0001,
         |p| p.pow_bits = 41,
@@ -112,7 +113,7 @@ pub fn invalid_parameters() -> Result<(), String> {
     }
     let huge = Parameters {
         num_variables: 40,
-        stages: vec![StageParameters::new(40, 1 << 32, 8)],
+        stages: vec![StageParameters::new(40, usize::try_from(MAX_DOMAIN_SIZE).unwrap_or(usize::MAX), 8)],
         security_bits: 1,
         pow_bits: 0,
         base_case_pow_bits: 0,
@@ -273,6 +274,64 @@ pub fn expected_openings() -> Result<(), String> {
     let expected = ExpectedOpening::new(num_leaves, queries).digests;
     ensure((digests as f64 / trials as f64 / expected - 1.0).abs() < 0.01, || {
         "sampled openings differ from the expectation".into()
+    })
+}
+
+const WIDE_LEAF_DEPTH: u64 = 32;
+const WIDE_LEAF_DEPTH_SUMS: [(u64, u64); 2] =
+    [((1 << 31) + 1, (1 << 36) + 1), ((1 << 32) - 1, WIDE_LEAF_DEPTH * ((1 << 32) - 1) - 1)];
+const WIDE_QUERIES: [usize; 3] = [2, 64, 4096];
+
+pub fn wide_leaf_counts() -> Result<(), String> {
+    for (num_leaves, depth_sum) in WIDE_LEAF_DEPTH_SUMS {
+        assert!(num_leaves > 1 << 31 && num_leaves <= u64::from(u32::MAX));
+        assert!(depth_sum > (WIDE_LEAF_DEPTH - 1) * num_leaves && depth_sum < WIDE_LEAF_DEPTH * num_leaves);
+        let count = usize::try_from(num_leaves).map_err(|_| format!("{num_leaves} leaves do not fit"))?;
+        let single = ExpectedOpening::new(count, 1);
+        let path = depth_sum as f64 / num_leaves as f64;
+        ensure((single.leaves - 1.0).abs() < 1e-6 && (single.digests - path).abs() < 1e-3, || {
+            format!(
+                "one query in {num_leaves} leaves opens {} leaves and {} digests",
+                single.leaves, single.digests
+            )
+        })?;
+        for queries in WIDE_QUERIES {
+            let opening = ExpectedOpening::new(count, queries);
+            let (most, collisions) = (queries as f64, (queries * queries) as f64 / num_leaves as f64);
+            let leaves_fit = opening.leaves <= most && opening.leaves > most - collisions;
+            let digests_fit =
+                opening.digests > single.digests && opening.digests <= most * WIDE_LEAF_DEPTH as f64;
+            ensure(leaves_fit && digests_fit, || {
+                format!(
+                    "{queries} queries in {num_leaves} leaves open {} leaves and {} digests",
+                    opening.leaves, opening.digests
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+const WIDE_NUM_VARIABLES: usize = 25;
+const WIDE_ORACLE_BYTES: u64 = 4_582_309_888;
+
+pub fn wide_oracle_bytes() -> Result<(), String> {
+    const { assert!(WIDE_ORACLE_BYTES > u32::MAX as u64 && WIDE_NUM_VARIABLES <= STANDARD_MAX_NUM_VARIABLES) };
+    let field = Gf2_128::SIZE;
+    let parameters = Parameters::standard(WIDE_NUM_VARIABLES, 100, field).map_err(error)?;
+    let layout = Layout::new(&parameters, Variant::ZeroKnowledge).map_err(error)?;
+    let rows: u128 = layout.stages.iter().map(|s| s.rows() as u128 * s.domain_size as u128).sum();
+    let cells = rows + layout.last().domain_size as u128;
+    ensure(u128::from(layout.oracle_len()) == cells, || {
+        format!("the oracles hold {cells} cells, the layout counts {}", layout.oracle_len())
+    })?;
+    let costs = Costs::new(&layout, &parameters, field.bytes);
+    ensure(costs.oracle_bytes == WIDE_ORACLE_BYTES && u128::from(costs.oracle_bytes) == 16 * cells, || {
+        format!("the oracles of {cells} cells take {} bytes, not {WIDE_ORACLE_BYTES}", costs.oracle_bytes)
+    })?;
+    let rest = (costs.message_bytes + costs.pow_nonce_bytes) as u64;
+    ensure(rest > 0 && costs.iop_bytes == WIDE_ORACLE_BYTES + rest, || {
+        format!("the proof of {WIDE_ORACLE_BYTES} oracle bytes and {rest} others takes {}", costs.iop_bytes)
     })
 }
 

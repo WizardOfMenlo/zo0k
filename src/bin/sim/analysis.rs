@@ -110,9 +110,9 @@ pub fn layout_invariants(parameters: &Parameters, variant: Variant) -> Result<()
     let zero_knowledge = variant == Variant::ZeroKnowledge;
     let count = layout.stages.len();
     let total_folding: usize = layout.stages.iter().map(|s| s.folding).sum();
-    let rows: usize = layout.stages.iter().map(|s| s.rows() * s.domain_size).sum();
+    let rows: u64 = layout.stages.iter().map(|s| s.rows() as u64 * s.domain_size as u64).sum();
     let last = layout.last();
-    let oracle_len = rows + if zero_knowledge { last.domain_size } else { 0 };
+    let oracle_len = rows + if zero_knowledge { last.domain_size as u64 } else { 0 };
     ensure(layout.oracle_len() == oracle_len, || {
         format!("{variant:?} oracle length {} is not {oracle_len}", layout.oracle_len())
     })?;
@@ -220,11 +220,12 @@ pub fn costs_invariants(parameters: &Parameters, variant: Variant, field: FieldS
     ensure(costs.pow_nonce_bytes == NONCE_BYTES * nonces, || {
         format!("{nonces} proofs of work cost {} bytes", costs.pow_nonce_bytes)
     })?;
-    ensure(costs.oracle_bytes == field.bytes * layout.oracle_len(), || "oracle bytes".into())?;
+    ensure(costs.oracle_bytes == field.bytes as u64 * layout.oracle_len(), || "oracle bytes".into())?;
     ensure(costs.message_bytes == field.bytes * layout.message_len(), || "message bytes".into())?;
-    ensure(costs.iop_bytes == costs.oracle_bytes + costs.message_bytes + costs.pow_nonce_bytes, || {
-        "iop bytes".into()
-    })?;
+    ensure(
+        costs.iop_bytes == costs.oracle_bytes + (costs.message_bytes + costs.pow_nonce_bytes) as u64,
+        || "iop bytes".into(),
+    )?;
     ensure(costs.root_bytes == DIGEST_BYTES * layout.stages.len(), || "root bytes".into())?;
     let openings: f64 = layout
         .stages

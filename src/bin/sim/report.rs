@@ -1,13 +1,17 @@
 use crate::isa;
 use crate::prng::{Prng, mix};
+use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Command, Output};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 use zo0k::Cpu;
 use zo0k::arch::Isa;
 
 static PANIC_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
+static SKIPPED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+
+pub const SKIP_WITHOUT_GUARD_PAGES: &str = "isa_kernels_stay_in_bounds";
 
 pub struct Failure {
     pub check: String,
@@ -27,6 +31,9 @@ const FORCED_SEEDS: u64 = 64;
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let message = info.to_string();
+        if cfg!(panic = "abort") {
+            eprintln!("{message}");
+        }
         if let Ok(mut slot) = PANIC_MESSAGE.lock() {
             *slot = Some(message);
         }
@@ -51,6 +58,30 @@ pub fn guarded<T>(body: impl FnOnce() -> Result<T, String>) -> Result<T, String>
 
 pub fn ensure(condition: bool, detail: impl FnOnce() -> String) -> Result<(), String> {
     if condition { Ok(()) } else { Err(detail()) }
+}
+
+pub fn skip(name: &'static str) {
+    assert!(!name.is_empty() && !name.contains(char::is_whitespace));
+    let mut skipped = SKIPPED.lock().unwrap_or_else(PoisonError::into_inner);
+    skipped.insert(name);
+    assert!(skipped.contains(name));
+}
+
+pub fn skipped() -> Vec<&'static str> {
+    let names: Vec<&'static str> =
+        SKIPPED.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect();
+    assert!(names.is_sorted());
+    assert!(names.iter().all(|name| !name.is_empty()));
+    names
+}
+
+pub fn skips_unexpected(names: &[&'static str]) -> Vec<&'static str> {
+    let on_wasm = cfg!(target_family = "wasm");
+    let unexpected: Vec<&'static str> =
+        names.iter().copied().filter(|&name| !on_wasm && name != SKIP_WITHOUT_GUARD_PAGES).collect();
+    assert!(unexpected.len() <= names.len());
+    assert!(!on_wasm || unexpected.is_empty());
+    unexpected
 }
 
 pub fn run_self(arguments: &[&str]) -> Result<Output, String> {

@@ -12,7 +12,8 @@ use std::io::Read;
     target_os = "openbsd",
     target_os = "dragonfly",
     target_os = "illumos",
-    target_os = "solaris"
+    target_os = "solaris",
+    target_os = "wasi"
 ))]
 mod os {
     const CALL_LEN_MAX: usize = 256;
@@ -59,7 +60,8 @@ mod os {
     target_os = "openbsd",
     target_os = "dragonfly",
     target_os = "illumos",
-    target_os = "solaris"
+    target_os = "solaris",
+    target_os = "wasi"
 )))]
 mod os {
     pub fn fill(_bytes: &mut [u8]) -> bool {

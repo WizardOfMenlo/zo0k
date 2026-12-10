@@ -152,7 +152,7 @@ const RNG_STREAM: [(u8, &str); 3] = [
     ),
 ];
 
-const RNG_BELOW: [(usize, usize); 10] = [
+const RNG_BELOW: [(u64, u64); 10] = [
     (1, 0),
     (2, 1),
     (3, 1),
@@ -508,12 +508,41 @@ fn check_rng() -> Result<(), String> {
         blake3::Hasher::new_keyed(&[seed; 32]).finalize_xof().fill(&mut direct);
         expect(&format!("rng seed {seed} xof"), &direct, expected)?;
     }
-    let mut rng = Rng::from_seed([7; 32]);
+    let (mut rng, mut narrow) = (Rng::from_seed([7; 32]), Rng::from_seed([7; 32]));
     for (bound, expected) in RNG_BELOW {
-        let draw = rng.below(bound);
+        let draw = rng.below_u64(bound);
         if draw != expected || draw >= bound {
             return Err(format!("rng below {bound}: got {draw}, expected {expected}"));
         }
+        let same = match usize::try_from(bound) {
+            Ok(bound) => narrow.below(bound) as u64,
+            Err(_) => narrow.below_u64(bound),
+        };
+        if same != draw {
+            return Err(format!("rng below {bound}: the usize draw is {same}, the u64 draw is {draw}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn entropy_seeds_differ() -> Result<(), String> {
+    const STREAMS: usize = 4;
+    let first_bytes = |mut rng: Rng| {
+        let element: Gf2_128 = rng.field();
+        let mut bytes = [0u8; 16];
+        element.write_bytes(&mut bytes);
+        bytes
+    };
+    let mut streams: Vec<[u8; 16]> = (0..STREAMS).map(|_| first_bytes(Rng::from_entropy())).collect();
+    assert_eq!(streams.len(), STREAMS);
+    let seeded = [first_bytes(Rng::from_seed([0; 32])), first_bytes(Rng::from_seed([0xff; 32]))];
+    if streams.iter().any(|stream| seeded.contains(stream)) {
+        return Err("an entropy seed is a constant".into());
+    }
+    streams.sort_unstable();
+    streams.dedup();
+    if streams.len() != STREAMS {
+        return Err(format!("{STREAMS} entropy seeds give {} streams", streams.len()));
     }
     Ok(())
 }

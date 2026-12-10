@@ -7,6 +7,7 @@ use zo0k::costs::Costs;
 use zo0k::field::BinaryField;
 use zo0k::hash::DIGEST_BYTES;
 use zo0k::parameters::{Layout, MAX_QUERIES, Parameters, StageParameters, Variant};
+use zo0k::reed_solomon::MAX_DOMAIN_SIZE;
 use zo0k::soundness::Soundness;
 use zo0k::tuning::{Analysis, assign_pow_bits, optimize_queries, uniform_queries};
 use zo0k::{
@@ -274,7 +275,7 @@ fn reproducible_across_threads<F: RsField, H: Hasher>(
     verify(protocol, instance).map_err(|e| format!("verifying with {threads} threads: {e}"))?;
     zo0k::parallel::with_single_thread(|| verify(protocol, instance))
         .map_err(|e| format!("serial verifying under {threads} threads: {e}"))?;
-    ensure(threads == 0 || zo0k::parallel::threads() == threads, || {
+    ensure(threads == 0 || zo0k::parallel::threads() == crate::threads::granted(threads), || {
         format!("serial verify changed threads from {threads}")
     })
 }
@@ -684,12 +685,21 @@ fn wild_stage(prng: &mut Prng) -> StageParameters {
     let folding = if prng.chance(50) {
         prng.range(1, 4)
     } else {
-        prng.pick(&[0, 12, 40, 41, 63, 64, 1 << 62, usize::MAX])
+        prng.pick(&[0, 12, 40, 41, 63, 64, 1 << (usize::BITS - 2), usize::MAX])
     };
     let domain_size = if prng.chance(50) {
         prng.range(1, 5000)
     } else {
-        prng.pick(&[0, 1, 2, 64, 256, 1 << 32, (1 << 32) + 1, usize::MAX])
+        prng.pick(&[
+            0,
+            1,
+            2,
+            64,
+            256,
+            usize::try_from(MAX_DOMAIN_SIZE).unwrap_or(usize::MAX),
+            usize::try_from(MAX_DOMAIN_SIZE + 1).unwrap_or(usize::MAX),
+            usize::MAX,
+        ])
     };
     let queries = if prng.chance(50) {
         prng.range(1, 60)
@@ -735,7 +745,8 @@ fn analyses_never_panic(parameters: &Parameters, field: FieldSize) -> Result<(),
                 "soundness error kind".into()
             })?;
             let costs = Costs::new(&layout, parameters, field.bytes);
-            ensure(costs.iop_bytes >= costs.message_bytes, || "costs".into())?;
+            let wide = costs.oracle_bytes >= layout.oracle_len();
+            ensure(wide && costs.iop_bytes >= costs.message_bytes as u64, || "costs".into())?;
         }
         let analysis = Analysis::ignoring_target(parameters, variant, field);
         ensure(analysis.is_ok() || matches!(analysis, Err(Error::InvalidParameters(_))), || {

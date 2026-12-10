@@ -71,6 +71,10 @@ fn one_off_checks() -> Vec<OneOff> {
         ("tuning_queries", fixed::queries_are_tuned),
         ("tuning_standard_parameters", fixed::standard_parameters),
         ("tuning_grinding_assignment", fixed::grinding_is_assigned),
+        ("costs_wide_leaf_counts", fixed::wide_leaf_counts),
+        ("costs_wide_oracle_bytes", fixed::wide_oracle_bytes),
+        ("rng_entropy_seeds_differ", vectors::entropy_seeds_differ),
+        ("parallel_threads_limit_is_reachable", threads::threads_limit_is_reachable),
         ("protocol_schedules_gf2_256_blake3", fixed_protocol::schedules_gf2_256_blake3),
         ("protocol_schedules_gf2_128_blake3", fixed_protocol::schedules_gf2_128_blake3),
         ("protocol_schedules_gf2_256_keccak256", fixed_protocol::schedules_gf2_256_keccak256),
@@ -202,7 +206,7 @@ fn entropy_seed() -> u64 {
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     hasher.write_u128(nanos);
-    hasher.write_u32(std::process::id());
+    hasher.write_u32(if cfg!(target_family = "wasm") { 0 } else { std::process::id() });
     let seed = hasher.finish();
     assert!(nanos > 0 || seed != 0);
     seed
@@ -380,6 +384,10 @@ fn argument_forms() -> Result<(), String> {
 
 fn forced_children() -> Result<(), String> {
     assert!(Isa::from_name(UNKNOWN_ISA).is_none());
+    if cfg!(target_family = "wasm") {
+        report::skip("sim_isa_flag_children");
+        return Ok(());
+    }
     let seed = format!("{FORCED_CHILD_SEED:#x}");
     let ran = |arguments: &[&str]| {
         let output = run_self(arguments)?;
@@ -418,7 +426,8 @@ fn isa_flag_and_corpus_token() -> Result<(), String> {
 }
 
 fn run_one_offs() -> (usize, usize) {
-    let checks = one_off_checks();
+    let mut checks = one_off_checks();
+    checks.retain(|(name, _)| !(cfg!(target_family = "wasm") && name.starts_with("cli_")));
     let mut failures = 0;
     for (name, check) in &checks {
         if let Err(detail) = guarded(check) {
@@ -491,6 +500,21 @@ fn tiers(forced: Option<Isa>) -> String {
     }
 }
 
+fn report_limits() -> usize {
+    let skipped = report::skipped();
+    let unexpected = report::skips_unexpected(&skipped);
+    for name in &unexpected {
+        println!(
+            "FAIL skip={name}: only a wasm target may skip this check | repro: cargo build --release && target/release/sim"
+        );
+    }
+    let names: String = skipped.iter().map(|name| format!(" {name}")).collect();
+    println!("sim limits: threads {}; skipped {}:{names}", zo0k::parallel::threads_limit(), skipped.len());
+    assert!(unexpected.len() <= skipped.len());
+    assert!(names.split_whitespace().count() == skipped.len());
+    unexpected.len()
+}
+
 fn run_gate(fresh: usize, forced: Option<Isa>) -> usize {
     let start = Instant::now();
     let (one_offs, one_off_failures) = if forced.is_none() { run_one_offs() } else { (0, 0) };
@@ -502,7 +526,7 @@ fn run_gate(fresh: usize, forced: Option<Isa>) -> usize {
     let (corpus_count, corpus_failures) = run_corpus(forced);
     let base = entropy_seed();
     let (fresh_count, fresh_failures) = run_seeds((0..fresh as u64).map(|i| (base.wrapping_add(i), forced)));
-    let failures = one_off_failures + corpus_failures + fresh_failures;
+    let failures = one_off_failures + corpus_failures + fresh_failures + report_limits();
     let verdict = if failures == 0 { "PASS" } else { "FAIL" };
     println!(
         "sim {verdict}: one-offs {passed}, corpus {}/{corpus_count}, fresh {}/{fresh_count} (seeds {base:#018x}..+{fresh}), {:.1} s, {} arithmetic, {}, {}",

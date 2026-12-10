@@ -7,7 +7,7 @@ use std::mem::MaybeUninit;
 use std::slice;
 use std::sync::OnceLock;
 
-pub const MAX_DOMAIN_SIZE: usize = 1 << BASIS_SIZE;
+pub const MAX_DOMAIN_SIZE: u64 = 1 << BASIS_SIZE;
 
 pub trait RsField: Field {
     fn point(index: usize) -> Self;
@@ -39,7 +39,7 @@ pub trait RsField: Field {
 
 impl<F: BinaryField> RsField for F {
     fn point(index: usize) -> Self {
-        assert!(index < MAX_DOMAIN_SIZE);
+        assert!((index as u64) < MAX_DOMAIN_SIZE);
         F::from_base(Domain::get().point(index))
     }
 
@@ -108,7 +108,7 @@ fn cast_vec<F: 'static, T: 'static>(v: Vec<F>) -> Vec<T> {
 }
 
 pub(crate) fn evaluate_at_with<F: BinaryField>(coefficients: &[F], index: usize, isa: Isa) -> F {
-    assert!(index < MAX_DOMAIN_SIZE);
+    assert!((index as u64) < MAX_DOMAIN_SIZE);
     let x = Domain::get().point(index);
     gf2::eval_horner_base(isa, coefficients, x)
 }
@@ -265,7 +265,7 @@ impl Domain {
 
     #[inline(always)]
     fn point(&self, index: usize) -> u128 {
-        debug_assert!(index < MAX_DOMAIN_SIZE);
+        debug_assert!((index as u64) < MAX_DOMAIN_SIZE);
         let t = &self.byte_tables;
         t[0][index & 255] ^ t[1][index >> 8 & 255] ^ t[2][index >> 16 & 255] ^ t[3][index >> 24 & 255]
     }
@@ -1132,7 +1132,7 @@ pub(crate) fn encode_parts_with<F: BinaryField>(
 ) -> Vec<F> {
     let exec = RsExec { isa, profile };
     let count: usize = parts.iter().map(|p| p.len()).sum();
-    assert!(count <= len && len <= MAX_DOMAIN_SIZE);
+    assert!(count <= len && len as u64 <= MAX_DOMAIN_SIZE);
     if count == 0 {
         return vec![F::ZERO; len];
     }
@@ -1813,7 +1813,7 @@ pub(crate) fn encode_batch_with<F: BinaryField, const P: usize>(
     profile: CacheProfile,
 ) -> Vec<Vec<F>> {
     let exec = RsExec { isa, profile };
-    assert!(!rows.is_empty() && len <= MAX_DOMAIN_SIZE);
+    assert!(!rows.is_empty() && len as u64 <= MAX_DOMAIN_SIZE);
     let count: usize = rows[0].iter().map(|part| part.len()).sum();
     let threads = parallel::threads();
     if threads == 1

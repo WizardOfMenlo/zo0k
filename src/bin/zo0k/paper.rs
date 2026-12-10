@@ -84,7 +84,7 @@ struct Sizes {
     num_variables: usize,
     zero_knowledge: Costs,
     baseline: Costs,
-    baseline_iop_same_schedule: usize,
+    baseline_iop_same_schedule: u64,
 }
 
 impl Sizes {
@@ -95,7 +95,7 @@ impl Sizes {
         let same_schedule = Layout::new(&row.selected.zero_knowledge, Variant::Baseline)?;
         let baseline_iop_same_schedule =
             Costs::new(&same_schedule, &row.selected.zero_knowledge, FIELD.bytes).iop_bytes;
-        let budget = (5 * FIELD.bytes) << row.num_variables;
+        let budget = ((5 * FIELD.bytes) as u64) << row.num_variables;
         if zero_knowledge.iop_bytes > budget || baseline.iop_bytes > budget {
             return Err(format!("a configuration for 2^{} is above the budget", row.num_variables).into());
         }
@@ -158,7 +158,7 @@ fn tables(rows: &[(String, Sizes)]) -> String {
     tex + "\\end{table}\n"
 }
 
-fn frontier(points: &mut Vec<(usize, f64, bool)>) {
+fn frontier(points: &mut Vec<(u64, f64, bool)>) {
     points.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let mut smallest = f64::INFINITY;
     points.retain(|&(_, argument_bytes, _)| {

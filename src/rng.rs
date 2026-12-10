@@ -20,13 +20,20 @@ impl Rng {
 
     pub fn below(&mut self, bound: usize) -> usize {
         assert!(bound > 0);
-        let mask = (bound as u64).next_power_of_two() - 1;
+        let draw = self.below_u64(bound as u64);
+        assert!(draw < bound as u64);
+        draw as usize
+    }
+
+    pub fn below_u64(&mut self, bound: u64) -> u64 {
+        assert!(bound > 0);
+        let mask = bound.next_power_of_two() - 1;
         loop {
             let mut bytes = [0; 8];
             self.0.fill(&mut bytes);
             let draw = u64::from_le_bytes(bytes) & mask;
-            if draw < bound as u64 {
-                return draw as usize;
+            if draw < bound {
+                return draw;
             }
         }
     }

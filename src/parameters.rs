@@ -11,7 +11,7 @@ pub const MAX_QUERIES: usize = 1 << 14;
 
 pub const MAX_SECURITY_BITS: u32 = 256;
 
-pub const MAX_NUM_VARIABLES: usize = 40;
+pub const MAX_NUM_VARIABLES: usize = if usize::BITS > 32 { 40 } else { 31 };
 
 const MAX_ORACLE_LEN: u128 = 1 << 48;
 
@@ -136,7 +136,9 @@ impl Layout {
     pub fn new(parameters: &Parameters, variant: Variant) -> Result<Self> {
         let invalid = |reason: &str| Err(Error::InvalidParameters(reason.into()));
         if parameters.num_variables > MAX_NUM_VARIABLES {
-            return invalid("num_variables must be at most 40");
+            return Err(Error::InvalidParameters(format!(
+                "num_variables must be at most {MAX_NUM_VARIABLES}"
+            )));
         }
         if parameters.stages.is_empty() {
             return invalid("there must be at least one stage");
@@ -194,7 +196,7 @@ impl Layout {
                 domain_size: stage.domain_size,
                 queries: stage.queries,
             };
-            if stage.domain_size > MAX_DOMAIN_SIZE || layout.dimension() >= stage.domain_size {
+            if stage.domain_size as u64 > MAX_DOMAIN_SIZE || layout.dimension() >= stage.domain_size {
                 return Err(Error::InvalidParameters(format!(
                     "stage {index}: the domain size must be above the code dimension {} and at most 2^32",
                     layout.dimension()
@@ -210,10 +212,10 @@ impl Layout {
         Ok(Self { variant, stages })
     }
 
-    pub fn oracle_len(&self) -> usize {
-        let rows: usize = self.stages.iter().map(|s| s.rows() * s.domain_size).sum();
+    pub fn oracle_len(&self) -> u64 {
+        let rows: u64 = self.stages.iter().map(|s| s.rows() as u64 * s.domain_size as u64).sum();
         match self.variant {
-            Variant::ZeroKnowledge => rows + self.last().domain_size,
+            Variant::ZeroKnowledge => rows + self.last().domain_size as u64,
             Variant::Baseline => rows,
         }
     }

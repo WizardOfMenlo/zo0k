@@ -1,11 +1,18 @@
 use crate::prng::Prng;
-use crate::report::{Ctx, Failure, ensure, guarded};
+use crate::report::{Ctx, Failure, ensure, guarded, skip};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zo0k::parallel;
 
 pub const THREAD_CHOICES: [usize; 5] = [1, 2, 3, 5, 0];
 const LEN_MAX: usize = 5000;
 const JOIN_DEPTH_MAX: usize = 7;
+const LIMIT_ITEMS: usize = 4096;
+
+pub fn granted(threads: usize) -> usize {
+    let granted = threads.min(parallel::threads_limit());
+    assert!(granted <= threads);
+    granted
+}
 
 pub struct ThreadsGuard;
 
@@ -13,7 +20,7 @@ impl ThreadsGuard {
     pub fn set(threads: usize) -> Self {
         assert!(threads <= parallel::THREADS_MAX);
         parallel::set_threads(threads);
-        assert!(threads == 0 || parallel::threads() == threads);
+        assert!(threads == 0 || parallel::threads() == granted(threads));
         ThreadsGuard
     }
 }
@@ -57,6 +64,10 @@ fn check_serial_primitives(caller: std::thread::ThreadId) -> Result<(), String> 
 }
 
 pub fn single_thread_scope() -> Result<(), String> {
+    if parallel::threads_limit() == 1 {
+        skip("single_thread_scope");
+        return Ok(());
+    }
     let _guard = ThreadsGuard::set(3);
     let caller = std::thread::current().id();
     let guarded_result = parallel::with_single_thread(|| {
@@ -81,9 +92,29 @@ pub fn single_thread_scope() -> Result<(), String> {
     ensure(worker_results.iter().all(|&ok| ok) && parallel::threads() == 4, || {
         "serial scope inside pool workers fails or leaks".into()
     })?;
+    if cfg!(panic = "abort") {
+        skip("single_thread_scope_panics");
+        return Ok(());
+    }
     let panicked: Result<(), String> =
         guarded(|| parallel::with_single_thread(|| panic!("sim-injected panic")));
     ensure(panicked.is_err() && parallel::threads() == 4, || "serial scope leaks after a panic".into())
+}
+
+pub fn threads_limit_is_reachable() -> Result<(), String> {
+    let limit = parallel::threads_limit();
+    ensure(limit == 1 || (parallel::THREADS_WASM_MAX..=parallel::THREADS_MAX).contains(&limit), || {
+        format!("the thread limit is {limit}")
+    })?;
+    let threads = limit.min(parallel::THREADS_WASM_MAX);
+    let _guard = ThreadsGuard::set(threads);
+    ensure(parallel::threads() == threads, || {
+        format!("{threads} threads are within the limit {limit}, {} run", parallel::threads())
+    })?;
+    let serial: Vec<u64> = (0..LIMIT_ITEMS).map(|index| scramble(index as u64)).collect();
+    let mapped = parallel::map_range(LIMIT_ITEMS, 1, |index| scramble(index as u64));
+    assert_eq!(serial.len(), LIMIT_ITEMS);
+    ensure(mapped == serial, || format!("map_range on {threads} threads differs from the serial result"))
 }
 
 fn values(prng: &mut Prng, len: usize) -> Vec<u64> {
@@ -241,7 +272,11 @@ pub fn primitives(prng: &mut Prng) -> Result<(), String> {
     racing_search(len).map_err(|e| format!("{threads} threads: {e}"))?;
     nesting(prng, &items).map_err(|e| format!("{threads} threads: {e}"))?;
     if prng.chance(10) {
-        panics_propagate(len).map_err(|e| format!("{threads} threads: {e}"))?;
+        if cfg!(panic = "abort") {
+            skip("threads_panics_propagate");
+        } else {
+            panics_propagate(len).map_err(|e| format!("{threads} threads: {e}"))?;
+        }
     }
     ensure(parallel::threads() >= 1, || "no threads".into())
 }

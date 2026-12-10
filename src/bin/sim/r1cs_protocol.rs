@@ -1156,7 +1156,7 @@ fn check_large_instance_and_threads(variant: Variant) -> Result<(), String> {
             verify_split(&instance, &protocol, &proof)
         })
         .map_err(|e| format!("serial verify under {threads} threads: {e}"))?;
-        ensure(threads == 0 || zo0k::parallel::threads() == threads, || {
+        ensure(threads == 0 || zo0k::parallel::threads() == crate::threads::granted(threads), || {
             format!("serial R1CS verify changed threads from {threads}")
         })?;
     }
@@ -1217,7 +1217,7 @@ fn check_invalid_r1cs_inputs() -> Result<(), String> {
     ensure(matches!(R1cs::new(vec![Gf2_128::ONE], 1, m1, m2, m3), Err(Error::InvalidInput(_))), || {
         "accepted mismatched matrix rows".into()
     })?;
-    for huge_rows in [1usize << (MAX_NUM_VARIABLES + 1), usize::MAX] {
+    for huge_rows in [1usize.checked_shl(MAX_NUM_VARIABLES as u32 + 1).unwrap_or(usize::MAX), usize::MAX] {
         let outcome = guarded(|| {
             let a = SparseMatrix::<Gf2_128>::new(huge_rows, 0, Vec::new()).map_err(|e| e.to_string())?;
             let b = SparseMatrix::<Gf2_128>::new(huge_rows, 0, Vec::new()).map_err(|e| e.to_string())?;

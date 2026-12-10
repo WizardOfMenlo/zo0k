@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 
 pub const THREADS_MAX: usize = 512;
+pub const THREADS_WASM_MAX: usize = 64;
 const PIECES_PER_THREAD: usize = 16;
 const COARSE_PIECES_PER_THREAD: usize = 64;
 const BOUNDARY_ALIGN: usize = 16;
@@ -16,6 +17,9 @@ const SPIN_PAUSE_ROUNDS: usize = 512;
 const SPIN_YIELD_ROUNDS: usize = 2;
 const SPIN_CHECK_STRIDE: usize = 64;
 const WORKER_STACK_BYTES: usize = 8 << 20;
+
+const _: () = assert!(THREADS_WASM_MAX <= THREADS_MAX);
+const _: () = assert!(THREADS_WASM_MAX * WORKER_STACK_BYTES <= 1 << 29);
 
 const RESERVED_BIT: u64 = 1;
 const OPEN_BIT: u64 = 2;
@@ -151,10 +155,30 @@ impl PiecePlan {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub fn threads_limit() -> usize {
+    THREADS_MAX
+}
+
+#[cfg(target_family = "wasm")]
+pub fn threads_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        let probe = thread::Builder::new().spawn(|| ());
+        let spawns = probe.is_ok_and(|handle| handle.join().is_ok());
+        if spawns { THREADS_WASM_MAX } else { 1 }
+    });
+    assert!(limit == 1 || limit == THREADS_WASM_MAX);
+    assert!(limit <= THREADS_MAX);
+    limit
+}
+
 pub fn set_threads(threads: usize) {
     assert!(threads <= THREADS_MAX, "at most {THREADS_MAX} threads");
-    let threads_resolved = if threads == 0 { threads_default() } else { threads };
+    let threads_wanted = if threads == 0 { threads_default() } else { threads };
+    let threads_resolved = if threads_wanted == 1 { 1 } else { threads_wanted.min(threads_limit()) };
     assert!((1..=THREADS_MAX).contains(&threads_resolved));
+    assert!(threads_resolved <= threads_wanted);
     THREADS_CHOSEN.store(threads_resolved, Ordering::SeqCst);
     if let Some(pool) = POOL.get() {
         pool.spawn_workers(threads_resolved - 1);

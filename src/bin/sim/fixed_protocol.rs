@@ -4,7 +4,7 @@ use crate::fields::uniforms;
 use crate::isa::{describe, every_cpu, every_tier, wide_cpus};
 use crate::prng::Prng;
 use crate::protocol::{Instance, prove, rejected, verify};
-use crate::report::ensure;
+use crate::report::{ensure, skip};
 use crate::threads::{THREAD_CHOICES, ThreadsGuard};
 use zo0k::parameters::{Parameters, StageParameters, Variant};
 use zo0k::tuning::{Analysis, optimize_queries};
@@ -223,7 +223,7 @@ fn invalid_inputs<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> R
         |p| p.num_variables = usize::MAX,
         |p| p.security_bits = 3_000_000_000,
         |p| p.security_bits = 1 << 31,
-        |p| p.stages[0].domain_size = usize::MAX,
+        |p| p.stages[0].domain_size = if usize::BITS > 32 { usize::MAX } else { 0 },
         |p| p.johnson_slack = f64::NAN,
         |p| p.stages[0].queries -= 1,
     ];
@@ -598,6 +598,10 @@ pub fn threads_agree() -> Result<(), String> {
         ensure(reference_proof(Variant::ZeroKnowledge)? == expected, || {
             format!("{threads} threads give another proof")
         })?;
+        if zo0k::parallel::threads_limit() == 1 {
+            skip("protocol_concurrent_provers");
+            continue;
+        }
         let concurrent: Vec<Result<Vec<u8>, String>> = std::thread::scope(|scope| {
             let handles: Vec<_> =
                 (0..3).map(|_| scope.spawn(|| reference_proof(Variant::ZeroKnowledge))).collect();
@@ -629,5 +633,7 @@ fn serial_wide_opening(variant: Variant) -> Result<(), String> {
     tampered.proof.0[0] ^= 1;
     zo0k::parallel::with_single_thread(|| rejected(&protocol, &tampered))
         .map_err(|e| format!("serial wide opening accepted tampered proof: {e}"))?;
-    ensure(zo0k::parallel::threads() == 3, || "serial wide opening changed threads".into())
+    ensure(zo0k::parallel::threads() == crate::threads::granted(3), || {
+        "serial wide opening changed threads".into()
+    })
 }

@@ -9,7 +9,7 @@ use std::cmp::Reverse;
 
 pub const STANDARD_MAX_POW_BITS: u32 = 24;
 
-pub const STANDARD_MAX_NUM_VARIABLES: usize = 33;
+pub const STANDARD_MAX_NUM_VARIABLES: usize = if usize::BITS > 32 { 33 } else { 31 };
 
 #[derive(Clone, Debug)]
 pub struct Analysis {
@@ -249,7 +249,7 @@ pub fn polish_queries(
     parameters: &mut Parameters,
     variant: Variant,
     field: FieldSize,
-    iop_limit: Option<usize>,
+    iop_limit: Option<u64>,
 ) -> Result<Analysis> {
     let center: Vec<usize> = parameters.stages.iter().map(|stage| stage.queries).collect();
     let mut best = Analysis::new(parameters, variant, field)?;
@@ -334,9 +334,9 @@ impl Parameters {
     ) -> Result<Self> {
         assert!(field.bits > 0 && field.bytes > 0);
         if !(1..=STANDARD_MAX_NUM_VARIABLES).contains(&num_variables) {
-            return Err(Error::InvalidParameters(
-                "standard parameters exist for 1 to 33 variables: choose a schedule for more".into(),
-            ));
+            return Err(Error::InvalidParameters(format!(
+                "standard parameters exist for 1 to {STANDARD_MAX_NUM_VARIABLES} variables: choose a schedule for more"
+            )));
         }
         let mut foldings = Vec::new();
         let mut remaining = num_variables;

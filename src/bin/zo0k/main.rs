@@ -195,6 +195,21 @@ fn with_verifier<T>(serial: bool, f: impl FnOnce() -> T) -> T {
     if serial { zo0k::parallel::with_single_thread(f) } else { f() }
 }
 
+fn warn_if_above_limit(threads: usize) {
+    assert!(threads <= zo0k::parallel::THREADS_MAX);
+    if threads <= 1 {
+        return;
+    }
+    let limit = zo0k::parallel::threads_limit();
+    assert!((1..=zo0k::parallel::THREADS_MAX).contains(&limit));
+    if threads > limit {
+        eprintln!(
+            "warning: --threads {threads} is above the {limit} threads this target can start: running with \
+             {limit}"
+        );
+    }
+}
+
 fn warn_if_oversubscribed(threads: usize) {
     assert!(threads <= zo0k::parallel::THREADS_MAX);
     let Ok(available) = std::thread::available_parallelism() else {
@@ -215,7 +230,10 @@ fn run(invocation: &Invocation) -> Result<()> {
             return Err(format!("--threads is at most {}", zo0k::parallel::THREADS_MAX).into());
         }
         zo0k::parallel::set_threads(threads);
-        warn_if_oversubscribed(threads);
+        warn_if_above_limit(threads);
+        if !cfg!(target_family = "wasm") {
+            warn_if_oversubscribed(threads);
+        }
     }
     let field = invocation.field.size();
     let matches = &invocation.matches;

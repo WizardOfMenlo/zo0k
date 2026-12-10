@@ -4,10 +4,10 @@ use crate::transcript::NONCE_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct Costs {
-    pub oracle_bytes: usize,
+    pub oracle_bytes: u64,
     pub message_bytes: usize,
     pub pow_nonce_bytes: usize,
-    pub iop_bytes: usize,
+    pub iop_bytes: u64,
     pub root_bytes: usize,
     pub expected_opening_bytes: f64,
     pub expected_argument_bytes: f64,
@@ -16,7 +16,7 @@ pub struct Costs {
 impl Costs {
     pub fn new(layout: &Layout, parameters: &Parameters, field_bytes: usize) -> Self {
         let count = layout.stages.len();
-        let oracle_bytes = field_bytes * layout.oracle_len();
+        let oracle_bytes = field_bytes as u64 * layout.oracle_len();
         let message_bytes = field_bytes * layout.message_len();
         let proofs_of_work = layout
             .rounds()
@@ -36,7 +36,7 @@ impl Costs {
             oracle_bytes,
             message_bytes,
             pow_nonce_bytes,
-            iop_bytes: oracle_bytes + message_bytes + pow_nonce_bytes,
+            iop_bytes: oracle_bytes + (message_bytes + pow_nonce_bytes) as u64,
             root_bytes,
             expected_opening_bytes,
             expected_argument_bytes: (root_bytes + message_bytes + pow_nonce_bytes) as f64
@@ -53,12 +53,13 @@ pub struct ExpectedOpening {
 
 impl ExpectedOpening {
     pub fn new(num_leaves: usize, queries: usize) -> Self {
+        let num_leaves = num_leaves as u64;
         let n = num_leaves as f64;
         let q = queries as f64;
-        let missed = |size: usize| (q * (-(size as f64) / n).ln_1p()).exp();
+        let missed = |size: u64| (q * (-(size as f64) / n).ln_1p()).exp();
         let leaves = -(q * (-1.0 / n).ln_1p()).exp_m1() * n;
         let mut digests = 0.0;
-        let mut below = 1;
+        let mut below: u64 = 1;
         while below < num_leaves {
             let below_parent = 2 * below;
             let complete_parents = num_leaves / below_parent;

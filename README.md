@@ -61,7 +61,8 @@ protocol with `Protocol::with_variant(parameters, Variant::Baseline)` and
 synchronous verification in `zo0k::parallel::with_single_thread`; the limit
 applies only to that call on the current thread. Run `zo0k help` for all options.
 
-Building needs Rust 1.90 or later and a 64-bit target. Bulk kernels dispatch at
+Building needs Rust 1.90 or later and a 64-bit or 32-bit target; a 32-bit
+target such as wasm32 takes at most 31 variables. Bulk kernels dispatch at
 run time to the best instruction-set tier supported by the machine (`portable`,
 `aarch64-neon`, `aarch64-neon-aes`, `aarch64-neon-aes-sha3`,
 `x86_64-sse-pclmul`, `x86_64-avx2-pclmul`, `x86_64-avx2-vpclmul`,

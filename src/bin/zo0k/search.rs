@@ -55,7 +55,7 @@ fn shift(size: usize, steps: isize) -> Option<usize> {
     let index = (exponent * GRID + (size >> exponent)) as isize - GRID as isize + steps;
     let index = usize::try_from(index).ok()?;
     let size = (GRID + index % GRID) << (index / GRID);
-    (size <= MAX_DOMAIN_SIZE).then_some(size)
+    (size as u64 <= MAX_DOMAIN_SIZE).then_some(size)
 }
 
 type Schedule = (Vec<usize>, Vec<usize>);
@@ -76,7 +76,7 @@ struct Searcher<'a> {
     arguments: &'a Search,
     variant: Variant,
     field: FieldSize,
-    iop_limit: usize,
+    iop_limit: u64,
     cache: Mutex<HashMap<Schedule, Option<Candidate>>>,
 }
 
@@ -171,7 +171,8 @@ impl Searcher<'_> {
             .map(|(&folding, &ratio)| {
                 remaining -= folding;
                 let size = ratio * ((1usize << remaining) + 256) as f64;
-                shift((size as usize).clamp(GRID, MAX_DOMAIN_SIZE), 0).expect("the size is on the grid")
+                shift((size as usize).clamp(GRID, usize::try_from(MAX_DOMAIN_SIZE).unwrap_or(usize::MAX)), 0)
+                    .expect("the size is on the grid")
             })
             .collect();
         for _ in 0..400 {
@@ -284,8 +285,8 @@ impl Searcher<'_> {
 
 pub fn search(arguments: &Search, field: FieldSize) -> Result<()> {
     let variant = if arguments.baseline { Variant::Baseline } else { Variant::ZeroKnowledge };
-    let table_bytes = (field.bytes << arguments.num_variables) as f64;
-    let iop_limit = (arguments.budget * table_bytes) as usize;
+    let table_bytes = ((field.bytes as u64) << arguments.num_variables) as f64;
+    let iop_limit = (arguments.budget * table_bytes) as u64;
     let searcher = Searcher { arguments, variant, field, iop_limit, cache: Mutex::new(HashMap::new()) };
     let best = searcher.search().ok_or("no admissible schedule was found within the limit")?;
     let mut parameters = best.analysis.parameters.clone();
