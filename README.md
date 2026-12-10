@@ -50,14 +50,17 @@ protocol with `Protocol::with_variant(parameters, Variant::Baseline)` and
 synchronous verification in `zo0k::parallel::with_single_thread`; the limit
 applies only to that call on the current thread. Run `zo0k help` for all options.
 
-Building needs Rust 1.88 or later and a 64-bit target. Bulk kernels dispatch at
+Building needs Rust 1.90 or later and a 64-bit target. Bulk kernels dispatch at
 run time to the best instruction-set tier supported by the machine (`portable`,
 `aarch64-neon`, `aarch64-neon-aes`, `aarch64-neon-aes-sha3`,
-`x86_64-sse-pclmul`, `x86_64-avx2-pclmul`), and `bench`, `verify`,
+`x86_64-sse-pclmul`, `x86_64-avx2-pclmul`, `x86_64-avx2-vpclmul`,
+`x86_64-avx512-vpclmul`), and `bench`, `verify`,
 `r1cs-bench`, and `r1cs-verify` accept `--isa <ISA>` (and library users can
 pass `Protocol::with_cpu`) to pin a tier. On x86-64 the tier is detected when
 the program runs, whatever the build flags: `x86_64-sse-pclmul` needs
-PCLMULQDQ, SSE4.1 and SSSE3, and `x86_64-avx2-pclmul` needs AVX2 as well.
+PCLMULQDQ, SSE4.1 and SSSE3, `x86_64-avx2-pclmul` needs AVX2 as well,
+`x86_64-avx2-vpclmul` adds VPCLMULQDQ, and `x86_64-avx512-vpclmul` adds
+AVX-512 F, VL, BW and DQ.
 Scalar field arithmetic uses carry-less multiplication instructions
 (PCLMULQDQ on x86-64, PMULL on AArch64) when the build enables them, and a slow
 portable implementation otherwise. `.cargo/config.toml` enables them. That file

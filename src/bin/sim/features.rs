@@ -9,13 +9,32 @@ const ATTRIBUTE: &str = "target_feature(";
 const ENABLE: &str = "target_feature(enable = \"";
 const DETECTED: &str = "_feature_detected!(\"";
 const KERNELS: &str = "define_gf2_isa_kernels!(";
-const TIER_FEATURES: [(Isa, &[&str]); 6] = [
+const WIDE_HASH_FEATURE: &str = "avx512f";
+const WIDE_HASH_LANES: usize = 16;
+const NARROW_HASH_LANES: usize = 8;
+const _: () = assert!(NARROW_HASH_LANES < WIDE_HASH_LANES && WIDE_HASH_LANES <= Isa::HASH_LANES_MAX);
+const TIER_FEATURES: [(Isa, &[&str]); 8] = [
     (Isa::Portable, &[]),
     (Isa::Neon, &["neon"]),
     (Isa::NeonAes, &["neon", "aes"]),
     (Isa::NeonAesSha3, &["neon", "aes", "sha3"]),
     (Isa::SsePclmul, &["pclmulqdq", "sse4.1", "ssse3"]),
     (Isa::Avx2Pclmul, &["pclmulqdq", "sse4.1", "ssse3", "avx2"]),
+    (Isa::Avx2Vpclmul, &["pclmulqdq", "sse4.1", "ssse3", "avx2", "vpclmulqdq"]),
+    (
+        Isa::Avx512Vpclmul,
+        &[
+            "pclmulqdq",
+            "sse4.1",
+            "ssse3",
+            "avx2",
+            "vpclmulqdq",
+            "avx512f",
+            "avx512vl",
+            "avx512bw",
+            "avx512dq",
+        ],
+    ),
 ];
 
 type Source = (String, String);
@@ -29,6 +48,11 @@ fn detected(feature: &str) -> Option<bool> {
             "sse4.1" => Some(std::arch::is_x86_feature_detected!("sse4.1")),
             "ssse3" => Some(std::arch::is_x86_feature_detected!("ssse3")),
             "avx2" => Some(std::arch::is_x86_feature_detected!("avx2")),
+            "vpclmulqdq" => Some(std::arch::is_x86_feature_detected!("vpclmulqdq")),
+            "avx512f" => Some(std::arch::is_x86_feature_detected!("avx512f")),
+            "avx512vl" => Some(std::arch::is_x86_feature_detected!("avx512vl")),
+            "avx512bw" => Some(std::arch::is_x86_feature_detected!("avx512bw")),
+            "avx512dq" => Some(std::arch::is_x86_feature_detected!("avx512dq")),
             _ => None,
         }
     }
@@ -143,6 +167,17 @@ fn arms<'a>(region: &'a str, owner: &str) -> Vec<Arm<'a>> {
     found
 }
 
+fn kernel_lanes(region: &str) -> Vec<&str> {
+    let lanes: Vec<&str> = region
+        .match_indices(KERNELS)
+        .map(|(at, _)| region[at + KERNELS.len()..].trim_start())
+        .map(|tail| &tail[..tail.len() - tail.trim_start_matches(is_word).len()])
+        .collect();
+    assert!(lanes.len() == region.matches(KERNELS).count());
+    assert!(lanes.iter().all(|lane| lane.chars().all(is_word)));
+    lanes
+}
+
 fn scans_read_examples() -> Result<(), String> {
     let example = "match self { Self::A => true, #[cfg(x)] Self::B | Self::C => { is_a_feature_detected!(\"q\") \
                    && other!(\"p\") } (Self::D, _) => false, _ => false }";
@@ -166,6 +201,8 @@ fn scans_read_examples() -> Result<(), String> {
     ensure(conjunction(Isa::Portable, &[]).as_deref() == Ok("true"), || {
         "the scan expects a test on the portable tier".into()
     })?;
+    let kernels = "define_gf2_isa_kernels!(A, #[x]);\ndefine_gf2_isa_kernels!(\n    B,\n    #[y]\n);";
+    ensure(kernel_lanes(kernels) == ["A", "B"], || "the scan misreads the lane of a kernel module".into())?;
     let modules = "submod b {\n    x\n}\npub(crate) mod b {\n    y\n}\n";
     ensure(module_body(modules, "b") == Some("\n    y") && module_body(modules, "a").is_none(), || {
         "the scan misreads a module".into()
@@ -305,17 +342,26 @@ fn dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> Result<(
             "{name} runs the gf2 kernels of {module}, which enable {extra:?}: the tier detects {features:?}"
         )
     })?;
-    let lanes: Vec<&str> = region
-        .match_indices(KERNELS)
-        .map(|(at, _)| &region[at + KERNELS.len()..])
-        .map(|tail| &tail[..tail.len() - tail.trim_start_matches(is_word).len()])
-        .collect();
+    let lanes = kernel_lanes(region);
     ensure(lanes.len() == 1, || format!("{name}: {module} expands {} sets of gf2 kernels", lanes.len()))?;
     let carryless = lane_has_carryless_mul(lanes[0], sources)?;
     ensure(isa.has_carryless_mul() == carryless, || {
         format!(
             "{name}: has_carryless_mul is {}, its lane {} has HAS_CLMUL {carryless}",
             !carryless, lanes[0]
+        )
+    })
+}
+
+fn hash_lanes_match(isa: Isa, features: &[&str]) -> Result<(), String> {
+    let wanted = if features.contains(&WIDE_HASH_FEATURE) { WIDE_HASH_LANES } else { NARROW_HASH_LANES };
+    assert!(wanted.is_power_of_two() && wanted <= Isa::HASH_LANES_MAX);
+    let lanes = isa.hash_lanes();
+    assert!(lanes.is_power_of_two() && lanes <= Isa::HASH_LANES_MAX);
+    ensure(lanes == wanted, || {
+        format!(
+            "{} hashes {lanes} leaves at once, a tier that detects {features:?} hashes {wanted}",
+            isa.name()
         )
     })
 }
@@ -343,6 +389,7 @@ pub fn tier_features_are_detected() -> Result<(), String> {
     for (isa, features) in TIER_FEATURES {
         detection_matches(isa, features, &sources)?;
         dispatch_matches(isa, features, &sources)?;
+        hash_lanes_match(isa, features)?;
     }
     kernels_stay_inside_architectures(&sources)
 }

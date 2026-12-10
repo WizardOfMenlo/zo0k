@@ -15,11 +15,21 @@ pub enum Isa {
     NeonAesSha3,
     SsePclmul,
     Avx2Pclmul,
+    Avx2Vpclmul,
+    Avx512Vpclmul,
 }
 
 impl Isa {
-    pub const ALL: [Self; 6] =
-        [Self::Portable, Self::Neon, Self::NeonAes, Self::NeonAesSha3, Self::SsePclmul, Self::Avx2Pclmul];
+    pub const ALL: [Self; 8] = [
+        Self::Portable,
+        Self::Neon,
+        Self::NeonAes,
+        Self::NeonAesSha3,
+        Self::SsePclmul,
+        Self::Avx2Pclmul,
+        Self::Avx2Vpclmul,
+        Self::Avx512Vpclmul,
+    ];
 
     pub const HASH_LANES_MAX: usize = 16;
 
@@ -31,6 +41,8 @@ impl Isa {
             Self::NeonAesSha3 => "aarch64-neon-aes-sha3",
             Self::SsePclmul => "x86_64-sse-pclmul",
             Self::Avx2Pclmul => "x86_64-avx2-pclmul",
+            Self::Avx2Vpclmul => "x86_64-avx2-vpclmul",
+            Self::Avx512Vpclmul => "x86_64-avx512-vpclmul",
         }
     }
 
@@ -41,12 +53,20 @@ impl Isa {
     }
 
     pub const fn has_carryless_mul(self) -> bool {
-        matches!(self, Self::NeonAes | Self::NeonAesSha3 | Self::SsePclmul | Self::Avx2Pclmul)
+        matches!(
+            self,
+            Self::NeonAes
+                | Self::NeonAesSha3
+                | Self::SsePclmul
+                | Self::Avx2Pclmul
+                | Self::Avx2Vpclmul
+                | Self::Avx512Vpclmul
+        )
     }
 
-    #[expect(clippy::match_single_binding)]
     pub const fn hash_lanes(self) -> usize {
         let lanes: usize = match self {
+            Self::Avx512Vpclmul => 16,
             _ => 8,
         };
         assert!(lanes >= 8 && lanes.is_power_of_two());
@@ -107,6 +127,26 @@ impl Isa {
                     && std::arch::is_x86_feature_detected!("sse4.1")
                     && std::arch::is_x86_feature_detected!("ssse3")
                     && std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2Vpclmul => {
+                std::arch::is_x86_feature_detected!("pclmulqdq")
+                    && std::arch::is_x86_feature_detected!("sse4.1")
+                    && std::arch::is_x86_feature_detected!("ssse3")
+                    && std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("vpclmulqdq")
+            }
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512Vpclmul => {
+                std::arch::is_x86_feature_detected!("pclmulqdq")
+                    && std::arch::is_x86_feature_detected!("sse4.1")
+                    && std::arch::is_x86_feature_detected!("ssse3")
+                    && std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("vpclmulqdq")
+                    && std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx512vl")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                    && std::arch::is_x86_feature_detected!("avx512dq")
             }
             _ => false,
         }

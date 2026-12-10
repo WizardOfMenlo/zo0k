@@ -116,3 +116,20 @@ pub(crate) mod avx2 {
 
     define_gf2_isa_kernels!(SsePclmulLane, #[target_feature(enable = "pclmulqdq,avx2")]);
 }
+
+pub(crate) mod avx2_vpclmul {
+    use super::super::isa_macro::define_gf2_isa_kernels;
+    use super::SsePclmulLane;
+
+    define_gf2_isa_kernels!(SsePclmulLane, #[target_feature(enable = "pclmulqdq,avx2,vpclmulqdq")]);
+}
+
+pub(crate) mod avx512_vpclmul {
+    use super::super::isa_macro::define_gf2_isa_kernels;
+    use super::SsePclmulLane;
+
+    define_gf2_isa_kernels!(
+        SsePclmulLane,
+        #[target_feature(enable = "pclmulqdq,avx2,vpclmulqdq,avx512f,avx512vl,avx512bw,avx512dq")]
+    );
+}

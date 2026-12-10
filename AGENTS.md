@@ -63,7 +63,7 @@ zero knowledge. The simulator exists to catch exactly that.
 
 - the simulator again over the portable field arithmetic, which uses no
   carry-less multiplication;
-- the MSRV check, `cargo +1.88`: the script reads the version from
+- the MSRV check, `cargo +1.90`: the script reads the version from
   `rust-version` in `Cargo.toml`;
 - on a host that is not x86-64, `cargo check` and `cargo clippy -D warnings`
   for `x86_64-unknown-linux-gnu`, so every machine type-checks the x86 code;

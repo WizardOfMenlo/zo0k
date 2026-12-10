@@ -92,8 +92,12 @@ macro_rules! dispatch_gf2 {
             Isa::SsePclmul => unsafe { x86_64::sse::$fn_name($($arg),*) },
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2Pclmul => unsafe { x86_64::avx2::$fn_name($($arg),*) },
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2Vpclmul => unsafe { x86_64::avx2_vpclmul::$fn_name($($arg),*) },
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512Vpclmul => unsafe { x86_64::avx512_vpclmul::$fn_name($($arg),*) },
             #[cfg(not(target_arch = "x86_64"))]
-            Isa::SsePclmul | Isa::Avx2Pclmul => unreachable!(),
+            Isa::SsePclmul | Isa::Avx2Pclmul | Isa::Avx2Vpclmul | Isa::Avx512Vpclmul => unreachable!(),
         }
     }};
 }
