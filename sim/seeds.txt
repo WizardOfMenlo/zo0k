@@ -2,3 +2,4 @@
 0x878a3fc7ada0435c transcript_round_trip_gf2_128 (sim: positions carry little entropy)
 0x878a3fc7ada0442d transcript_round_trip_gf2_128 (sim: one position may repeat)
 0xd28318a793258318 adversarial_parameters_never_panic (32-bit: oracle bytes wrapped)
+0x0000000000000902 adversarial_wide_parameters_never_panic (32-bit: the short-proof guard wrapped)

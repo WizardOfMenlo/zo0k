@@ -3,14 +3,16 @@ use crate::prng::Prng;
 use crate::report::ensure;
 use zo0k::costs::{Costs, ExpectedOpening};
 use zo0k::merkle::MerkleTree;
-use zo0k::parameters::{Layout, MASK_LEN, MAX_QUERIES, Parameters, Round, StageParameters, Variant};
+use zo0k::parameters::{
+    Layout, MASK_LEN, MAX_NUM_VARIABLES, MAX_QUERIES, Parameters, Round, StageParameters, Variant,
+};
 use zo0k::reed_solomon::MAX_DOMAIN_SIZE;
 use zo0k::soundness::{CodeBounds, Soundness, analyze};
 use zo0k::tuning::{
     Analysis, STANDARD_MAX_NUM_VARIABLES, assign_pow_bits, assign_pow_bits_and_slack, optimize_queries,
     polish_queries, uniform_queries,
 };
-use zo0k::{Blake3, Digest, Field, FieldSize, Gf2_128, Gf2_256};
+use zo0k::{Blake3, Digest, Field, FieldSize, Gf2_128, Gf2_256, Protocol, RsField};
 
 const FIELD: FieldSize = Gf2_256::SIZE;
 
@@ -79,6 +81,8 @@ pub fn recorded_layout() -> Result<(), String> {
     ensure(MASK_LEN == 2, || "the mask has two entries".into())
 }
 
+const ORACLE_RULE: &str = "invalid parameters: the oracles have more than 2^48 field elements";
+
 pub fn invalid_parameters() -> Result<(), String> {
     let edits: [fn(&mut Parameters); 22] = [
         |p| p.stages.clear(),
@@ -111,15 +115,17 @@ pub fn invalid_parameters() -> Result<(), String> {
             format!("invalid edit {index} is accepted")
         })?;
     }
+    let domain_size = usize::try_from(MAX_DOMAIN_SIZE).unwrap_or(usize::MAX);
     let huge = Parameters {
-        num_variables: 40,
-        stages: vec![StageParameters::new(40, usize::try_from(MAX_DOMAIN_SIZE).unwrap_or(usize::MAX), 8)],
+        num_variables: MAX_NUM_VARIABLES,
+        stages: vec![StageParameters::new(MAX_NUM_VARIABLES, domain_size, 8)],
         security_bits: 1,
         pow_bits: 0,
         base_case_pow_bits: 0,
         johnson_slack: 0.1,
     };
-    ensure(Layout::new(&huge, Variant::ZeroKnowledge).is_err(), || "oracles above 2^48 are accepted".into())?;
+    let rejected = Layout::new(&huge, Variant::ZeroKnowledge).map_err(error);
+    ensure(rejected == Err(ORACLE_RULE.into()), || format!("oracles above 2^48 give {rejected:?}"))?;
     let edits: [fn(&mut Parameters); 3] = [
         |p| p.stages[0].sumcheck_pow_bits = 20,
         |p| p.stages[0].ood_pow_bits = 6,
@@ -329,10 +335,98 @@ pub fn wide_oracle_bytes() -> Result<(), String> {
     ensure(costs.oracle_bytes == WIDE_ORACLE_BYTES && u128::from(costs.oracle_bytes) == 16 * cells, || {
         format!("the oracles of {cells} cells take {} bytes, not {WIDE_ORACLE_BYTES}", costs.oracle_bytes)
     })?;
-    let rest = (costs.message_bytes + costs.pow_nonce_bytes) as u64;
+    let rest = costs.message_bytes + costs.pow_nonce_bytes;
     ensure(rest > 0 && costs.iop_bytes == WIDE_ORACLE_BYTES + rest, || {
         format!("the proof of {WIDE_ORACLE_BYTES} oracle bytes and {rest} others takes {}", costs.iop_bytes)
-    })
+    })?;
+    wide_stage_costs()
+}
+
+type WideStageCosts = (usize, (usize, usize, usize), usize, u64, u64);
+
+const WIDE_STAGE_COSTS: [WideStageCosts; 3] = [
+    (31, (28, 1 << 12, 100), 16, 17_592_186_109_952, 2_704),
+    (31, (1, 1 << 31, 100), 16, 103_079_215_104, 17_179_870_896),
+    (30, (2, 1 << 30, 50), 32, 171_798_691_840, 8_589_936_480),
+];
+
+fn wide_stage_costs() -> Result<(), String> {
+    for (num_variables, (folding, domain_size, queries), field_bytes, oracle_bytes, message_bytes) in
+        WIDE_STAGE_COSTS
+    {
+        assert!(folding <= num_variables && num_variables <= MAX_NUM_VARIABLES);
+        assert!(oracle_bytes > u64::from(u32::MAX) && queries < domain_size);
+        let parameters = Parameters {
+            num_variables,
+            stages: vec![StageParameters::new(folding, domain_size, queries)],
+            security_bits: 1,
+            pow_bits: 0,
+            base_case_pow_bits: 0,
+            johnson_slack: 0.02,
+        };
+        let stage =
+            format!("a stage of {folding} folds over {domain_size} points for {num_variables} variables");
+        let layout = Layout::new(&parameters, Variant::ZeroKnowledge).map_err(error)?;
+        let costs = Costs::new(&layout, &parameters, field_bytes);
+        let sizes = (costs.oracle_bytes, costs.message_bytes, costs.pow_nonce_bytes, costs.root_bytes);
+        ensure(sizes == (oracle_bytes, message_bytes, 0, 32), || {
+            format!("{stage} costs {sizes:?} bytes, not {oracle_bytes} and {message_bytes}")
+        })?;
+        ensure(costs.iop_bytes == oracle_bytes + message_bytes, || {
+            format!("{stage} has a proof of {} bytes", costs.iop_bytes)
+        })?;
+        let column_bytes = field_bytes as f64 * (1u64 << folding) as f64;
+        let most = queries as f64;
+        let least = most - most * most / domain_size as f64;
+        let opening = costs.expected_opening_bytes;
+        ensure(opening > column_bytes * least && opening <= (column_bytes + 1024.0) * most, || {
+            format!("{stage} opens {opening} bytes for {queries} columns of {column_bytes} bytes")
+        })?;
+        let argument = (32 + message_bytes) as f64 + opening;
+        ensure((costs.expected_argument_bytes - argument).abs() <= 1e-9 * argument, || {
+            format!("{stage} has an argument of {} bytes, not {argument}", costs.expected_argument_bytes)
+        })?;
+    }
+    Ok(())
+}
+
+const PROVER_BYTES_MIN: [(usize, [u64; 2]); 4] = [
+    (22, [603_979_776, 1_207_959_552]),
+    (23, [1_207_959_552, 2_415_919_104]),
+    (24, [2_415_919_104, 4_831_838_208]),
+    (25, [4_831_838_208, 9_663_676_416]),
+];
+const PROVER_PEAK_BYTES: [(usize, [u64; 2]); 2] =
+    [(22, [608_217_116, 1_212_216_092]), (24, [2_432_740_108, 4_848_678_188])];
+
+pub fn address_space() -> Result<(), String> {
+    let fields = [Gf2_128::SIZE, Gf2_256::SIZE];
+    assert!(fields[0].bytes == 16 && fields[1].bytes == 32);
+    for (num_variables, recorded) in PROVER_BYTES_MIN {
+        for (field, bytes_min) in fields.into_iter().zip(recorded) {
+            let parameters = Parameters::standard(num_variables, 100, field).map_err(error)?;
+            let layout = Layout::new(&parameters, Variant::ZeroKnowledge).map_err(error)?;
+            let needed = layout.prover_bytes_min(num_variables, field.bytes);
+            let prover = format!("a prover of 2^{num_variables} entries of {} bytes", field.bytes);
+            ensure(needed == bytes_min, || {
+                format!("{prover} needs {needed} bytes at least, not {bytes_min}")
+            })?;
+            let beyond = num_variables >= if field.bytes == 16 { 25 } else { 24 };
+            ensure((needed > u64::from(u32::MAX)) == beyond, || {
+                format!("{prover} needs {needed} bytes, which is on the wrong side of 2^32")
+            })?;
+        }
+    }
+    for (num_variables, peaks) in PROVER_PEAK_BYTES {
+        let recorded = PROVER_BYTES_MIN.iter().find(|row| row.0 == num_variables);
+        let recorded = recorded.ok_or_else(|| format!("no minimum is recorded for {num_variables}"))?.1;
+        for (bytes_min, peak) in recorded.into_iter().zip(peaks) {
+            ensure(bytes_min <= peak && peak - bytes_min < bytes_min / 64, || {
+                format!("the minimum {bytes_min} is not just below the measured peak {peak}")
+            })?;
+        }
+    }
+    Ok(())
 }
 
 pub fn queries_are_tuned() -> Result<(), String> {
@@ -454,6 +548,95 @@ pub fn standard_parameters() -> Result<(), String> {
     )
 }
 
+const STANDARD_RECORDED_MAX: usize = 31;
+const STANDARD_MARGIN_BITS: f64 = 1e-6;
+
+const STANDARD_RECORDED: [(&str, [u32; STANDARD_RECORDED_MAX]); 4] = [
+    (
+        "gf2_128/ZeroKnowledge",
+        [
+            0x4cf3db83, 0xa74849cc, 0x1edbdcc0, 0x57063949, 0xa9e63418, 0x287d3671, 0xaef2274b, 0x3ba8ba84,
+            0x87e514da, 0x7d0a46f7, 0x08a0bed8, 0x9ee08bf3, 0xcf7655e2, 0x8a01c8b8, 0xfb556e0c, 0xc4b0519b,
+            0x26623cfb, 0x09b1c219, 0x4b738405, 0x3173e078, 0x2a4e850e, 0x052f2939, 0x8a902239, 0x2d013467,
+            0xaae7963e, 0xdf6a9f6a, 0x55b62110, 0x1478fa04, 0xba7ad2ed, 0xa59722b7, 0x4bd462ad,
+        ],
+    ),
+    (
+        "gf2_256/ZeroKnowledge",
+        [
+            0xc1cfeaa2, 0x8e2ae356, 0x8de80986, 0x4313969a, 0x5e924ed6, 0x5534538f, 0x18471ac8, 0x5ccf7a2d,
+            0x6eaedd92, 0xec709127, 0xce106b56, 0x97116526, 0xcf1c8737, 0xd8bc3471, 0x76abb65f, 0x9fe60ae3,
+            0xb82fb280, 0x791dba64, 0x5c280c9a, 0x27c2a130, 0x253ddcf2, 0x530b1d17, 0x809de381, 0xf30996b8,
+            0x2fc17e02, 0xa15996db, 0xdb23139c, 0x9507ca28, 0xf0472dcd, 0x0455d3fd, 0xb45f0f16,
+        ],
+    ),
+    (
+        "gf2_128/Baseline",
+        [
+            0, 0x288be676, 0xabb34f83, 0x4c220970, 0x1dc2ce92, 0x2110b2ad, 0x4d529627, 0xb7d32eda,
+            0x5c06ffb2, 0x8dcdb7d5, 0x73d55f2c, 0x91495ec8, 0x53eccaf8, 0x451e62c2, 0x74bc91d2, 0x15a5ce3c,
+            0x5dc6a7b3, 0xb684193a, 0x4995749c, 0x213fc258, 0x2d225405, 0x3b2e6213, 0xe5fba2c3, 0x251481e2,
+            0x8aab121b, 0xbb854902, 0x0c9c4efb, 0xa05d4d50, 0xd8b41dc6, 0x5d3cc0cb, 0x6f7f5665,
+        ],
+    ),
+    (
+        "gf2_256/Baseline",
+        [
+            0, 0x83daba9f, 0xa66469d8, 0xa6307688, 0x639e0ca7, 0x523a6a13, 0x80f9b10a, 0x4e7cac16,
+            0x3aade703, 0x2d46637c, 0xc79c9583, 0x78595551, 0x5b73cfcb, 0x19890e5f, 0x5fa476c6, 0x700a7b92,
+            0x1ce3754d, 0xf988936f, 0xce7412d7, 0x63c318ff, 0x328424f5, 0xc7e49dad, 0xc8846d3d, 0x71f0b75e,
+            0x63873972, 0x20a616fa, 0xe0d23e09, 0xe3dc367b, 0x629c6e02, 0x2d2ad18a, 0x0e874f51,
+        ],
+    ),
+];
+
+fn standard_fingerprints<F: RsField>(variant: Variant) -> Result<(String, Vec<u32>), String> {
+    let tag = format!("{}/{variant:?}", F::NAME);
+    let mut fingerprints = Vec::with_capacity(STANDARD_RECORDED_MAX);
+    for num_variables in 1..=STANDARD_RECORDED_MAX {
+        let Ok(parameters) = Parameters::standard_for(num_variables, 100, variant, F::SIZE) else {
+            ensure(num_variables == 1 && variant == Variant::Baseline, || {
+                format!("{tag}: there are no standard parameters for {num_variables} variables")
+            })?;
+            fingerprints.push(0);
+            continue;
+        };
+        let protocol = Protocol::<F, Blake3>::with_variant(parameters.clone(), variant)
+            .map_err(|e| format!("{tag}: the standard parameters for {num_variables} variables: {e}"))?;
+        let bits = Soundness::new(protocol.layout(), &parameters, F::BITS).map_err(error)?.total_bits;
+        ensure(bits >= 100.0 + STANDARD_MARGIN_BITS, || {
+            format!("{tag}: the standard parameters for {num_variables} variables reach {bits} bits only")
+        })?;
+        let digest = zo0k::blake3::hash(&parameters.to_bytes());
+        fingerprints.push(u32::from_le_bytes(digest[..4].try_into().expect("a digest has 32 bytes")));
+    }
+    assert_eq!(fingerprints.len(), STANDARD_RECORDED_MAX);
+    assert!(fingerprints[1..].iter().all(|&fingerprint| fingerprint != 0));
+    Ok((tag, fingerprints))
+}
+
+pub fn standard_parameters_recorded() -> Result<(), String> {
+    const { assert!(STANDARD_RECORDED_MAX <= STANDARD_MAX_NUM_VARIABLES) };
+    let mut made = Vec::with_capacity(STANDARD_RECORDED.len());
+    for variant in VARIANTS {
+        made.push(standard_fingerprints::<Gf2_128>(variant)?);
+        made.push(standard_fingerprints::<Gf2_256>(variant)?);
+    }
+    let mut differing = Vec::new();
+    for ((tag, fingerprints), (recorded_tag, recorded)) in made.iter().zip(STANDARD_RECORDED) {
+        ensure(tag == recorded_tag, || format!("{tag} stands where {recorded_tag} is recorded"))?;
+        let pairs = fingerprints.iter().zip(recorded).enumerate();
+        differing.extend(
+            pairs
+                .filter(|(_, (made, recorded))| **made != *recorded)
+                .map(|(index, _)| format!("{tag}/{}", index + 1)),
+        );
+    }
+    ensure(made.len() == STANDARD_RECORDED.len() && differing.is_empty(), || {
+        format!("the standard parameters of {differing:?} are not the recorded ones; all are now {made:#x?}")
+    })
+}
+
 pub fn slack_grid() -> Vec<f64> {
     let mantissas = [10, 12, 15, 20, 25, 30, 40, 50, 60, 80];
     let scales = [1e6, 1e5, 1e4, 1e3, 1e2];
@@ -553,8 +736,9 @@ fn small_field_grinding(variant: Variant, field: FieldSize, grid: &[f64]) -> Res
     )?;
     let analysis = optimize_queries(&mut parameters, variant, field).map_err(error)?;
     let nonces = analysis.soundness.rounds.iter().filter(|round| round.pow_bits > 0).count();
-    ensure(analysis.soundness.total_bits >= 100.0 && analysis.costs.pow_nonce_bytes == 8 * nonces, || {
-        "nonce bytes".into()
-    })?;
+    ensure(
+        analysis.soundness.total_bits >= 100.0 && analysis.costs.pow_nonce_bytes == 8 * nonces as u64,
+        || "nonce bytes".into(),
+    )?;
     ensure(nonces > analysis.layout.stages.len() + 10, || "too few proofs of work".into())
 }

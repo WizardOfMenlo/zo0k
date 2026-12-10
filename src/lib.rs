@@ -128,7 +128,19 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         bytes
     }
 
+    pub fn check_address_space(&self) -> Result<()> {
+        let needed = self.layout.prover_bytes_min(self.parameters.num_variables, F::BYTES);
+        assert!(needed > F::BYTES as u64);
+        if usize::try_from(needed).is_err() {
+            return Err(Error::InvalidParameters(
+                "the prover needs more memory than this target can address".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn commit(&self, table: Vec<F>, rng: &mut Rng) -> Result<(Commitment, Witness<F>)> {
+        self.check_address_space()?;
         if table.len() != 1 << self.parameters.num_variables {
             return Err(Error::InvalidInput("the table must have 2^num_variables entries"));
         }
@@ -402,11 +414,6 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         if point.len() != self.parameters.num_variables {
             return Err(Error::InvalidInput("the point must have num_variables coordinates"));
         }
-        let stages = &self.layout.stages;
-        let columns: usize = stages.iter().map(|stage| stage.rows()).sum();
-        if proof.0.len() < F::BYTES * (self.layout.message_len() + columns) {
-            return Err(Error::InvalidProof("the proof is too short"));
-        }
         let statement = self.statement(commitment, point, value);
         let transcript = VerifierTranscript::<H>::new(&statement, &proof.0);
         let min_vars = self.layout.last().main_len.trailing_zeros() as usize;
@@ -435,6 +442,9 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         mut claim: VerifierClaim<F>,
         defer_initial_form: bool,
     ) -> Result<Option<DeferredLinearCheck<F>>> {
+        if (transcript.remaining_len_bytes() as u64) < self.layout.proof_bytes_min(F::BYTES) {
+            return Err(Error::InvalidProof("the proof is too short"));
+        }
         let cpu = &self.cpu;
         let parameters = &self.parameters;
         let stages = &self.layout.stages;

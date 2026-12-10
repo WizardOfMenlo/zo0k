@@ -7,8 +7,11 @@ use crate::protocol::{Instance, prove, rejected, verify};
 use crate::report::{ensure, skip};
 use crate::threads::{THREAD_CHOICES, ThreadsGuard};
 use zo0k::parameters::{Parameters, StageParameters, Variant};
+use zo0k::r1cs::{self, R1cs, SparseMatrix};
 use zo0k::tuning::{Analysis, optimize_queries};
-use zo0k::{Blake3, Cpu, Error, Field, Gf2_128, Gf2_256, Hasher, Keccak256, Proof, Protocol, RsField};
+use zo0k::{
+    Blake3, Commitment, Cpu, Error, Field, Gf2_128, Gf2_256, Hasher, Keccak256, Proof, Protocol, Rng, RsField,
+};
 
 pub fn parameters<F: Field>(
     num_variables: usize,
@@ -82,7 +85,7 @@ fn honest_sizes<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Res
             verify(&protocol, &instance).map_err(|e| format!("{parameters:?}: {e}"))?;
             let costs = &analysis.costs;
             let fixed = costs.root_bytes + costs.message_bytes + costs.pow_nonce_bytes;
-            opening_bytes += (instance.proof.0.len() + 32 - fixed) as f64 / repetitions as f64;
+            opening_bytes += (instance.proof.0.len() as u64 + 32 - fixed) as f64 / repetitions as f64;
             let mut other = instance.clone();
             other.value += F::ONE;
             rejected(&protocol, &other).map_err(|e| format!("{parameters:?} another value: {e}"))?;
@@ -636,4 +639,174 @@ fn serial_wide_opening(variant: Variant) -> Result<(), String> {
     ensure(zo0k::parallel::threads() == crate::threads::granted(3), || {
         "serial wide opening changed threads".into()
     })
+}
+
+const WIDE_NUM_VARIABLES: usize = 31;
+const WIDE_FOLDINGS: std::ops::RangeInclusive<usize> = 26..=31;
+const WIDE_DOMAIN_SIZES: [usize; 2] = [1 << 12, 1 << 13];
+const WIDE_QUERIES: usize = 200;
+const WIDE_PROOF_LENS_BYTES: [usize; 3] = [0, 1 << 13, 1 << 16];
+const WIDE_GROUND_POW_BITS: u32 = 40;
+const WIDE_SETS: [usize; 2] = [22, 10];
+const WIDE_R1CS_SETS_NARROW: [usize; 2] = [2, 0];
+const TOO_SHORT: Error = Error::InvalidProof("the proof is too short");
+
+type WideProtocol<F> = Protocol<F, Blake3>;
+
+fn wide_protocol<F: RsField>(
+    num_variables: usize,
+    folding: usize,
+    domain_size: usize,
+    sumcheck_pow_bits: u32,
+    variant: Variant,
+) -> Result<Option<WideProtocol<F>>, String> {
+    assert!(folding <= num_variables && num_variables <= WIDE_NUM_VARIABLES);
+    assert!(WIDE_QUERIES < domain_size);
+    let mut stage = StageParameters::new(folding, domain_size, WIDE_QUERIES);
+    stage.sumcheck_pow_bits = sumcheck_pow_bits;
+    let parameters = Parameters {
+        num_variables,
+        stages: vec![stage],
+        security_bits: 1,
+        pow_bits: 0,
+        base_case_pow_bits: 0,
+        johnson_slack: 0.02,
+    };
+    match Protocol::with_variant(parameters.clone(), variant) {
+        Ok(protocol) => Ok(Some(protocol)),
+        Err(Error::InvalidParameters(_)) if variant == Variant::Baseline && folding == num_variables => {
+            Ok(None)
+        }
+        Err(other) => Err(format!("{} {variant:?}: {parameters:?} are rejected: {other}", F::NAME)),
+    }
+}
+
+fn wide_protocols<F: RsField>(variant: Variant) -> Result<Vec<[WideProtocol<F>; 2]>, String> {
+    let mut protocols = Vec::with_capacity(WIDE_SETS[0]);
+    for folding in WIDE_FOLDINGS {
+        let widths = [Some(WIDE_NUM_VARIABLES), (folding < WIDE_NUM_VARIABLES).then_some(folding)];
+        for num_variables in widths.into_iter().flatten() {
+            for domain_size in WIDE_DOMAIN_SIZES {
+                let plain = wide_protocol::<F>(num_variables, folding, domain_size, 0, variant)?;
+                let ground =
+                    wide_protocol::<F>(num_variables, folding, domain_size, WIDE_GROUND_POW_BITS, variant)?;
+                ensure(plain.is_some() == ground.is_some(), || "grinding changes the layout".into())?;
+                protocols.extend(plain.zip(ground).map(|(plain, ground)| [plain, ground]));
+            }
+        }
+    }
+    let expected = WIDE_SETS[usize::from(variant == Variant::Baseline)];
+    ensure(protocols.len() == expected, || {
+        format!(
+            "{} {variant:?}: {} wide parameter sets are accepted, not {expected}",
+            F::NAME,
+            protocols.len()
+        )
+    })?;
+    Ok(protocols)
+}
+
+fn wide_instance<F: RsField>(num_variables: usize, variant: Variant) -> Result<Option<R1cs<F>>, String> {
+    assert!((2..=WIDE_NUM_VARIABLES).contains(&num_variables));
+    let witness_len = match variant {
+        Variant::ZeroKnowledge => 1usize << (num_variables - 1),
+        Variant::Baseline => 1usize << num_variables,
+    };
+    let empty = || SparseMatrix::<F>::new(0, witness_len, Vec::new()).map_err(|e| e.to_string());
+    match R1cs::new(Vec::new(), witness_len, empty()?, empty()?, empty()?) {
+        Ok(instance) => {
+            ensure(instance.num_variables_for(variant) == num_variables, || {
+                format!("an R1CS witness of {witness_len} entries is not committed in 2^{num_variables}")
+            })?;
+            Ok(Some(instance))
+        }
+        Err(Error::InvalidInput(_)) if usize::BITS == 32 => Ok(None),
+        Err(other) => Err(format!("an R1CS instance of {witness_len} witness entries: {other}")),
+    }
+}
+
+fn short_proofs_are_too_short<F: RsField>(
+    protocol: &WideProtocol<F>,
+    instance: Option<&R1cs<F>>,
+) -> Result<(), String> {
+    let parameters = protocol.parameters();
+    let point = vec![F::ZERO; parameters.num_variables];
+    assert_eq!(parameters.stages.len(), 1);
+    for len_bytes in WIDE_PROOF_LENS_BYTES {
+        let proof = Proof(vec![0; len_bytes]);
+        let (path, outcome) = match instance {
+            Some(instance) => ("R1CS", r1cs::verify(instance, protocol, &proof)),
+            None => ("opening", protocol.verify(&Commitment([0; 32]), &point, F::ZERO, &proof)),
+        };
+        ensure(outcome == Err(TOO_SHORT), || {
+            format!(
+                "{} {:?} {path}: {len_bytes} zero bytes for {parameters:?} give {outcome:?}",
+                F::NAME,
+                protocol.variant()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn wide_short_proofs<F: RsField>() -> Result<usize, String> {
+    let mut r1cs_sets = 0;
+    for variant in [Variant::ZeroKnowledge, Variant::Baseline] {
+        let protocols = wide_protocols::<F>(variant)?;
+        for [plain, ground] in &protocols {
+            short_proofs_are_too_short(plain, None)?;
+            short_proofs_are_too_short(ground, None)?;
+        }
+        for [plain, ground] in &protocols {
+            let num_variables = plain.parameters().num_variables;
+            let Some(instance) = wide_instance::<F>(num_variables, variant)? else {
+                continue;
+            };
+            short_proofs_are_too_short(ground, Some(&instance))?;
+            short_proofs_are_too_short(plain, Some(&instance))?;
+            r1cs_sets += 1;
+        }
+    }
+    assert!(r1cs_sets <= WIDE_SETS[0] + WIDE_SETS[1]);
+    Ok(r1cs_sets)
+}
+
+pub fn wide_parameters_reject_short_proofs() -> Result<(), String> {
+    const { assert!(WIDE_PROOF_LENS_BYTES[2] < 16 << *WIDE_FOLDINGS.start()) };
+    let sets = [wide_short_proofs::<Gf2_128>()?, wide_short_proofs::<Gf2_256>()?];
+    let all = WIDE_SETS[0] + WIDE_SETS[1];
+    let expected = if usize::BITS == 32 { WIDE_R1CS_SETS_NARROW } else { [all, all] };
+    ensure(sets == expected, || {
+        format!("the R1CS path ran on {sets:?} wide parameter sets, not {expected:?}")
+    })
+}
+
+const ADDRESS_SPACE_NUM_VARIABLES: std::ops::RangeInclusive<usize> = 22..=25;
+const ADDRESS_SPACE_ERROR: &str = "the prover needs more memory than this target can address";
+
+fn commits_check_address_space<F: RsField>(beyond_from: usize) -> Result<(), String> {
+    assert!(ADDRESS_SPACE_NUM_VARIABLES.contains(&beyond_from));
+    for num_variables in ADDRESS_SPACE_NUM_VARIABLES {
+        let parameters = Parameters::standard(num_variables, 100, F::SIZE).map_err(|e| e.to_string())?;
+        let protocol = WideProtocol::<F>::new(parameters).map_err(|e| e.to_string())?;
+        let fits = usize::BITS > 32 || num_variables < beyond_from;
+        let expected = if fits {
+            Error::InvalidInput("the table must have 2^num_variables entries")
+        } else {
+            Error::InvalidParameters(ADDRESS_SPACE_ERROR.into())
+        };
+        let checked = protocol.check_address_space();
+        let committed = protocol.commit(Vec::new(), &mut Rng::from_seed([7; 32])).map(|_| ());
+        let prover = format!("{} with 2^{num_variables} entries", F::NAME);
+        ensure(checked.is_ok() == fits && (fits || checked == Err(expected.clone())), || {
+            format!("{prover}: the address space check gives {checked:?}")
+        })?;
+        ensure(committed == Err(expected), || format!("{prover}: an empty table gives {committed:?}"))?;
+    }
+    Ok(())
+}
+
+pub fn commit_checks_address_space() -> Result<(), String> {
+    commits_check_address_space::<Gf2_128>(25)?;
+    commits_check_address_space::<Gf2_256>(24)
 }

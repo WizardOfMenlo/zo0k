@@ -220,6 +220,24 @@ impl Layout {
         }
     }
 
+    pub fn proof_bytes_min(&self, field_bytes: usize) -> u64 {
+        assert!(field_bytes >= 1);
+        let rows: u64 = self.stages.iter().map(|stage| stage.rows() as u64).sum();
+        let fields = self.message_len() as u64 + rows;
+        assert!(fields > rows && fields < 1 << 48);
+        field_bytes as u64 * fields
+    }
+
+    pub fn prover_bytes_min(&self, num_variables: usize, field_bytes: usize) -> u64 {
+        assert!(num_variables <= MAX_NUM_VARIABLES && field_bytes >= 1);
+        let first = &self.stages[0];
+        let table_len = 1u64 << num_variables;
+        assert_eq!(first.rows() as u64 * first.main_len as u64, table_len);
+        let codeword_len = first.rows() as u64 * first.domain_size as u64;
+        assert!(codeword_len <= MAX_ORACLE_LEN as u64);
+        field_bytes as u64 * (table_len + codeword_len)
+    }
+
     pub fn message_len(&self) -> usize {
         let count = self.stages.len();
         let total_folding: usize = self.stages.iter().map(|s| s.folding).sum();

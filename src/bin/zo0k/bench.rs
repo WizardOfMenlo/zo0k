@@ -204,6 +204,7 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let gpu = crate::GpuStart::new::<H>(arguments.gpu)?;
     let protocol = Protocol::<F, H>::with_variant(parameters.clone(), variant)?;
     let protocol = crate::on_backend(protocol, cpu, gpu.device.as_ref());
+    protocol.check_address_space()?;
     if arguments.repeats == 0 {
         return Err("--repeats must be positive".into());
     }

@@ -7,6 +7,10 @@ pub const THREAD_CHOICES: [usize; 5] = [1, 2, 3, 5, 0];
 const LEN_MAX: usize = 5000;
 const JOIN_DEPTH_MAX: usize = 7;
 const LIMIT_ITEMS: usize = 4096;
+const WIDE_SEARCH_LEN: usize = 1 << 28;
+const WIDE_SEARCH_PIECE_LEN_MIN: usize = 1 << 10;
+const WIDE_SEARCH_HITS: [usize; 2] = [5, WIDE_SEARCH_LEN - 3];
+const WIDE_MAP_LEN: usize = 1 << 23;
 
 pub fn granted(threads: usize) -> usize {
     let granted = threads.min(parallel::threads_limit());
@@ -115,6 +119,23 @@ pub fn threads_limit_is_reachable() -> Result<(), String> {
     let mapped = parallel::map_range(LIMIT_ITEMS, 1, |index| scramble(index as u64));
     assert_eq!(serial.len(), LIMIT_ITEMS);
     ensure(mapped == serial, || format!("map_range on {threads} threads differs from the serial result"))
+}
+
+pub fn wide_ranges() -> Result<(), String> {
+    const { assert!(WIDE_SEARCH_LEN as u64 * 32 >= 1 << 32 && WIDE_MAP_LEN as u64 * 512 >= 1 << 32) };
+    let _guard = ThreadsGuard::set(2);
+    for hit in WIDE_SEARCH_HITS {
+        assert!(hit < WIDE_SEARCH_LEN);
+        let found = parallel::find_first(0..WIDE_SEARCH_LEN, WIDE_SEARCH_PIECE_LEN_MIN, |index| index == hit);
+        ensure(found == Some(hit), || format!("find_first in {WIDE_SEARCH_LEN} gives {found:?}, not {hit}"))?;
+    }
+    let items: Vec<u8> =
+        (0..WIDE_MAP_LEN).map(|index| (index as u8).wrapping_mul(29) ^ (index >> 11) as u8).collect();
+    let image = |item: &u8| item.rotate_left(3) ^ 0x5a;
+    let expected: Vec<u8> = items.iter().map(image).collect();
+    let mapped = parallel::map(&items, image);
+    assert_eq!(expected.len(), WIDE_MAP_LEN);
+    ensure(mapped == expected, || format!("map of {WIDE_MAP_LEN} bytes differs from the sequential result"))
 }
 
 fn values(prng: &mut Prng, len: usize) -> Vec<u64> {

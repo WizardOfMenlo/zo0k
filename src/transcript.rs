@@ -319,6 +319,10 @@ impl<'a, H: Hasher> VerifierTranscript<'a, H> {
         Self { sponge: Sponge::new(statement), proof }
     }
 
+    pub fn remaining_len_bytes(&self) -> usize {
+        self.proof.len()
+    }
+
     pub fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
         let (message, rest) =
             self.proof.split_at_checked(len).ok_or(Error::InvalidProof("the proof is too short"))?;

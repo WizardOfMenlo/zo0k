@@ -23,6 +23,12 @@ const FLIPS: usize = 40;
 const SWEEP_VERIFICATIONS_MAX: usize = 120;
 const ADVERSARIAL_TRIALS: usize = 24;
 const SLACKS: [f64; 5] = [0.0002, 0.005, 0.02, 0.05, 0.1];
+const WIDE_TRIALS: usize = 8;
+const WIDE_NUM_VARIABLES_MIN: usize = 24;
+const WIDE_NUM_VARIABLES_MAX: usize = 31;
+const WIDE_FOLDING_MIN: usize = 24;
+const WIDE_QUERIES_MIN: usize = 50;
+const WIDE_PROOF_LEN_BYTES_MAX: usize = 1 << 16;
 
 fn candidate(prng: &mut Prng, attempt: usize, variant: Variant) -> Parameters {
     let min_variables = if variant.is_zero_knowledge() { 1 } else { 2 };
@@ -219,17 +225,21 @@ fn proof_size<F: RsField, H: Hasher>(
     let framing = frame::<F, H>(parameters, layout, &bytes, &instance.proof.0)
         .map_err(|e| format!("the proof does not parse: {e}"))?;
     let costs = Costs::new(layout, parameters, F::BYTES);
-    let predicted =
-        costs.root_bytes - DIGEST_BYTES + costs.message_bytes + costs.pow_nonce_bytes + framing.opening_bytes;
+    let fixed = costs.root_bytes - DIGEST_BYTES as u64 + costs.message_bytes + costs.pow_nonce_bytes;
+    let predicted = fixed + framing.opening_bytes as u64;
     let actual = instance.proof.0.len();
-    ensure(actual == predicted, || {
+    ensure(actual as u64 == predicted, || {
         format!("the proof has {actual} bytes, the cost model predicts {predicted}")
     })?;
     let analysis = Analysis::new(parameters, variant, F::SIZE).map_err(|e| e.to_string())?;
     ensure(analysis.costs.iop_bytes == costs.iop_bytes, || "the analysis has other costs".into())?;
     let columns: usize = layout.stages.iter().map(|stage| stage.rows()).sum();
-    ensure(actual >= F::BYTES * (layout.message_len() + columns), || {
-        "the proof is below the minimum length".into()
+    let least = F::BYTES * (layout.message_len() + columns);
+    ensure(actual >= least && layout.proof_bytes_min(F::BYTES) == least as u64, || {
+        format!(
+            "the proof has {actual} bytes, its minimum is {least} or {}",
+            layout.proof_bytes_min(F::BYTES)
+        )
     })?;
     ensure(framing.opening_bytes >= columns * F::BYTES, || "an opening has no column".into())?;
     let within =
@@ -746,7 +756,7 @@ fn analyses_never_panic(parameters: &Parameters, field: FieldSize) -> Result<(),
             })?;
             let costs = Costs::new(&layout, parameters, field.bytes);
             let wide = costs.oracle_bytes >= layout.oracle_len();
-            ensure(wide && costs.iop_bytes >= costs.message_bytes as u64, || "costs".into())?;
+            ensure(wide && costs.iop_bytes >= costs.message_bytes, || "costs".into())?;
         }
         let analysis = Analysis::ignoring_target(parameters, variant, field);
         ensure(analysis.is_ok() || matches!(analysis, Err(Error::InvalidParameters(_))), || {
@@ -795,6 +805,98 @@ fn adversarial_parameters<F: RsField, H: Hasher>(
     Ok(())
 }
 
+fn wide_stage(prng: &mut Prng, folding: usize, main_variables: usize) -> StageParameters {
+    assert!(folding >= 1 && main_variables <= WIDE_NUM_VARIABLES_MAX);
+    let queries = prng.range(WIDE_QUERIES_MIN, 4 * WIDE_QUERIES_MIN);
+    let rate = prng.pick(&[2u64, 4, 8, 16]);
+    let dimension = (1u64 << main_variables) + queries as u64 + 64;
+    let domain_size = (rate * dimension + prng.range(0, 64) as u64).min(MAX_DOMAIN_SIZE);
+    let stage = StageParameters::new(folding, usize::try_from(domain_size).unwrap_or(usize::MAX), queries);
+    assert!(stage.domain_size > stage.queries);
+    stage
+}
+
+fn wide_parameters(prng: &mut Prng, variant: Variant) -> Parameters {
+    let hiding = variant.is_zero_knowledge();
+    let num_variables = prng.range(WIDE_NUM_VARIABLES_MIN + usize::from(!hiding), WIDE_NUM_VARIABLES_MAX);
+    let max_folded = if hiding { num_variables } else { num_variables - 1 };
+    let wide = prng.range(WIDE_FOLDING_MIN, max_folded);
+    let mut foldings = vec![wide];
+    if wide < max_folded && prng.chance(50) {
+        let narrow = prng.range(1, (max_folded - wide).min(3));
+        foldings.insert(prng.below(2), narrow);
+    }
+    let mut remaining = num_variables;
+    let mut stages = Vec::with_capacity(foldings.len());
+    for &folding in &foldings {
+        remaining -= folding;
+        stages.push(wide_stage(prng, folding, remaining));
+    }
+    assert!(foldings.iter().sum::<usize>() <= max_folded && foldings.contains(&wide));
+    assert!((1..=2).contains(&stages.len()));
+    Parameters {
+        num_variables,
+        stages,
+        security_bits: prng.range(1, 8) as u32,
+        pow_bits: prng.pick(&[0, 0, 0, 1, 20]),
+        base_case_pow_bits: 0,
+        johnson_slack: prng.pick(&SLACKS),
+    }
+}
+
+fn wide_statement<F: RsField>(prng: &mut Prng, num_variables: usize) -> (Commitment, Vec<F>, F, Proof) {
+    let len_bytes = if prng.chance(25) {
+        prng.pick(&[0, 1, 1 << 12, WIDE_PROOF_LEN_BYTES_MAX])
+    } else {
+        prng.range(0, WIDE_PROOF_LEN_BYTES_MAX)
+    };
+    let statement = if prng.chance(50) {
+        (Commitment([0; DIGEST_BYTES]), vec![F::ZERO; num_variables], F::ZERO, Proof(vec![0; len_bytes]))
+    } else {
+        let point = uniforms(prng, num_variables);
+        (Commitment(prng.seed_bytes()), point, uniform(prng), Proof(prng.bytes(len_bytes)))
+    };
+    assert_eq!(statement.1.len(), num_variables);
+    assert_eq!(statement.3.0.len(), len_bytes);
+    statement
+}
+
+fn adversarial_wide_parameters<F: RsField, H: Hasher>(
+    prng: &mut Prng,
+    variant: Variant,
+) -> Result<(), String> {
+    let mut accepted = 0;
+    for _ in 0..WIDE_TRIALS {
+        let parameters = wide_parameters(prng, variant);
+        let (commitment, point, value, proof) = wide_statement::<F>(prng, parameters.num_variables);
+        let protocol = match guarded(|| Ok(Protocol::<F, H>::with_variant(parameters.clone(), variant))) {
+            Err(panic) => return Err(format!("Protocol::with_variant panics on {parameters:?}: {panic}")),
+            Ok(Err(Error::InvalidParameters(_))) => continue,
+            Ok(Err(other)) => return Err(format!("{parameters:?} are rejected with {other}")),
+            Ok(Ok(protocol)) => protocol,
+        };
+        accepted += 1;
+        let len_bytes = proof.0.len();
+        let verified = guarded(|| Ok(protocol.verify(&commitment, &point, value, &proof)))
+            .map_err(|e| format!("verifying {len_bytes} bytes under {parameters:?}: {e}"))?;
+        ensure(matches!(verified, Err(Error::InvalidProof(_))), || {
+            format!("a proof of {len_bytes} bytes under {parameters:?} gives {verified:?}")
+        })?;
+        let committed = guarded(|| Ok(protocol.commit(Vec::new(), &mut Rng::from_seed([0; 32])).map(|_| ())))
+            .map_err(|e| format!("committing under {parameters:?}: {e}"))?;
+        let fits = usize::try_from(protocol.layout().prover_bytes_min(parameters.num_variables, F::BYTES));
+        let refused = match committed {
+            Err(Error::InvalidInput(_)) => fits.is_ok(),
+            Err(Error::InvalidParameters(_)) => fits.is_err(),
+            _ => false,
+        };
+        ensure(refused, || format!("an empty table under {parameters:?} gives {committed:?}"))?;
+    }
+    ensure(accepted * 2 >= WIDE_TRIALS, || {
+        format!("only {accepted} of {WIDE_TRIALS} wide parameters are valid")
+    })
+}
+
 fn run<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx, variant: Variant) -> Result<(), Failure> {
     let parameters = ctx.check("generate_parameters", |prng| generate_for(prng, F::SIZE, variant))?;
     ctx.note(|| format!("{variant:?} protocol over {} with {}: {parameters:?}", F::NAME, H::NAME));
@@ -831,6 +933,9 @@ fn run<F: RsField + BinaryField, H: Hasher>(ctx: &mut Ctx, variant: Variant) -> 
     ctx.check("composed_prover_and_false_claims", |prng| composed_prover(prng, &protocol, &input))?;
     ctx.check("adversarial_parameters_never_panic", |prng| {
         adversarial_parameters::<F, H>(prng, &parameters, variant)
+    })?;
+    ctx.check("adversarial_wide_parameters_never_panic", |prng| {
+        adversarial_wide_parameters::<F, H>(prng, variant)
     })?;
     Ok(())
 }

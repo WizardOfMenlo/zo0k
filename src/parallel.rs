@@ -205,7 +205,7 @@ fn threads_default() -> usize {
 }
 
 pub fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    assert!(items.len() < usize::MAX / THREADS_MAX);
+    assert!(items.len() <= isize::MAX as usize);
     let results = map_range(items.len(), 1, |index| f(&items[index]));
     assert_eq!(results.len(), items.len());
     results
@@ -589,11 +589,10 @@ fn pieces_len(len: usize, piece_len_min: usize) -> usize {
 
 fn piece_range(len: usize, pieces: usize, piece: usize) -> Range<usize> {
     assert!(piece < pieces);
-    assert!(len <= usize::MAX / pieces);
-    let start = piece * len / pieces;
-    let end = (piece + 1) * len / pieces;
-    assert!(start <= end && end <= len);
-    start..end
+    let start = (piece as u128 * len as u128) / pieces as u128;
+    let end = ((piece + 1) as u128 * len as u128) / pieces as u128;
+    assert!(start <= end && end <= len as u128);
+    start as usize..end as usize
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

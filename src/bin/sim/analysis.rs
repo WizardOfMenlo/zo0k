@@ -217,22 +217,23 @@ pub fn costs_invariants(parameters: &Parameters, variant: Variant, field: FieldS
     let layout = Layout::new(parameters, variant).map_err(|e| e.to_string())?;
     let costs = Costs::new(&layout, parameters, field.bytes);
     let nonces = layout.rounds().iter().filter(|&&(s, r)| expected_pow_bits(parameters, s, r) > 0).count();
-    ensure(costs.pow_nonce_bytes == NONCE_BYTES * nonces, || {
+    ensure(costs.pow_nonce_bytes == (NONCE_BYTES * nonces) as u64, || {
         format!("{nonces} proofs of work cost {} bytes", costs.pow_nonce_bytes)
     })?;
     ensure(costs.oracle_bytes == field.bytes as u64 * layout.oracle_len(), || "oracle bytes".into())?;
-    ensure(costs.message_bytes == field.bytes * layout.message_len(), || "message bytes".into())?;
-    ensure(
-        costs.iop_bytes == costs.oracle_bytes + (costs.message_bytes + costs.pow_nonce_bytes) as u64,
-        || "iop bytes".into(),
-    )?;
-    ensure(costs.root_bytes == DIGEST_BYTES * layout.stages.len(), || "root bytes".into())?;
+    ensure(costs.message_bytes == field.bytes as u64 * layout.message_len() as u64, || {
+        "message bytes".into()
+    })?;
+    ensure(costs.iop_bytes == costs.oracle_bytes + costs.message_bytes + costs.pow_nonce_bytes, || {
+        "iop bytes".into()
+    })?;
+    ensure(costs.root_bytes == (DIGEST_BYTES * layout.stages.len()) as u64, || "root bytes".into())?;
     let openings: f64 = layout
         .stages
         .iter()
         .map(|stage| {
             let opening = ExpectedOpening::new(stage.domain_size, stage.queries);
-            (field.bytes * stage.rows()) as f64 * opening.leaves + DIGEST_BYTES as f64 * opening.digests
+            field.bytes as f64 * stage.rows() as f64 * opening.leaves + DIGEST_BYTES as f64 * opening.digests
         })
         .sum();
     ensure((costs.expected_opening_bytes - openings).abs() <= 1e-9 * openings.max(1.0), || {

@@ -195,6 +195,7 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
     let protocol = protocol::<F, H>(&system, matches)?;
     let cpu = *protocol.cpu();
     let protocol = crate::on_backend(protocol, cpu, gpu.device.as_ref());
+    protocol.check_address_space()?;
     let witness =
         elements::<F>(&json::parse(&fs::read(matches.path("witness").ok_or("missing witness")?)?)?)?;
     let repeats = matches.count("repeats").ok_or("missing repeats")?;
