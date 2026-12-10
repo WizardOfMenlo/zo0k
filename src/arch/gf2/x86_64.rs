@@ -127,6 +127,29 @@ impl Lane128 for Vpclmul256Lane {
     const HAS_CLMUL: bool = true;
     type W = ymm::YmmLane;
 
+    #[inline(always)]
+    unsafe fn radix8_steps_wide<const TRANSPOSE: bool>(
+        values: &mut [Gf2_128],
+        base4: u128,
+        base2: u128,
+        base1: u128,
+        steps: &[[(u128, u128); 16]; 3],
+    ) -> bool {
+        unsafe { ymm::radix8_steps_128::<TRANSPOSE>(values, base4, base2, base1, steps) };
+        true
+    }
+    #[inline(always)]
+    unsafe fn radix8_steps_wide_256<const TRANSPOSE: bool>(
+        values: &mut [Gf2_256],
+        base4: u128,
+        base2: u128,
+        base1: u128,
+        steps: &[[(u128, u128); 16]; 3],
+    ) -> bool {
+        unsafe { ymm::radix8_steps_256::<TRANSPOSE>(values, base4, base2, base1, steps) };
+        true
+    }
+
     pclmul_lane!();
 }
 
@@ -138,25 +161,25 @@ impl Lane128 for Vpclmul512Lane {
     type W = zmm::ZmmLane;
 
     #[inline(always)]
-    unsafe fn radix8_steps_wide(
+    unsafe fn radix8_steps_wide<const TRANSPOSE: bool>(
         values: &mut [Gf2_128],
         base4: u128,
         base2: u128,
         base1: u128,
         steps: &[[(u128, u128); 16]; 3],
     ) -> bool {
-        unsafe { zmm::radix8_steps_128(values, base4, base2, base1, steps) };
+        unsafe { zmm::radix8_steps_128::<TRANSPOSE>(values, base4, base2, base1, steps) };
         true
     }
     #[inline(always)]
-    unsafe fn radix8_steps_wide_256(
+    unsafe fn radix8_steps_wide_256<const TRANSPOSE: bool>(
         values: &mut [Gf2_256],
         base4: u128,
         base2: u128,
         base1: u128,
         steps: &[[(u128, u128); 16]; 3],
     ) -> bool {
-        unsafe { zmm::radix8_steps_256(values, base4, base2, base1, steps) };
+        unsafe { zmm::radix8_steps_256::<TRANSPOSE>(values, base4, base2, base1, steps) };
         true
     }
 

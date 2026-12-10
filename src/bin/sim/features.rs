@@ -92,6 +92,7 @@ const INTRINSIC_FEATURES: [(&[&str], &[&str]); 8] = [
         &["avx2"],
         &[
             "_mm256_broadcastsi128_si256",
+            "_mm256_permute2x128_si256",
             "_mm256_shuffle_epi32",
             "_mm256_slli_epi64",
             "_mm256_slli_si256",

@@ -1,8 +1,9 @@
 use super::lane128::{
-    Acc128, KernelHooks, Lane128, Mul128, butterfly_step_v, radix8_8lanes_compact, radix8_8lanes_partial,
-    radix8_8lanes_twiddles, radix8_8lanes_zero_prefix, reduce_lm, square_128, strided_rows, strided_rows_mut,
-    transpose_butterfly_step_v, transpose_radix8_8lanes_compact, transpose_radix8_8lanes_twiddles,
-    wide_butterfly, wide_radix8_twiddles, wide_radix8_zero_prefix,
+    Acc128, KernelHooks, LANES_MAX, Lane128, Mul128, butterfly_step_v, fold_lanes, radix8_8lanes_compact,
+    radix8_8lanes_partial, radix8_8lanes_twiddles, radix8_8lanes_zero_prefix, reduce_lm, square_128,
+    strided_rows, strided_rows_mut, transpose_butterfly_step_v, transpose_radix8_8lanes_compact,
+    transpose_radix8_8lanes_twiddles, wide_butterfly, wide_copy_scale, wide_radix4, wide_radix8_twiddles,
+    wide_radix8_zero_prefix, wide_scale, wide_xor,
 };
 use crate::field::{Field, Gf2_128};
 use std::mem::MaybeUninit;
@@ -81,6 +82,302 @@ fn split_high_octants(novel_high: &[Gf2_128], e: usize) -> [&[Gf2_128]; 8] {
     })
 }
 
+const WIDE_POWER_VECTORS: usize = 4;
+const WIDE_HORNER_CHAINS: usize = 8;
+
+#[inline(always)]
+unsafe fn wide_inner_product<L: Lane128>(ap: *const u128, bp: *const u128, len: usize) -> (usize, Acc128<L>) {
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    let lanes = <L::W as Lane128>::LANES;
+    unsafe {
+        if lanes == 1 {
+            return (0, Acc128::zero());
+        }
+        let runs = len / lanes;
+        let mut acc0 = Acc128::<L::W>::zero();
+        let mut acc1 = Acc128::<L::W>::zero();
+        for pair in 0..runs / 2 {
+            let at = 2 * pair * lanes;
+            let (a0, b0) = (<L::W as Lane128>::load_run(ap.add(at)), <L::W as Lane128>::load_run(bp.add(at)));
+            acc0.add_product(a0, b0);
+            let (a1, b1) = (
+                <L::W as Lane128>::load_run(ap.add(at + lanes)),
+                <L::W as Lane128>::load_run(bp.add(at + lanes)),
+            );
+            acc1.add_product(a1, b1);
+        }
+        if runs % 2 == 1 {
+            let at = (runs - 1) * lanes;
+            acc0.add_product(
+                <L::W as Lane128>::load_run(ap.add(at)),
+                <L::W as Lane128>::load_run(bp.add(at)),
+            );
+        }
+        let done = runs * lanes;
+        assert!(done.is_multiple_of(lanes) && done <= len && len - done < lanes);
+        (done, Acc128::fold_wide(acc0.merge(acc1)))
+    }
+}
+
+#[inline(always)]
+unsafe fn wide_round_coefficients<L: Lane128>(
+    low: [*const u128; 2],
+    high: [*const u128; 2],
+    len: usize,
+) -> (usize, Acc128<L>, Acc128<L>) {
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    let lanes = <L::W as Lane128>::LANES;
+    unsafe {
+        if lanes == 1 {
+            return (0, Acc128::zero(), Acc128::zero());
+        }
+        let runs = len / lanes;
+        let mut c = Acc128::<L::W>::zero();
+        let mut q = Acc128::<L::W>::zero();
+        for run in 0..runs {
+            let at = run * lanes;
+            let (x, y) =
+                (<L::W as Lane128>::load_run(low[0].add(at)), <L::W as Lane128>::load_run(low[1].add(at)));
+            let (xh, yh) =
+                (<L::W as Lane128>::load_run(high[0].add(at)), <L::W as Lane128>::load_run(high[1].add(at)));
+            c.add_product(x, y);
+            q.add_product(<L::W as Lane128>::xor(xh, x), <L::W as Lane128>::xor(yh, y));
+        }
+        let done = runs * lanes;
+        assert!(done.is_multiple_of(lanes) && done <= len && len - done < lanes);
+        (done, Acc128::fold_wide(c), Acc128::fold_wide(q))
+    }
+}
+
+#[inline(always)]
+unsafe fn wide_fold<L: Lane128>(lp: *mut u128, hp: *const u128, len: usize, p: Mul128<L>) -> usize {
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    let lanes = <L::W as Lane128>::LANES;
+    if lanes == 1 {
+        return 0;
+    }
+    let runs = len / lanes;
+    unsafe {
+        let wp = p.widen();
+        for run in 0..runs {
+            let at = run * lanes;
+            let (l, h) = (<L::W as Lane128>::load_run(lp.add(at)), <L::W as Lane128>::load_run(hp.add(at)));
+            <L::W as Lane128>::store_run(lp.add(at), wp.mul_xor_v(l, <L::W as Lane128>::xor(h, l)));
+        }
+    }
+    let done = runs * lanes;
+    assert!(done.is_multiple_of(lanes) && done <= len && len - done < lanes);
+    done
+}
+
+#[inline(always)]
+unsafe fn wide_eq_extend<L: Lane128>(lp: *mut u128, hp: *mut u128, len: usize, p: Mul128<L>) -> usize {
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    let lanes = <L::W as Lane128>::LANES;
+    if lanes == 1 {
+        return 0;
+    }
+    let runs = len / lanes;
+    unsafe {
+        let wp = p.widen();
+        for run in 0..runs {
+            let at = run * lanes;
+            let l = <L::W as Lane128>::load_run(lp.add(at));
+            let h = wp.mul_v(l);
+            <L::W as Lane128>::store_run(hp.add(at), h);
+            <L::W as Lane128>::store_run(lp.add(at), <L::W as Lane128>::xor(l, h));
+        }
+    }
+    let done = runs * lanes;
+    assert!(done.is_multiple_of(lanes) && done <= len && len - done < lanes);
+    done
+}
+
+#[inline(always)]
+unsafe fn wide_add_scaled<L: Lane128>(dp: *mut u128, sp: *const u128, len: usize, p: Mul128<L>) -> usize {
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    let lanes = <L::W as Lane128>::LANES;
+    if lanes == 1 {
+        return 0;
+    }
+    let runs = len / lanes;
+    unsafe {
+        let wp = p.widen();
+        for run in 0..runs {
+            let at = run * lanes;
+            let (d, s) = (<L::W as Lane128>::load_run(dp.add(at)), <L::W as Lane128>::load_run(sp.add(at)));
+            <L::W as Lane128>::store_run(dp.add(at), wp.mul_xor_v(d, s));
+        }
+    }
+    let done = runs * lanes;
+    assert!(done.is_multiple_of(lanes) && done <= len && len - done < lanes);
+    done
+}
+
+#[inline(always)]
+unsafe fn wide_add_scaled_4<L: Lane128>(
+    dp: *mut u128,
+    sp: [*const u128; 4],
+    len: usize,
+    p: [Mul128<L>; 4],
+) -> usize {
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    let lanes = <L::W as Lane128>::LANES;
+    if lanes == 1 {
+        return 0;
+    }
+    let runs = len / lanes;
+    unsafe {
+        let wp = [p[0].widen(), p[1].widen(), p[2].widen(), p[3].widen()];
+        for run in 0..runs {
+            let at = run * lanes;
+            let (l0, m0) = wp[0].mul_lm(<L::W as Lane128>::load_run(sp[0].add(at)));
+            let (l1, m1) = wp[1].mul_lm(<L::W as Lane128>::load_run(sp[1].add(at)));
+            let (l2, m2) = wp[2].mul_lm(<L::W as Lane128>::load_run(sp[2].add(at)));
+            let (l3, m3) = wp[3].mul_lm(<L::W as Lane128>::load_run(sp[3].add(at)));
+            let d = <L::W as Lane128>::load_run(dp.add(at));
+            let l =
+                <L::W as Lane128>::xor3(d, <L::W as Lane128>::xor(l0, l1), <L::W as Lane128>::xor(l2, l3));
+            let m = <L::W as Lane128>::xor(<L::W as Lane128>::xor(m0, m1), <L::W as Lane128>::xor(m2, m3));
+            <L::W as Lane128>::store_run(dp.add(at), reduce_lm::<L::W>(l, m));
+        }
+    }
+    let done = runs * lanes;
+    assert!(done.is_multiple_of(lanes) && done <= len && len - done < lanes);
+    done
+}
+
+#[inline(always)]
+unsafe fn wide_add_powers<L: Lane128>(tp: *mut u128, len: usize, x: u128, scale: u128) -> (usize, u128) {
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    const { assert!(<L::W as Lane128>::LANES <= LANES_MAX && <L::W as Lane128>::LANES.is_power_of_two()) };
+    let lanes = <L::W as Lane128>::LANES;
+    let chains = WIDE_POWER_VECTORS * lanes;
+    if lanes == 1 || len < 2 * chains {
+        return (0, scale);
+    }
+    let steps = len / chains;
+    unsafe {
+        let mut powers = [0u128; WIDE_POWER_VECTORS * LANES_MAX];
+        powers[0] = scale;
+        let (mut filled, mut stride) = (1, x);
+        for _ in 0..chains.trailing_zeros() {
+            let by_stride = Mul128::<L>::new(stride);
+            for k in 0..filled {
+                powers[filled + k] = by_stride.mul(powers[k]);
+            }
+            stride = square_128::<L>(stride);
+            filled *= 2;
+        }
+        assert_eq!(filled, chains);
+        let by_chains = Mul128::<L>::new(stride).widen();
+        let mut s = [<L::W as Lane128>::zero(); WIDE_POWER_VECTORS];
+        for (v, power) in s.iter_mut().enumerate() {
+            *power = <L::W as Lane128>::load_run(powers.as_ptr().add(v * lanes));
+        }
+        for step in 0..steps {
+            for (v, power) in s.iter_mut().enumerate() {
+                let at = tp.add(step * chains + v * lanes);
+                <L::W as Lane128>::store_run(
+                    at,
+                    <L::W as Lane128>::xor(<L::W as Lane128>::load_run(at), *power),
+                );
+                *power = by_chains.mul_v(*power);
+            }
+        }
+        let done = steps * chains;
+        assert!(done <= len && len - done < chains);
+        (done, <L::W as Lane128>::store(s[0]))
+    }
+}
+
+#[inline(always)]
+unsafe fn wide_horner_8way<L: Lane128>(chunks: &[[Gf2_128; 8]], px8: Mul128<L>, a: &mut [L::V; 8]) -> bool {
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    const { assert!(<L::W as Lane128>::LANES <= LANES_MAX && <L::W as Lane128>::LANES.is_power_of_two()) };
+    let lanes = <L::W as Lane128>::LANES;
+    if lanes == 1 {
+        return false;
+    }
+    let vectors = WIDE_HORNER_CHAINS / lanes;
+    assert!(vectors * lanes == WIDE_HORNER_CHAINS && vectors <= WIDE_HORNER_CHAINS / 2);
+    unsafe {
+        let mut sums = [0u128; WIDE_HORNER_CHAINS];
+        for k in 0..WIDE_HORNER_CHAINS {
+            sums[k] = L::store(a[k]);
+        }
+        let mut w = [<L::W as Lane128>::zero(); WIDE_HORNER_CHAINS / 2];
+        let w = &mut w[..vectors];
+        for (v, sum) in w.iter_mut().enumerate() {
+            *sum = <L::W as Lane128>::load_run(sums.as_ptr().add(v * lanes));
+        }
+        let wp = px8.widen();
+        for chunk in chunks.iter().rev() {
+            let at = chunk.as_ptr().cast::<u128>();
+            for (v, sum) in w.iter_mut().enumerate() {
+                *sum = wp.mul_xor_v(<L::W as Lane128>::load_run(at.add(v * lanes)), *sum);
+            }
+        }
+        for (v, sum) in w.iter().enumerate() {
+            <L::W as Lane128>::store_run(sums.as_mut_ptr().add(v * lanes), *sum);
+        }
+        for k in 0..WIDE_HORNER_CHAINS {
+            a[k] = L::load(sums[k]);
+        }
+    }
+    true
+}
+
+#[inline(always)]
+unsafe fn eval_horner_blocked_wide<L: Lane128>(coefficients: &[Gf2_128], x: u128) -> Gf2_128 {
+    const BLOCK: usize = 32;
+    const VECTORS_MAX: usize = BLOCK / 2;
+    const { assert!(size_of::<<L::W as Lane128>::V>() == 16 * <L::W as Lane128>::LANES) };
+    let (len, lanes) = (coefficients.len(), <L::W as Lane128>::LANES);
+    let vectors = BLOCK / lanes;
+    assert!(len >= 2 * BLOCK && lanes >= 2 && vectors * lanes == BLOCK && vectors.is_multiple_of(2));
+    unsafe {
+        let px = Mul128::<L>::new(x);
+        let mut powers = [0u128; BLOCK];
+        let mut cur = L::load(1);
+        for power in &mut powers {
+            *power = L::store(cur);
+            cur = px.mul_v(cur);
+        }
+        let px32 = Mul128::<L>::new(L::store(cur)).widen();
+        let mut p = [<L::W as Lane128>::zero(); VECTORS_MAX];
+        let mut ps = [<L::W as Lane128>::zero(); VECTORS_MAX];
+        for v in 0..vectors {
+            let run = <L::W as Lane128>::load_run(powers.as_ptr().add(v * lanes));
+            p[v] = <L::W as Lane128>::pack_v(run);
+            ps[v] = <L::W as Lane128>::pack_v(Acc128::<L::W>::precompute_aux(run));
+        }
+        let rem = len % BLOCK;
+        let full = len - rem;
+        let mut tail_acc = Acc128::<L>::zero();
+        for k in 0..rem {
+            tail_acc.add_product(L::load(coefficients[full + k].0), L::load(powers[k]));
+        }
+        let mut seed = [0u128; LANES_MAX];
+        seed[0] = L::store(tail_acc.reduce());
+        let mut acc = <L::W as Lane128>::load_run(seed.as_ptr());
+        let first = coefficients.as_ptr().cast::<u128>();
+        for block in (0..full / BLOCK).rev() {
+            let at = first.add(block * BLOCK);
+            let mut a0 = Acc128::<L::W>::zero();
+            let mut a1 = Acc128::<L::W>::zero();
+            for pair in 0..vectors / 2 {
+                let (even, odd) = (2 * pair, 2 * pair + 1);
+                a0.add_product_pre(<L::W as Lane128>::load_run(at.add(even * lanes)), p[even], ps[even]);
+                a1.add_product_pre(<L::W as Lane128>::load_run(at.add(odd * lanes)), p[odd], ps[odd]);
+            }
+            acc = px32.mul_xor_v(a0.merge(a1).reduce(), acc);
+        }
+        assert!(full >= BLOCK && full <= len);
+        Gf2_128(fold_lanes::<L::W>(acc))
+    }
+}
+
 #[inline(always)]
 unsafe fn eval_horner_8way<L: Lane128>(coefficients: &[Gf2_128], x: u128) -> Gf2_128 {
     let len = coefficients.len();
@@ -98,6 +395,7 @@ unsafe fn eval_horner_8way<L: Lane128>(coefficients: &[Gf2_128], x: u128) -> Gf2
         }
         let (chunks, _) = coefficients[..full].as_chunks::<8>();
         assert_eq!(chunks.len() * 8, full);
+        let chunks = if wide_horner_8way::<L>(chunks, px8, &mut a) { &chunks[..0] } else { chunks };
         for chunk in chunks.iter().rev() {
             for k in 0..8 {
                 a[k] = px8.mul_xor_v(L::load(chunk[k].0), a[k]);
@@ -117,6 +415,9 @@ pub(crate) unsafe fn eval_horner_blocked_body<L: Lane128>(coefficients: &[Gf2_12
     let len = coefficients.len();
     assert!(len >= 2 * BLOCK);
     unsafe {
+        if <L::W as Lane128>::LANES > 1 {
+            return eval_horner_blocked_wide::<L>(coefficients, x);
+        }
         let px = Mul128::<L>::new(x);
         let mut p = [L::zero(); BLOCK];
         let mut ps = [L::zero(); BLOCK];
@@ -159,7 +460,8 @@ pub(crate) unsafe fn eval_horner_blocked_body<L: Lane128>(coefficients: &[Gf2_12
 pub(crate) unsafe fn inner_product<L: Lane128>(a: &[Gf2_128], b: &[Gf2_128]) -> Gf2_128 {
     assert_eq!(a.len(), b.len());
     unsafe {
-        let mut acc0 = Acc128::<L>::zero();
+        let (done, mut acc0) = wide_inner_product::<L>(a.as_ptr().cast(), b.as_ptr().cast(), a.len());
+        let (a, b) = (&a[done..], &b[done..]);
         let mut acc1 = Acc128::<L>::zero();
         let mut acc2 = Acc128::<L>::zero();
         let mut acc3 = Acc128::<L>::zero();
@@ -190,9 +492,12 @@ pub(crate) unsafe fn round_coefficients<L: Lane128>(
     let len = a_low.len();
     assert!(a_high.len() == len && b_low.len() == len && b_high.len() == len);
     unsafe {
-        let mut c0 = Acc128::<L>::zero();
+        let low = [a_low.as_ptr().cast(), b_low.as_ptr().cast()];
+        let high = [a_high.as_ptr().cast(), b_high.as_ptr().cast()];
+        let (done, mut c0, mut q0) = wide_round_coefficients::<L>(low, high, len);
+        let (a_low, a_high, b_low, b_high) =
+            (&a_low[done..], &a_high[done..], &b_low[done..], &b_high[done..]);
         let mut c1 = Acc128::<L>::zero();
-        let mut q0 = Acc128::<L>::zero();
         let mut q1 = Acc128::<L>::zero();
         let (al_c, al_r) = a_low.as_chunks::<4>();
         let (ah_c, ah_r) = a_high.as_chunks::<4>();
@@ -230,6 +535,8 @@ pub(crate) unsafe fn fold_slice<L: Lane128>(low: &mut [Gf2_128], high: &[Gf2_128
     }
     unsafe {
         let p = Mul128::<L>::new(challenge.0);
+        let done = wide_fold::<L>(low.as_mut_ptr().cast(), high.as_ptr().cast(), len, p);
+        let (low, high) = (&mut low[done..], &high[done..]);
         let (lc, lr) = low.as_chunks_mut::<4>();
         let (hc, hr) = high.as_chunks::<4>();
         for (lo, hi) in lc.iter_mut().zip(hc) {
@@ -258,6 +565,8 @@ pub(crate) unsafe fn eq_extend_uninit<L: Lane128>(
     assert_eq!(len, high.len());
     unsafe {
         let p = Mul128::<L>::new(coordinate.0);
+        let done = wide_eq_extend::<L>(low.as_mut_ptr().cast(), high.as_mut_ptr().cast(), len, p);
+        let (low, high) = (&mut low[done..], &mut high[done..]);
         let (lc, lr) = low.as_chunks_mut::<4>();
         let (hc, hr) = high.as_chunks_mut::<4>();
         for (lo, hi) in lc.iter_mut().zip(hc) {
@@ -287,6 +596,8 @@ pub(crate) unsafe fn add_scaled_slice<L: Lane128>(dst: &mut [Gf2_128], src: &[Gf
     }
     unsafe {
         let p = Mul128::<L>::new(scale.0);
+        let done = wide_add_scaled::<L>(dst.as_mut_ptr().cast(), src.as_ptr().cast(), len, p);
+        let (dst, src) = (&mut dst[done..], &src[done..]);
         let (dc, dr) = dst.as_chunks_mut::<4>();
         let (sc, sr) = src.as_chunks::<4>();
         for (d, s) in dc.iter_mut().zip(sc) {
@@ -313,6 +624,9 @@ pub(crate) unsafe fn scale_slice<L: Lane128>(dst: &mut [Gf2_128], scale: Gf2_128
     }
     unsafe {
         let p = Mul128::<L>::new(scale.0);
+        let dp: *mut u128 = dst.as_mut_ptr().cast();
+        let done = wide_scale::<L>(dp.cast_const(), dp, len, p);
+        let dst = &mut dst[done..];
         let (dc, dr) = dst.as_chunks_mut::<4>();
         for d in dc {
             for entry in d.iter_mut() {
@@ -343,6 +657,8 @@ pub(crate) unsafe fn scale_to_uninit<L: Lane128>(
     }
     unsafe {
         let p = Mul128::<L>::new(scale.0);
+        let done = wide_scale::<L>(src.as_ptr().cast(), dst.as_mut_ptr().cast(), len, p);
+        let (dst, src) = (&mut dst[done..], &src[done..]);
         let (dc, dr) = dst.as_chunks_mut::<4>();
         let (sc, sr) = src.as_chunks::<4>();
         for (d, s) in dc.iter_mut().zip(sc) {
@@ -399,6 +715,9 @@ pub(crate) unsafe fn add_scaled_4_slice<L: Lane128>(
     unsafe {
         let (p0, p1, p2, p3) =
             (Mul128::<L>::new(w0.0), Mul128::<L>::new(w1.0), Mul128::<L>::new(w2.0), Mul128::<L>::new(w3.0));
+        let sources = [s0.as_ptr().cast(), s1.as_ptr().cast(), s2.as_ptr().cast(), s3.as_ptr().cast()];
+        let done = wide_add_scaled_4::<L>(dst.as_mut_ptr().cast(), sources, len, [p0, p1, p2, p3]);
+        let (dst, s0, s1, s2, s3) = (&mut dst[done..], &s0[done..], &s1[done..], &s2[done..], &s3[done..]);
         let (dc, dr) = dst.as_chunks_mut::<2>();
         let (c0, r0) = s0.as_chunks::<2>();
         let (c1, r1) = s1.as_chunks::<2>();
@@ -429,6 +748,8 @@ pub(crate) unsafe fn add_powers_slice<L: Lane128>(target: &mut [Gf2_128], x: Gf2
     }
     unsafe {
         let px = Mul128::<L>::new(x.0);
+        let (done, power) = wide_add_powers::<L>(target.as_mut_ptr().cast(), len, x.0, scale.0);
+        let (target, scale, len) = (&mut target[done..], Gf2_128(power), len - done);
         if len < 16 {
             let mut cur = L::load(scale.0);
             for entry in target {
@@ -466,6 +787,8 @@ pub(crate) unsafe fn xor_slice<L: Lane128>(dst: &mut [Gf2_128], src: &[Gf2_128])
     let len = dst.len();
     assert_eq!(len, src.len());
     unsafe {
+        let done = wide_xor::<L>(dst.as_mut_ptr().cast(), src.as_ptr().cast(), len);
+        let (dst, src) = (&mut dst[done..], &src[done..]);
         let (dc, dr) = dst.as_chunks_mut::<8>();
         let (sc, sr) = src.as_chunks::<8>();
         for (d, s) in dc.iter_mut().zip(sc) {
@@ -549,6 +872,11 @@ unsafe fn butterfly_radix4_nonzero<L: Lane128>(
     let len = v0.len();
     assert!(v1.len() == len && v2.len() == len && v3.len() == len);
     unsafe {
+        let rows =
+            [v0.as_mut_ptr().cast(), v1.as_mut_ptr().cast(), v2.as_mut_ptr().cast(), v3.as_mut_ptr().cast()];
+        let done = wide_radix4::<L, false>(rows, len, [pw, pw0, pw1]);
+        assert!(done == 0 || done == len);
+        let (v0, v1, v2, v3) = (&mut v0[done..], &mut v1[done..], &mut v2[done..], &mut v3[done..]);
         let (c0, r0) = v0.as_chunks_mut::<2>();
         let (c1, r1) = v1.as_chunks_mut::<2>();
         let (c2, r2) = v2.as_chunks_mut::<2>();
@@ -590,6 +918,11 @@ unsafe fn butterfly_radix4_zero_prefix<L: Lane128>(
     let len = v0.len();
     assert!(v1.len() == len && v2.len() == len && v3.len() == len);
     unsafe {
+        let rows =
+            [v0.as_mut_ptr().cast(), v1.as_mut_ptr().cast(), v2.as_mut_ptr().cast(), v3.as_mut_ptr().cast()];
+        let done = wide_radix4::<L, true>(rows, len, [pw1, pw1, pw1]);
+        assert!(done == 0 || done == len);
+        let (v0, v1, v2, v3) = (&mut v0[done..], &mut v1[done..], &mut v2[done..], &mut v3[done..]);
         let (c0, r0) = v0.as_chunks_mut::<4>();
         let (c1, r1) = v1.as_chunks_mut::<4>();
         let (c2, r2) = v2.as_chunks_mut::<4>();
@@ -681,7 +1014,7 @@ pub(crate) unsafe fn radix8_steps<L: Lane128, const TRANSPOSE: bool>(
     steps: &[[(u128, u128); 16]; 3],
 ) {
     unsafe {
-        if !TRANSPOSE && L::radix8_steps_wide(values, base4, base2, base1, steps) {
+        if L::radix8_steps_wide::<TRANSPOSE>(values, base4, base2, base1, steps) {
             return;
         }
         let p2 = Mul128::<L>::from_pair(steps[0][0].0, steps[0][0].1);
@@ -1454,6 +1787,9 @@ pub(crate) unsafe fn transpose_from_low<L: Lane128>(low: &[Gf2_128], high: &mut 
     }
     unsafe {
         let p = Mul128::<L>::new(twiddle);
+        let done = wide_scale::<L>(low.as_ptr().cast(), high.as_mut_ptr().cast(), len, p);
+        assert!(done == 0 || done == len);
+        let (low, high) = (&low[done..], &mut high[done..]);
         let (lc, lr) = low.as_chunks::<4>();
         let (hc, hr) = high.as_chunks_mut::<4>();
         for (lo, hi) in lc.iter().zip(hc) {
@@ -1482,6 +1818,9 @@ pub(crate) unsafe fn transpose_from_high<L: Lane128>(
     }
     unsafe {
         let p = Mul128::<L>::new(twiddle ^ 1);
+        let done = wide_copy_scale::<L>(low.as_mut_ptr().cast(), high.as_mut_ptr().cast(), len, p);
+        assert!(done == 0 || done == len);
+        let (low, high) = (&mut low[done..], &mut high[done..]);
         let (lc, lr) = low.as_chunks_mut::<4>();
         let (hc, hr) = high.as_chunks_mut::<4>();
         for (lo, hi) in lc.iter_mut().zip(hc) {
@@ -1517,7 +1856,13 @@ pub(crate) unsafe fn transpose_radix8_outer<L: Lane128>(
         let (p2, p4) = (Mul128::<L>::new(p2_w), Mul128::<L>::new(p4_w));
         let octants = split_octants_mut(values);
         let e = len / 8;
-        for i in 0..e {
+        let rows: [*mut u128; 8] = std::array::from_fn(|k| octants[k].as_mut_ptr().cast());
+        let m2 = [m2_0, m2_0.xor(p2)];
+        let m1_1 = m1_0.xor(p2);
+        let m1 = [m1_0, m1_1, m1_0.xor(p4), m1_1.xor(p4)];
+        let done = wide_radix8_twiddles::<L, true>(rows.map(<*mut u128>::cast_const), rows, e, m4, m2, m1);
+        assert!(done == 0 || done == e);
+        for i in done..e {
             let mut v: [L::V; 8] = std::array::from_fn(|k| L::load(octants[k][i].0));
             transpose_radix8_8lanes_compact(&mut v, m4, m2_0, m1_0, p2, p4);
             for k in 0..8 {

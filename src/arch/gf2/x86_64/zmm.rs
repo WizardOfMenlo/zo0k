@@ -1,5 +1,7 @@
 use super::MODULUS_LOW;
-use crate::arch::gf2::lane128::{Lane128, Mul128, butterfly_step_v, precompute_mul_pair};
+use crate::arch::gf2::lane128::{
+    Lane128, Mul128, butterfly_step_v, precompute_mul_pair, transpose_butterfly_step_v,
+};
 use crate::field::{Gf2_128, Gf2_256};
 use std::arch::x86_64::*;
 
@@ -104,7 +106,52 @@ unsafe fn per_lane(pairs: [Pair; 4]) -> Mul128<ZmmLane> {
 }
 
 #[inline(always)]
-pub(super) unsafe fn radix8_steps_128(
+unsafe fn transpose_block_128(at: *mut u128, m4: Mul128<ZmmLane>, m2: Mul128<ZmmLane>, m1: Mul128<ZmmLane>) {
+    unsafe {
+        let low_half = _mm512_setr_epi64(0, 1, 8, 9, 4, 5, 12, 13);
+        let high_half = _mm512_setr_epi64(2, 3, 10, 11, 6, 7, 14, 15);
+        let low_pairs = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+        let high_pairs = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+        let (a, b) = (ZmmLane::load_run(at), ZmmLane::load_run(at.add(4)));
+        let (s, t) = (_mm512_permutex2var_epi64(a, low_half, b), _mm512_permutex2var_epi64(a, high_half, b));
+        let (s, t) = transpose_butterfly_step_v::<ZmmLane>(s, t, m1);
+        let (r, q) =
+            (_mm512_permutex2var_epi64(s, low_pairs, t), _mm512_permutex2var_epi64(s, high_pairs, t));
+        let (r, q) = transpose_butterfly_step_v::<ZmmLane>(r, q, m2);
+        let (a, b) = (_mm512_shuffle_i64x2::<0x44>(r, q), _mm512_shuffle_i64x2::<0xEE>(r, q));
+        let (a, b) = transpose_butterfly_step_v::<ZmmLane>(a, b, m4);
+        ZmmLane::store_run(at, a);
+        ZmmLane::store_run(at.add(4), b);
+    }
+}
+
+#[inline(always)]
+unsafe fn transpose_block_256(
+    at: *mut u128,
+    m4: Mul128<ZmmLane>,
+    m2: [Mul128<ZmmLane>; 2],
+    m1: [Mul128<ZmmLane>; 2],
+) {
+    unsafe {
+        let mut halves = [(ZmmLane::zero(), ZmmLane::zero()); 2];
+        for half in 0..2 {
+            let (b0, b1) = (ZmmLane::load_run(at.add(8 * half)), ZmmLane::load_run(at.add(8 * half + 4)));
+            let (r, q) = (_mm512_shuffle_i64x2::<0x44>(b0, b1), _mm512_shuffle_i64x2::<0xEE>(b0, b1));
+            let (r, q) = transpose_butterfly_step_v::<ZmmLane>(r, q, m1[half]);
+            let (b0, b1) = (_mm512_shuffle_i64x2::<0x44>(r, q), _mm512_shuffle_i64x2::<0xEE>(r, q));
+            halves[half] = transpose_butterfly_step_v::<ZmmLane>(b0, b1, m2[half]);
+        }
+        let (a0, a2) = transpose_butterfly_step_v::<ZmmLane>(halves[0].0, halves[1].0, m4);
+        let (a1, a3) = transpose_butterfly_step_v::<ZmmLane>(halves[0].1, halves[1].1, m4);
+        ZmmLane::store_run(at, a0);
+        ZmmLane::store_run(at.add(4), a1);
+        ZmmLane::store_run(at.add(8), a2);
+        ZmmLane::store_run(at.add(12), a3);
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn radix8_steps_128<const TRANSPOSE: bool>(
     values: &mut [Gf2_128],
     base4: u128,
     base2: u128,
@@ -126,14 +173,18 @@ pub(super) unsafe fn radix8_steps_128(
         let first = values.as_mut_ptr().cast::<u128>();
         for block in 0..blocks {
             let at = first.add(8 * block);
-            let (a, b) = (ZmmLane::load_run(at), ZmmLane::load_run(at.add(4)));
-            let (a, b) = butterfly_step_v::<ZmmLane>(a, b, m4);
-            let (r, q) = (_mm512_shuffle_i64x2::<0x44>(a, b), _mm512_shuffle_i64x2::<0xEE>(a, b));
-            let (r, q) = butterfly_step_v::<ZmmLane>(r, q, m2);
-            let (s, t) = (_mm512_shuffle_i64x2::<0x88>(r, q), _mm512_shuffle_i64x2::<0xDD>(r, q));
-            let (s, t) = butterfly_step_v::<ZmmLane>(s, t, m1);
-            ZmmLane::store_run(at, _mm512_permutex2var_epi64(s, low_half, t));
-            ZmmLane::store_run(at.add(4), _mm512_permutex2var_epi64(s, high_half, t));
+            if TRANSPOSE {
+                transpose_block_128(at, m4, m2, m1);
+            } else {
+                let (a, b) = (ZmmLane::load_run(at), ZmmLane::load_run(at.add(4)));
+                let (a, b) = butterfly_step_v::<ZmmLane>(a, b, m4);
+                let (r, q) = (_mm512_shuffle_i64x2::<0x44>(a, b), _mm512_shuffle_i64x2::<0xEE>(a, b));
+                let (r, q) = butterfly_step_v::<ZmmLane>(r, q, m2);
+                let (s, t) = (_mm512_shuffle_i64x2::<0x88>(r, q), _mm512_shuffle_i64x2::<0xDD>(r, q));
+                let (s, t) = butterfly_step_v::<ZmmLane>(s, t, m1);
+                ZmmLane::store_run(at, _mm512_permutex2var_epi64(s, low_half, t));
+                ZmmLane::store_run(at.add(4), _mm512_permutex2var_epi64(s, high_half, t));
+            }
             let next = block + 1;
             if next < blocks {
                 let tz = (next.trailing_zeros() as usize) & 15;
@@ -147,7 +198,24 @@ pub(super) unsafe fn radix8_steps_128(
 }
 
 #[inline(always)]
-pub(super) unsafe fn radix8_steps_256(
+unsafe fn block_256(at: *mut u128, m4: Mul128<ZmmLane>, m2: [Mul128<ZmmLane>; 2], m1: [Mul128<ZmmLane>; 2]) {
+    unsafe {
+        let (a0, a2) = butterfly_step_v::<ZmmLane>(ZmmLane::load_run(at), ZmmLane::load_run(at.add(8)), m4);
+        let (a1, a3) =
+            butterfly_step_v::<ZmmLane>(ZmmLane::load_run(at.add(4)), ZmmLane::load_run(at.add(12)), m4);
+        let halves = [butterfly_step_v::<ZmmLane>(a0, a1, m2[0]), butterfly_step_v::<ZmmLane>(a2, a3, m2[1])];
+        for half in 0..2 {
+            let (b0, b1) = halves[half];
+            let (r, q) = (_mm512_shuffle_i64x2::<0x44>(b0, b1), _mm512_shuffle_i64x2::<0xEE>(b0, b1));
+            let (r, q) = butterfly_step_v::<ZmmLane>(r, q, m1[half]);
+            ZmmLane::store_run(at.add(8 * half), _mm512_shuffle_i64x2::<0x44>(r, q));
+            ZmmLane::store_run(at.add(8 * half + 4), _mm512_shuffle_i64x2::<0xEE>(r, q));
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) unsafe fn radix8_steps_256<const TRANSPOSE: bool>(
     values: &mut [Gf2_256],
     base4: u128,
     base2: u128,
@@ -167,18 +235,10 @@ pub(super) unsafe fn radix8_steps_256(
         let first = values.as_mut_ptr().cast::<u128>();
         for block in 0..blocks {
             let at = first.add(16 * block);
-            let (a0, a2) =
-                butterfly_step_v::<ZmmLane>(ZmmLane::load_run(at), ZmmLane::load_run(at.add(8)), m4);
-            let (a1, a3) =
-                butterfly_step_v::<ZmmLane>(ZmmLane::load_run(at.add(4)), ZmmLane::load_run(at.add(12)), m4);
-            let halves =
-                [butterfly_step_v::<ZmmLane>(a0, a1, m2[0]), butterfly_step_v::<ZmmLane>(a2, a3, m2[1])];
-            for half in 0..2 {
-                let (b0, b1) = halves[half];
-                let (r, q) = (_mm512_shuffle_i64x2::<0x44>(b0, b1), _mm512_shuffle_i64x2::<0xEE>(b0, b1));
-                let (r, q) = butterfly_step_v::<ZmmLane>(r, q, m1[half]);
-                ZmmLane::store_run(at.add(8 * half), _mm512_shuffle_i64x2::<0x44>(r, q));
-                ZmmLane::store_run(at.add(8 * half + 4), _mm512_shuffle_i64x2::<0xEE>(r, q));
+            if TRANSPOSE {
+                transpose_block_256(at, m4, m2, m1);
+            } else {
+                block_256(at, m4, m2, m1);
             }
             let next = block + 1;
             if next < blocks {

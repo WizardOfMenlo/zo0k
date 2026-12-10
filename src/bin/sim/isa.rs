@@ -41,6 +41,7 @@ const TRANSPOSED_DENSE_QUERIES: usize = 140;
 const BIT_SERIAL_LEN_MAX: usize = 40;
 const BIT_SERIAL_CODE_LEN_MAX: usize = 160;
 const BIT_SERIAL_POSITIONS: usize = 3;
+const XOR_PHASES: usize = 4;
 
 fn short_kernel_len(prng: &mut Prng) -> usize {
     let len = match prng.below(4) {
@@ -523,6 +524,25 @@ fn bit_serial_codes<F: RsField>(prng: &mut Prng) -> Result<(), String> {
     Ok(())
 }
 
+fn xor_phases<F: Field>(prng: &mut Prng) -> Result<(), String> {
+    let len = kernel_len(prng);
+    let (a, b): (Vec<F>, Vec<F>) = (uniforms(prng, len + XOR_PHASES), uniforms(prng, len));
+    let mut values = a.clone();
+    for &isa in Isa::available() {
+        for phase in 0..XOR_PHASES {
+            values.copy_from_slice(&a);
+            kernels::xor_slice(isa, &mut values[phase..phase + len], &b);
+            let agrees = values.iter().zip(&a).enumerate().all(|(index, (&value, &before))| {
+                let inside = (phase..phase + len).contains(&index);
+                value == if inside { before + b[index - phase] } else { before }
+            });
+            ensure(agrees, || label::<F>(&format!("xor_slice from element {phase}"), len, isa))?;
+        }
+    }
+    assert!(values.len() == len + XOR_PHASES && b.len() == len);
+    Ok(())
+}
+
 fn per_field<F: RsField>(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.check("isa_reduction_kernels", reductions::<F>)?;
     ctx.check("isa_update_kernels", updates::<F>)?;
@@ -555,6 +575,10 @@ pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
         bit_serial_codes::<Gf2_128>(prng)?;
         bit_serial_slices::<Gf2_256>(prng)?;
         bit_serial_codes::<Gf2_256>(prng)
+    })?;
+    ctx.check("isa_xor_slice_phases", |prng| {
+        xor_phases::<Gf2_128>(prng)?;
+        xor_phases::<Gf2_256>(prng)
     })
 }
 
