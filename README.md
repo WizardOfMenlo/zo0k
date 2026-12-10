@@ -95,8 +95,9 @@ is first used, which takes about 0.1 s the first time and a few milliseconds
 once the system has cached the kernel.
 
 On Linux on x86-64 with an NVIDIA GPU the same `--gpu` and `Gpu::detect()`
-offload proofs of work of at least 20 bits, through OpenCL. Merkle trees stay
-on the CPU there: a discrete GPU would have to copy the leaves over the bus.
+offload proofs of work of at least 16 bits, through OpenCL. Merkle trees stay
+on the CPU there: a discrete GPU would have to copy the leaves over the bus,
+and the wide hash kernels of the CPU are done first.
 zo0k loads the OpenCL library of the NVIDIA driver (`libnvidia-opencl.so.1`)
 at run time, when a GPU is first asked for, and needs no OpenCL loader and no
 CUDA toolkit. Both systems run the same kernel text, and a GPU has to

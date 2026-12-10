@@ -24,7 +24,7 @@ pub struct Limits {
 
 const UNIFIED: Limits =
     Limits { pow_bits_min: [Some(22), Some(22)], merkle_bytes_min: [Some(8 << 20), Some(8 << 20)] };
-const DISCRETE: Limits = Limits { pow_bits_min: [Some(20), Some(20)], merkle_bytes_min: [None, None] };
+const DISCRETE: Limits = Limits { pow_bits_min: [Some(16), Some(16)], merkle_bytes_min: [None, None] };
 
 pub const fn of(class: Class, _isa: Isa, _threads: usize) -> Limits {
     const { assert!(BLAKE3 < HASHES && KECCAK256 < HASHES && BLAKE3 != KECCAK256) };
