@@ -2,24 +2,54 @@ use super::isa_macro::define_gf2_isa_kernels;
 use super::lane128::Lane128;
 
 const MODULUS_LOW: u128 = 0x87;
+const HOLES: [u64; 4] =
+    [0x1111_1111_1111_1111, 0x2222_2222_2222_2222, 0x4444_4444_4444_4444, 0x8888_8888_8888_8888];
+
+const _: () = assert!(HOLES[0] ^ HOLES[1] ^ HOLES[2] ^ HOLES[3] == u64::MAX);
+const _: () = assert!(HOLES[1] == HOLES[0] << 1 && HOLES[2] == HOLES[0] << 2 && HOLES[3] == HOLES[0] << 3);
 
 #[derive(Clone, Copy)]
 pub(crate) struct PortableLane;
 
-fn clmul(a: u64, mut b: u64) -> u128 {
-    let mut product = 0;
-    let mut shifted = a as u128;
-    for _ in 0..64 {
-        if b == 0 {
-            break;
-        }
-        if b & 1 == 1 {
-            product ^= shifted;
-        }
-        shifted <<= 1;
-        b >>= 1;
-    }
+#[inline(always)]
+fn clmul_32(x: u32, y: u32) -> u64 {
+    let (x, y) = (x as u64, y as u64);
+    let (x0, x1, x2, x3) = (x & HOLES[0], x & HOLES[1], x & HOLES[2], x & HOLES[3]);
+    let (y0, y1, y2, y3) = (y & HOLES[0], y & HOLES[1], y & HOLES[2], y & HOLES[3]);
+    let z0 = x0.wrapping_mul(y0) ^ x1.wrapping_mul(y3) ^ x2.wrapping_mul(y2) ^ x3.wrapping_mul(y1);
+    let z1 = x0.wrapping_mul(y1) ^ x1.wrapping_mul(y0) ^ x2.wrapping_mul(y3) ^ x3.wrapping_mul(y2);
+    let z2 = x0.wrapping_mul(y2) ^ x1.wrapping_mul(y1) ^ x2.wrapping_mul(y0) ^ x3.wrapping_mul(y3);
+    let z3 = x0.wrapping_mul(y3) ^ x1.wrapping_mul(y2) ^ x2.wrapping_mul(y1) ^ x3.wrapping_mul(y0);
+    let product = (z0 & HOLES[0]) | (z1 & HOLES[1]) | (z2 & HOLES[2]) | (z3 & HOLES[3]);
+    debug_assert!(product >> 63 == 0);
+    debug_assert!(x != 1 || product == y);
     product
+}
+
+#[inline(always)]
+fn clmul(a: u64, b: u64) -> u128 {
+    let (a_low, a_high) = (a as u32, (a >> 32) as u32);
+    let (b_low, b_high) = (b as u32, (b >> 32) as u32);
+    let low = clmul_32(a_low, b_low);
+    let high = clmul_32(a_high, b_high);
+    let middle = clmul_32(a_low ^ a_high, b_low ^ b_high) ^ low ^ high;
+    let product = ((low as u128) | ((high as u128) << 64)) ^ ((middle as u128) << 32);
+    debug_assert!(middle >> 63 == 0);
+    debug_assert!(product >> 127 == 0);
+    product
+}
+
+#[cfg_attr(target_family = "wasm", inline(never))]
+#[cfg_attr(not(target_family = "wasm"), inline(always))]
+fn product_256(a: u128, b: u128) -> (u128, u128) {
+    let (a_low, a_high) = (a as u64, (a >> 64) as u64);
+    let (b_low, b_high) = (b as u64, (b >> 64) as u64);
+    let low = clmul(a_low, b_low);
+    let high = clmul(a_high, b_high);
+    let middle = clmul(a_low ^ a_high, b_low ^ b_high) ^ low ^ high;
+    debug_assert!(middle >> 127 == 0);
+    debug_assert!(high >> 127 == 0);
+    (low ^ (middle << 64), high ^ (middle >> 64))
 }
 
 impl Lane128 for PortableLane {
@@ -101,6 +131,10 @@ impl Lane128 for PortableLane {
     unsafe fn mul_x121(a: u128) -> u128 {
         let high = a >> 7;
         (a << 121) ^ (high << 7) ^ (high << 2) ^ (high << 1) ^ high
+    }
+    #[inline(always)]
+    unsafe fn full_product(a: u128, b: u128) -> (u128, u128) {
+        product_256(a, b)
     }
 }
 
