@@ -516,6 +516,7 @@ pub(crate) unsafe fn butterfly_slice<L: Lane128>(low: &mut [Gf2_128], high: &mut
         }
         let p = Mul128::<L>::new(twiddle);
         let done = wide_butterfly::<L, false>(low.as_mut_ptr().cast(), high.as_mut_ptr().cast(), len, p);
+        assert!(done == 0 || done == len);
         let (low, high) = (&mut low[done..], &mut high[done..]);
         let (lc, lr) = low.as_chunks_mut::<4>();
         let (hc, hr) = high.as_chunks_mut::<4>();
@@ -1423,6 +1424,7 @@ pub(crate) unsafe fn transpose_butterfly_slice<L: Lane128>(
         }
         let p = Mul128::<L>::new(twiddle);
         let done = wide_butterfly::<L, true>(low.as_mut_ptr().cast(), high.as_mut_ptr().cast(), len, p);
+        assert!(done == 0 || done == len);
         let (low, high) = (&mut low[done..], &mut high[done..]);
         let (lc, lr) = low.as_chunks_mut::<4>();
         let (hc, hr) = high.as_chunks_mut::<4>();

@@ -53,6 +53,77 @@ const TIER_FEATURES: [(Isa, &[&str]); 9] = [
 type Source = (String, String);
 type Arm<'a> = (Vec<&'a str>, &'a str);
 
+const LANE_IMPL: &str = "impl Lane128 for ";
+const WIDE_LANE: &str = "type W = ";
+const INTRINSIC: &str = "_mm";
+const IMPLIED_FEATURES: [(&str, &str); 2] = [("sse2", "pclmulqdq"), ("avx", "avx2")];
+const INTRINSIC_FEATURES: [(&[&str], &[&str]); 8] = [
+    (
+        &["sse2"],
+        &[
+            "_mm_set1_epi64x",
+            "_mm_setzero_si128",
+            "_mm_shuffle_epi32",
+            "_mm_slli_epi64",
+            "_mm_slli_si128",
+            "_mm_srli_epi64",
+            "_mm_srli_si128",
+            "_mm_unpackhi_epi64",
+            "_mm_unpacklo_epi64",
+            "_mm_xor_si128",
+        ],
+    ),
+    (&["pclmulqdq"], &["_mm_clmulepi64_si128"]),
+    (
+        &["avx"],
+        &[
+            "_mm256_castsi256_si128",
+            "_mm256_loadu_si256",
+            "_mm256_set1_epi64x",
+            "_mm256_setzero_si256",
+            "_mm256_storeu_si256",
+        ],
+    ),
+    (
+        &["avx2"],
+        &[
+            "_mm256_broadcastsi128_si256",
+            "_mm256_shuffle_epi32",
+            "_mm256_slli_epi64",
+            "_mm256_slli_si256",
+            "_mm256_srli_epi64",
+            "_mm256_srli_si256",
+            "_mm256_unpackhi_epi64",
+            "_mm256_unpacklo_epi64",
+            "_mm256_xor_si256",
+        ],
+    ),
+    (&["vpclmulqdq"], &["_mm256_clmulepi64_epi128"]),
+    (
+        &["avx512f"],
+        &[
+            "_mm512_broadcast_i32x4",
+            "_mm512_castsi512_si128",
+            "_mm512_loadu_si512",
+            "_mm512_permutex2var_epi64",
+            "_mm512_set1_epi64",
+            "_mm512_setr_epi64",
+            "_mm512_setzero_si512",
+            "_mm512_shuffle_epi32",
+            "_mm512_shuffle_i64x2",
+            "_mm512_slli_epi64",
+            "_mm512_srli_epi64",
+            "_mm512_storeu_si512",
+            "_mm512_ternarylogic_epi64",
+            "_mm512_unpackhi_epi64",
+            "_mm512_unpacklo_epi64",
+            "_mm512_xor_si512",
+        ],
+    ),
+    (&["avx512bw"], &["_mm512_bslli_epi128", "_mm512_bsrli_epi128"]),
+    (&["vpclmulqdq", "avx512f"], &["_mm512_clmulepi64_epi128"]),
+];
+
 fn detected(feature: &str) -> Option<bool> {
     #[cfg(target_arch = "x86_64")]
     {
@@ -450,23 +521,7 @@ fn gf2_module(isa: Isa, sources: &[Source]) -> Result<String, String> {
     Ok(modules.remove(0))
 }
 
-fn lane_has_carryless_mul(lane: &str, sources: &[Source]) -> Result<bool, String> {
-    let header = format!("impl Lane128 for {lane} {{");
-    let mut flags = Vec::new();
-    for (_, text) in sources {
-        if let Some((_, tail)) = text.split_once(&header) {
-            flags.push(between(tail, "const HAS_CLMUL: bool = ", ";"));
-        }
-    }
-    ensure(flags.len() == 1, || format!("{} implementations of Lane128 for {lane:?}", flags.len()))?;
-    match flags[0] {
-        Some("true") => Ok(true),
-        Some("false") => Ok(false),
-        other => Err(format!("{lane}: HAS_CLMUL reads {other:?}")),
-    }
-}
-
-fn dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> Result<(), String> {
+fn gf2_kernels(isa: Isa, sources: &[Source]) -> Result<(String, String, &str), String> {
     let name = isa.name();
     let module = gf2_module(isa, sources)?;
     let (file, inner) = match module.split_once("::") {
@@ -481,6 +536,197 @@ fn dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> Result<(
         }
         None => text,
     };
+    assert!(!module.is_empty() && region.len() <= text.len());
+    Ok((module, file_name, region))
+}
+
+fn lane_impl<'a>(lane: &str, sources: &'a [Source]) -> Result<(&'a str, &'a str), String> {
+    assert!(!lane.is_empty() && lane.chars().all(is_word));
+    let header = format!("{LANE_IMPL}{lane} {{");
+    let mut found = Vec::new();
+    for (name, text) in sources {
+        if let Some((_, tail)) = text.split_once(&header) {
+            let (body, _) =
+                tail.split_once("\n}\n").ok_or_else(|| format!("{name}: the impl of {lane} has no end"))?;
+            found.push((name.as_str(), body));
+        }
+    }
+    ensure(found.len() == 1, || format!("{} implementations of Lane128 for {lane:?}", found.len()))?;
+    Ok(found[0])
+}
+
+fn lane_has_carryless_mul(lane: &str, sources: &[Source]) -> Result<bool, String> {
+    let (_, body) = lane_impl(lane, sources)?;
+    match between(body, "const HAS_CLMUL: bool = ", ";") {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        other => Err(format!("{lane}: HAS_CLMUL reads {other:?}")),
+    }
+}
+
+fn wide_lane<'a>(lane: &'a str, sources: &'a [Source]) -> Result<&'a str, String> {
+    let (_, body) = lane_impl(lane, sources)?;
+    let path = between(body, WIDE_LANE, ";").ok_or_else(|| format!("{lane}: the scan lost its wide lane"))?;
+    let wide = path.rsplit("::").next().unwrap_or(path).trim();
+    ensure(!wide.is_empty() && wide.chars().all(is_word), || {
+        format!("{lane}: its wide lane reads {path:?}")
+    })?;
+    Ok(if wide == "Self" { lane } else { wide })
+}
+
+fn mentions(text: &str, module: &str) -> bool {
+    assert!(!module.is_empty() && module.chars().all(is_word));
+    let path = format!("{module}::");
+    text.match_indices(&path).any(|(at, _)| !text[..at].ends_with(is_word))
+}
+
+fn lane_files<'a>(lane: &'a str, sources: &'a [Source]) -> Result<Vec<&'a str>, String> {
+    let (file, body) = lane_impl(lane, sources)?;
+    let wide = wide_lane(lane, sources)?;
+    let (wide_file, _) = lane_impl(wide, sources)?;
+    ensure(wide_lane(wide, sources)? == wide, || {
+        format!("{lane}: its wide lane {wide} names a wide lane of its own")
+    })?;
+    let directory = file.strip_suffix(".rs").ok_or_else(|| format!("{file} is no Rust file"))?;
+    let mut files = vec![file, wide_file];
+    for (name, _) in sources {
+        let module = name
+            .strip_prefix(directory)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|rest| rest.strip_suffix(".rs"))
+            .filter(|module| !module.is_empty() && module.chars().all(is_word));
+        if module.is_some_and(|module| mentions(body, module)) {
+            files.push(name.as_str());
+        }
+    }
+    files.sort_unstable();
+    files.dedup();
+    assert!(files.contains(&file) && files.contains(&wide_file) && files.len() <= sources.len());
+    Ok(files)
+}
+
+fn intrinsics(text: &str) -> Vec<&str> {
+    let mut found: Vec<&str> =
+        text.split(|c: char| !is_word(c)).filter(|word| word.starts_with(INTRINSIC)).collect();
+    found.sort_unstable();
+    found.dedup();
+    assert!(found.iter().all(|word| word.starts_with(INTRINSIC) && word.chars().all(is_word)));
+    found
+}
+
+fn is_enabled(feature: &str, enabled: &[&str]) -> bool {
+    assert!(!feature.is_empty());
+    enabled.contains(&feature)
+        || IMPLIED_FEATURES.iter().any(|(weak, strong)| *weak == feature && enabled.contains(strong))
+}
+
+fn lane_intrinsics_are_enabled(isa: Isa, sources: &[Source]) -> Result<Vec<&str>, String> {
+    let name = isa.name();
+    let (module, file_name, region) = gf2_kernels(isa, sources)?;
+    let enabled_here = enabled(&file_name, region)?;
+    let lanes = kernel_lanes(region);
+    ensure(lanes.len() == 1, || format!("{name}: {module} expands {} sets of gf2 kernels", lanes.len()))?;
+    let mut used = Vec::new();
+    for reached in lane_files(lanes[0], sources)? {
+        for intrinsic in intrinsics(source(sources, reached)?) {
+            let row = INTRINSIC_FEATURES.iter().find(|(_, names)| names.contains(&intrinsic));
+            let (needed, _) = row.ok_or_else(|| {
+                format!("{reached}: the sim has no feature row for the intrinsic {intrinsic}")
+            })?;
+            let missing: Vec<&str> =
+                needed.iter().copied().filter(|feature| !is_enabled(feature, &enabled_here)).collect();
+            ensure(missing.is_empty(), || {
+                format!(
+                    "{name}: its lane {} reaches {reached}, where {intrinsic} needs {missing:?}: \
+                     the gf2 kernels of {module} enable {enabled_here:?}",
+                    lanes[0]
+                )
+            })?;
+            used.push(intrinsic);
+        }
+    }
+    ensure(!used.is_empty() || architecture(isa) != "x86_64", || {
+        format!("{name}: the scan found no intrinsic that its lane {} reaches", lanes[0])
+    })?;
+    Ok(used)
+}
+
+fn intrinsic_table_is_sound() -> Result<(), String> {
+    let mut names: Vec<&str> =
+        INTRINSIC_FEATURES.iter().flat_map(|(_, names)| names.iter().copied()).collect();
+    let count = names.len();
+    names.sort_unstable();
+    names.dedup();
+    ensure(names.len() == count && names.iter().all(|name| name.starts_with(INTRINSIC)), || {
+        "the intrinsic table lists an intrinsic twice, or a name that is no intrinsic".into()
+    })?;
+    let detected_by_a_tier = |feature: &str| TIER_FEATURES.iter().any(|(_, row)| row.contains(&feature));
+    let unknown: Vec<&str> = INTRINSIC_FEATURES
+        .iter()
+        .flat_map(|(features, _)| features.iter().copied())
+        .filter(|feature| {
+            !detected_by_a_tier(feature) && IMPLIED_FEATURES.iter().all(|(weak, _)| weak != feature)
+        })
+        .collect();
+    ensure(unknown.is_empty(), || format!("the intrinsic table needs {unknown:?}, which no tier detects"))?;
+    ensure(IMPLIED_FEATURES.iter().all(|(weak, strong)| weak != strong && detected_by_a_tier(strong)), || {
+        "an implied feature follows from a feature that no tier detects".into()
+    })
+}
+
+fn lane_scans_read_examples() -> Result<(), String> {
+    let lanes = "impl Lane128 for A {\n    const HAS_CLMUL: bool = true;\n    type W = b::B;\n    fn f() {\n    }\n}\n\
+                 impl Lane128 for C {\n    type W = Self;\n    fn g() {\n        unsafe { c::h() }\n    }\n}\n";
+    let wide =
+        "impl Lane128 for B {\n    type W = Self;\n}\nfn f() { _mm512_x(_mm_y::<8>(__m128i, t_mm_z)) }\n";
+    let sources = [
+        ("a.rs".to_string(), lanes.to_string()),
+        ("a/b.rs".to_string(), wide.to_string()),
+        ("a/c.rs".to_string(), "fn h() {}\n".to_string()),
+    ];
+    ensure(
+        wide_lane("A", &sources) == Ok("B")
+            && wide_lane("B", &sources) == Ok("B")
+            && wide_lane("D", &sources).is_err(),
+        || "the scan misreads the wide lane of a lane".into(),
+    )?;
+    ensure(
+        lane_files("A", &sources).as_deref() == Ok(&["a.rs", "a/b.rs"][..])
+            && lane_files("C", &sources).as_deref() == Ok(&["a.rs", "a/c.rs"][..])
+            && lane_files("B", &sources).as_deref() == Ok(&["a/b.rs"][..]),
+        || "the scan misreads the files that a lane reaches".into(),
+    )?;
+    ensure(mentions("(bc::d", "bc") && !mentions("abc::d", "bc") && !mentions("bc:d", "bc"), || {
+        "the scan misreads the modules that a lane names".into()
+    })?;
+    ensure(intrinsics(wide) == ["_mm512_x", "_mm_y"], || "the scan misreads intrinsics".into())?;
+    ensure(
+        is_enabled("avx", &["avx2"])
+            && is_enabled("sse2", &["pclmulqdq"])
+            && !is_enabled("avx2", &["avx"])
+            && !is_enabled("avx512f", &["avx2", "vpclmulqdq"]),
+        || "the scan misreads implied features".into(),
+    )?;
+    intrinsic_table_is_sound()
+}
+
+fn gf2_lanes_use_enabled_intrinsics(sources: &[Source]) -> Result<(), String> {
+    lane_scans_read_examples()?;
+    let mut used = Vec::new();
+    for (isa, _) in TIER_FEATURES {
+        used.extend(lane_intrinsics_are_enabled(isa, sources)?);
+    }
+    let unused: Vec<&str> = INTRINSIC_FEATURES
+        .iter()
+        .flat_map(|(_, names)| names.iter().copied())
+        .filter(|name| !used.contains(name))
+        .collect();
+    ensure(unused.is_empty(), || format!("the intrinsic table lists {unused:?}, which no gf2 lane uses"))
+}
+
+fn dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> Result<(), String> {
+    let name = isa.name();
+    let (module, file_name, region) = gf2_kernels(isa, sources)?;
     let extra: Vec<&str> =
         enabled(&file_name, region)?.into_iter().filter(|feature| !features.contains(feature)).collect();
     ensure(extra.is_empty(), || {
@@ -626,5 +872,6 @@ pub fn tier_features_are_detected() -> Result<(), String> {
         keccak_dispatch_matches(isa, features, &sources)?;
         hash_lanes_match(isa, features)?;
     }
+    gf2_lanes_use_enabled_intrinsics(&sources)?;
     kernels_stay_inside_architectures(&sources)
 }

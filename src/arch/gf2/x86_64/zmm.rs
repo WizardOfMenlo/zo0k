@@ -3,7 +3,7 @@ use crate::arch::gf2::lane128::{Lane128, Mul128, butterfly_step_v, precompute_mu
 use crate::field::{Gf2_128, Gf2_256};
 use std::arch::x86_64::*;
 
-const BLOCKS_MAX: usize = 65536;
+const BLOCKS_MAX: usize = 64;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ZmmLane;
