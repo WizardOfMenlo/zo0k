@@ -98,6 +98,14 @@ fn check(root: &Path) -> Result<ExitCode, String> {
         let finding = Finding { line: 0, message: "test directory".to_string() };
         findings.push((shown(root, path), finding));
     }
+    for path in &files.runners {
+        let found = rules::check_script(&read(path)?);
+        findings.extend(found.into_iter().map(|finding| (shown(root, path), finding)));
+    }
+    for path in &files.scripts {
+        let finding = Finding { line: 0, message: "script or package outside wasm/run.mjs".to_string() };
+        findings.push((shown(root, path), finding));
+    }
     findings.sort_by(|a, b| (&a.0, a.1.line).cmp(&(&b.0, b.1.line)));
     for (path, finding) in &findings {
         if finding.line == 0 {

@@ -67,6 +67,7 @@ zero knowledge. The simulator exists to catch exactly that.
 |---|---|
 | Everything, before every push | `./check.sh` |
 | Fast loop: lint, fmt, clippy, carry-less sim | `./check.sh quick` |
+| WebAssembly gate: wasm builds, `sim.wasm` and `zo0k.wasm` in node | `./check.sh wasm` |
 | Simulator gate | `cargo build --release --bins && target/release/sim` |
 | Reproduce one seed | `cargo run --release --bin sim -- --seed 0x…` |
 | Hunt for bugs with fresh seeds | `target/release/sim --hunt --seconds 600` |
@@ -187,6 +188,20 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
 - **Paper outputs must match.** `paper/scaling-tables.tex` and
   `paper/frontiers.csv` must equal the output of `zo0k paper`, which the sim
   checks.
+- **A wasm tier is invisible to the native sim.** A change to
+  `src/arch/*/wasm32.rs`, to a 32-bit code path or to the wasm build flags is
+  not done until `./check.sh wasm` has passed. It builds `sim.wasm` and
+  `zo0k.wasm` for `wasm32-wasip1` and `wasm32-wasip1-threads` and a `sim.wasm`
+  with overflow checks, and `target/release/sim --wasm`
+  (`src/bin/sim/wasm.rs`) runs them in node through `wasm/run.mjs`. It needs
+  node 24.4 or newer on `PATH` or named in `ZO0K_NODE`. `./check.sh` runs the
+  same steps where the wasm targets and node are installed, and its last line
+  names the steps it skipped.
+- **The wasm kernels use no pointers.** Linear memory has no guard pages, so
+  the guard-page check cannot run there. A check that cannot run on wasm is
+  named `cli_*` or calls `report::skip`, and a new skip name goes into the
+  lists of `src/bin/sim/wasm.rs`: the wasm gate fails on a skip it does not
+  expect.
 
 ## Map
 
@@ -212,4 +227,6 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
 | Protocol composition | `lib.rs` |
 | CLI | `src/bin/zo0k/` |
 | Simulator | `src/bin/sim/` |
+| Wasm gate: driver of `sim.wasm` and `zo0k.wasm` in node | `src/bin/sim/wasm.rs` |
+| WASI host for node, the one script file that `lint` accepts | `wasm/run.mjs` |
 | Lint | `src/bin/lint/` |

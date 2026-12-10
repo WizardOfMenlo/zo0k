@@ -141,3 +141,130 @@ fn matching(tokens: &[Significant], open: usize) -> Option<usize> {
     }
     None
 }
+
+const SCRIPT_MODULE_PREFIX: &str = "node:";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Script<'a> {
+    Word(&'a str),
+    Literal(&'a str),
+    Punct(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiteralEnd {
+    Closed,
+    Substitution,
+    Open,
+}
+
+pub fn check_script(source: &str) -> Vec<Finding> {
+    let lines = Lines::new(source);
+    let (tokens, mut findings) = scan_script(source, &lines);
+    for (index, &(token, offset)) in tokens.iter().enumerate() {
+        let next = tokens.get(index + 1).map(|token| token.0);
+        let after = tokens.get(index + 2).map(|token| token.0);
+        let specifier = match (token, next, after) {
+            (Script::Word("import"), Some(Script::Punct(b'.')), _) => continue,
+            (Script::Word("import"), Some(Script::Punct(b'(')), Some(Script::Literal(text))) => Some(text),
+            (Script::Word("import"), Some(Script::Punct(b'(')), _) => None,
+            (Script::Word("import" | "from"), Some(Script::Literal(text)), _) => Some(text),
+            _ => continue,
+        };
+        let message = match specifier {
+            Some(text) if text.starts_with(SCRIPT_MODULE_PREFIX) => continue,
+            Some(text) => format!("import of {text:?}, which is not a {SCRIPT_MODULE_PREFIX} module"),
+            None => "import of a computed module".to_string(),
+        };
+        findings.push(Finding { line: lines.line(offset), message });
+    }
+    findings.sort_by_key(|finding| finding.line);
+    findings
+}
+
+fn literal_end(bytes: &[u8], start: usize, quote: u8) -> (usize, LiteralEnd) {
+    assert!(matches!(quote, b'\'' | b'"' | b'`'));
+    assert!(start <= bytes.len());
+    let mut position = start;
+    for _ in start..bytes.len() {
+        let Some(&byte) = bytes.get(position) else { break };
+        let substitution = quote == b'`' && byte == b'$' && bytes.get(position + 1) == Some(&b'{');
+        if byte == quote {
+            return (position, LiteralEnd::Closed);
+        } else if substitution {
+            return (position, LiteralEnd::Substitution);
+        } else if byte == b'\n' && quote != b'`' {
+            return (position, LiteralEnd::Open);
+        }
+        position += if byte == b'\\' { 2 } else { 1 };
+    }
+    (bytes.len(), LiteralEnd::Open)
+}
+
+fn comment_end(bytes: &[u8], start: usize) -> usize {
+    assert!(bytes[start] == b'/' && matches!(bytes.get(start + 1), Some(b'/' | b'*')));
+    let rest = &bytes[start + 2..];
+    let end = if bytes[start + 1] == b'/' {
+        rest.iter().position(|&byte| byte == b'\n').map_or(bytes.len(), |at| start + 2 + at)
+    } else {
+        rest.windows(2).position(|pair| pair == b"*/").map_or(bytes.len(), |at| start + 4 + at)
+    };
+    assert!(end > start + 1 && end <= bytes.len());
+    end
+}
+
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
+}
+
+fn scan_script<'a>(source: &'a str, lines: &Lines) -> (Vec<(Script<'a>, usize)>, Vec<Finding>) {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut findings = Vec::new();
+    let mut substitutions: Vec<usize> = Vec::new();
+    let mut position = 0;
+    for _ in 0..bytes.len() {
+        let Some(&byte) = bytes.get(position) else { break };
+        let start = position;
+        let resumed = byte == b'}' && substitutions.last() == Some(&0);
+        if resumed || matches!(byte, b'\'' | b'"' | b'`') {
+            let (end, ended) = literal_end(bytes, start + 1, if resumed { b'`' } else { byte });
+            tokens.push((Script::Literal(&source[start + 1..end]), start));
+            match (resumed, ended) {
+                (false, LiteralEnd::Substitution) => substitutions.push(0),
+                (true, LiteralEnd::Closed) => {
+                    substitutions.pop();
+                }
+                (_, LiteralEnd::Open) => {
+                    findings.push(Finding { line: lines.line(start), message: "open string".to_string() });
+                }
+                _ => {}
+            }
+            position = end + if ended == LiteralEnd::Substitution { 2 } else { 1 };
+        } else if byte == b'/' && matches!(bytes.get(start + 1), Some(b'/' | b'*')) {
+            findings.push(Finding { line: lines.line(start), message: "comment".to_string() });
+            position = comment_end(bytes, start);
+        } else if is_word(byte) {
+            position += bytes[start..].iter().take_while(|&&byte| is_word(byte)).count();
+            tokens.push((Script::Word(&source[start..position]), start));
+        } else {
+            let depth = substitutions.last_mut();
+            match (byte, depth) {
+                (b'{', Some(depth)) => *depth += 1,
+                (b'}', Some(depth)) => *depth -= 1,
+                (b'/', _) => {
+                    let message = "slash outside a string: a division or a regular expression".to_string();
+                    findings.push(Finding { line: lines.line(start), message });
+                }
+                _ => {}
+            }
+            if !byte.is_ascii_whitespace() {
+                tokens.push((Script::Punct(byte), start));
+            }
+            position += 1;
+        }
+    }
+    assert!(position >= bytes.len());
+    assert!(tokens.len() <= bytes.len());
+    (tokens, findings)
+}

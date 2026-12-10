@@ -69,22 +69,22 @@ fn fails(arguments: &[&str]) -> Result<Output, String> {
     Ok(output)
 }
 
-fn document(output: &Output) -> Result<Json, String> {
+pub fn document(output: &Output) -> Result<Json, String> {
     let text = std::str::from_utf8(&output.stdout).map_err(|e| e.to_string())?;
     parse(text).map_err(|e| format!("the output is not JSON ({e}): {text}"))
 }
 
-struct Scratch(PathBuf);
+pub struct Scratch(pub PathBuf);
 
 impl Scratch {
-    fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         let directory = std::env::temp_dir().join(format!("zo0k-sim-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&directory);
         assert!(!directory.exists());
         Self(directory)
     }
 
-    fn text(&self) -> &str {
+    pub fn text(&self) -> &str {
         self.0.to_str().expect("a temporary path is UTF-8")
     }
 }
@@ -795,15 +795,17 @@ pub fn paper_reproduction() -> Result<(), String> {
     let scratch = Scratch::new("paper");
     let configurations = root.join("paper");
     succeeds(&["paper", "--configurations", &configurations.to_string_lossy(), "--out", scratch.text()])?;
+    paper_outputs_match(&scratch.0, &configurations)
+}
+
+pub fn paper_outputs_match(produced: &Path, recorded: &Path) -> Result<(), String> {
     let read = |directory: &Path, file: &str| {
         fs::read_to_string(directory.join(file)).map_err(|e| format!("{file}: {e}"))
     };
     let file = "scaling-tables.tex";
-    ensure(read(&scratch.0, file)? == read(&configurations, file)?, || {
-        format!("paper/{file} is out of date")
-    })?;
+    ensure(read(produced, file)? == read(recorded, file)?, || format!("paper/{file} is out of date"))?;
     let file = "frontiers.csv";
-    let (actual, expected) = (read(&scratch.0, file)?, read(&configurations, file)?);
+    let (actual, expected) = (read(produced, file)?, read(recorded, file)?);
     ensure(actual.lines().count() == expected.lines().count(), || {
         "frontiers.csv has another line count".into()
     })?;
