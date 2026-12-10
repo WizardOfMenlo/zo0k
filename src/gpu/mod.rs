@@ -1,22 +1,28 @@
+use crate::arch::Isa;
 use crate::arch::blake3::portable::{CHUNK_END, CHUNK_START, IV, KEYED_HASH, ROOT};
 use crate::error::{Error, Result};
 use crate::field::{Field, Gf2_128, Gf2_256};
 use crate::hash::{Blake3, Digest, Domain, Hasher, Keccak256};
 use std::any::TypeId;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))))]
 mod absent;
+pub mod limits;
 #[cfg(target_os = "macos")]
 mod metal;
-#[cfg(target_os = "macos")]
-mod shaders;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
+pub mod opencl;
+pub mod shaders;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))))]
 use absent::Device;
 #[cfg(target_os = "macos")]
 use metal::Device;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use opencl::Device;
 
 pub const POW_DISPATCH_NONCES_MAX: u64 = 1 << 26;
 pub const POW_DISPATCH_NONCES_MIN: u64 = 1 << 16;
@@ -29,7 +35,19 @@ const KECCAK_PARAMS_BYTES: usize = 88;
 const MERKLE_PARAMS_BYTES: usize = 96;
 pub const MERKLE_ROWS_MAX: usize = 512;
 pub const MERKLE_SKIP_MAX: usize = 5;
-pub const MERKLE_GPU_BYTES_MIN: usize = 8 << 20;
+pub const STAGING_BYTES_MIN: usize = 4 << 20;
+pub const STAGING_BYTES_MAX: usize = 32 << 20;
+const FAULT_NEVER: u64 = u64::MAX;
+const METER_UPDATES_MAX: usize = 1 << 16;
+const SELF_TEST_SEED: Digest = [0x5a; 32];
+const SELF_TEST_BITS: u32 = 8;
+const SELF_TEST_WINDOWS: [(u64, u64); 2] = [(0, 1 << 16), ((1 << 32) - (1 << 19), 1 << 20)];
+const SELF_TEST_NONCES_MIN: u64 = 1 << 16;
+const SELF_TEST_SCAN_MAX: u64 = 1 << 12;
+const SELF_TEST_DEEP: [(u8, u64, u32); limits::HASHES] = [(0, 2_013_919_052, 33), (32, 2_449_924_364, 32)];
+const SELF_TEST_DEEP_BEFORE: u64 = 5;
+const SELF_TEST_DEEP_NONCES: u64 = 8;
+const SELF_TEST_FAILS: &str = "the gpu proof-of-work kernel fails its self-test";
 
 pub(crate) const fn interleave_u64(x: u64) -> [u32; 2] {
     const fn compact(mut v: u32) -> u32 {
@@ -88,7 +106,7 @@ fn blake3_round0_init(key: [u32; 8], seed: [u32; 8]) -> [u32; 16] {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kernel {
+pub enum Kernel {
     PowBlake3,
     PowKeccak256,
     MerkleBlake3Single,
@@ -97,7 +115,21 @@ pub(crate) enum Kernel {
 }
 
 impl Kernel {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub const ALL: [Self; 5] = [
+        Self::PowBlake3,
+        Self::PowKeccak256,
+        Self::MerkleBlake3Single,
+        Self::MerkleBlake3,
+        Self::MerkleKeccak256,
+    ];
+
+    const fn limits_index(self) -> usize {
+        match self {
+            Self::PowBlake3 | Self::MerkleBlake3Single | Self::MerkleBlake3 => limits::BLAKE3,
+            Self::PowKeccak256 | Self::MerkleKeccak256 => limits::KECCAK256,
+        }
+    }
+
     pub(crate) const fn slot(self) -> usize {
         match self {
             Self::PowBlake3 => 0,
@@ -251,6 +283,107 @@ pub fn pow_dispatch_nonces(bits: u32) -> u64 {
     nonces
 }
 
+pub fn merkle_chunk_blocks(
+    total_blocks: usize,
+    num_rows: usize,
+    elem_bytes: usize,
+    skip_levels: usize,
+) -> usize {
+    assert!((1..=MERKLE_ROWS_MAX).contains(&num_rows));
+    assert!((elem_bytes == 16 || elem_bytes == 32) && skip_levels <= MERKLE_SKIP_MAX);
+    let block_size = 1usize << skip_levels;
+    let column_bytes = num_rows * elem_bytes;
+    let total_bytes = total_blocks.saturating_mul(block_size).saturating_mul(column_bytes);
+    let budget_bytes = (total_bytes / 4).clamp(STAGING_BYTES_MIN, STAGING_BYTES_MAX);
+    let blocks = ((budget_bytes / column_bytes).max(block_size) >> skip_levels).max(1);
+    let chunk_bytes = blocks * block_size * column_bytes;
+    assert!(blocks >= 1 && chunk_bytes <= budget_bytes.max(block_size * column_bytes));
+    blocks
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    Fail { from_dispatch: u64 },
+    LieNonce { from_dispatch: u64 },
+    Build,
+}
+
+pub(crate) struct Meter {
+    dispatches: AtomicU64,
+    fail_from: AtomicU64,
+    lie_nonce_from: AtomicU64,
+    poison_build: AtomicBool,
+    retired: AtomicBool,
+    pow_proven: [OnceLock<bool>; limits::HASHES],
+}
+
+impl Meter {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn new() -> Self {
+        let meter = Self {
+            dispatches: AtomicU64::new(0),
+            fail_from: AtomicU64::new(FAULT_NEVER),
+            lie_nonce_from: AtomicU64::new(FAULT_NEVER),
+            poison_build: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+            pow_proven: [const { OnceLock::new() }; limits::HASHES],
+        };
+        assert!(meter.dispatches() == 0 && !meter.is_retired());
+        meter
+    }
+
+    pub(crate) fn dispatches(&self) -> u64 {
+        self.dispatches.load(Ordering::Relaxed)
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn alive(&self) -> Result<()> {
+        if self.is_retired() {
+            return Err(Error::Device("the gpu is retired".into()));
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn complete(&self) -> Result<()> {
+        let fail_from = self.fail_from.load(Ordering::Relaxed);
+        let mut index = self.dispatches.load(Ordering::Relaxed);
+        for _ in 0..METER_UPDATES_MAX {
+            if index >= fail_from {
+                break;
+            }
+            let next = index + 1;
+            match self.dispatches.compare_exchange(index, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Ok(()),
+                Err(seen) => index = seen,
+            }
+        }
+        self.retire();
+        assert!(self.is_retired());
+        if index >= fail_from {
+            return Err(Error::Device("an injected fault fails the gpu dispatch".into()));
+        }
+        Err(Error::Device("the gpu dispatch counter is contended".into()))
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn poisoned(&self) -> bool {
+        self.poison_build.load(Ordering::Relaxed)
+    }
+
+    fn nonce_lies(&self) -> bool {
+        self.dispatches() > self.lie_nonce_from.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Clone)]
 pub struct Gpu {
     device: Arc<Device>,
@@ -271,8 +404,55 @@ impl Gpu {
         self.device.name()
     }
 
+    pub fn backend(&self) -> &'static str {
+        self.device.backend()
+    }
+
+    pub fn class(&self) -> limits::Class {
+        self.device.class()
+    }
+
     pub fn dispatches(&self) -> u64 {
-        self.device.dispatches()
+        self.device.meter().dispatches()
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.device.meter().is_retired() || self.device.is_dead()
+    }
+
+    pub(crate) fn retire(&self) {
+        self.device.meter().retire();
+    }
+
+    pub fn inject(&self, fault: Fault) {
+        let meter = self.device.meter();
+        match fault {
+            Fault::Fail { from_dispatch } => meter.fail_from.store(from_dispatch, Ordering::Relaxed),
+            Fault::LieNonce { from_dispatch } => meter.lie_nonce_from.store(from_dispatch, Ordering::Relaxed),
+            Fault::Build => meter.poison_build.store(true, Ordering::Relaxed),
+        }
+    }
+
+    pub fn pow_bits_min<H: Hasher>(&self, isa: Isa, threads: usize) -> Option<u32> {
+        if self.is_retired() {
+            return None;
+        }
+        let kernel = Kernel::pow_of::<H>()?;
+        let entry = limits::of(self.class(), isa, threads).pow_bits_min[kernel.limits_index()]?;
+        let bits = entry.max(limits::POW_BITS_FLOOR);
+        assert!(bits >= limits::POW_BITS_FLOOR && bits >= entry);
+        Some(bits)
+    }
+
+    pub fn merkle_bytes_min<H: Hasher>(&self, isa: Isa, threads: usize) -> Option<usize> {
+        if self.is_retired() || !self.supports_merkle() {
+            return None;
+        }
+        let kernel = Kernel::merkle_of::<H>()?;
+        let entry = limits::of(self.class(), isa, threads).merkle_bytes_min[kernel.limits_index()]?;
+        let bytes = entry.max(limits::MERKLE_BYTES_FLOOR);
+        assert!(bytes >= limits::MERKLE_BYTES_FLOOR && bytes >= entry);
+        Some(bytes)
     }
 
     pub fn has_pow_kernel<H: Hasher>() -> bool {
@@ -285,6 +465,96 @@ impl Gpu {
 
     pub fn supports_merkle(&self) -> bool {
         self.device.supports_merkle()
+    }
+
+    pub fn warm<H: Hasher>(&self) -> Result<()> {
+        let Some(kernel) = Kernel::pow_of::<H>() else {
+            return Err(Error::InvalidInput("the gpu has no proof-of-work kernel for this hash"));
+        };
+        if self.is_retired() {
+            return Err(Error::Device("the gpu is retired".into()));
+        }
+        self.pow_ready::<H>(kernel)?;
+        if self.supports_merkle()
+            && let Some(merkle) = Kernel::merkle_of::<H>()
+        {
+            self.device.prepare(merkle)?;
+            if merkle == Kernel::MerkleBlake3 {
+                self.device.prepare(Kernel::MerkleBlake3Single)?;
+            }
+        }
+        assert!(self.pow_proven::<H>(kernel));
+        Ok(())
+    }
+
+    fn pow_ready<H: Hasher>(&self, kernel: Kernel) -> Result<()> {
+        assert!(Kernel::pow_of::<H>() == Some(kernel));
+        self.device.prepare(kernel)?;
+        if !self.pow_proven::<H>(kernel) {
+            return Err(Error::Device(SELF_TEST_FAILS.into()));
+        }
+        Ok(())
+    }
+
+    fn pow_proven<H: Hasher>(&self, kernel: Kernel) -> bool {
+        let slot = kernel.slot();
+        assert!(slot < limits::HASHES && Kernel::pow_of::<H>() == Some(kernel));
+        *self.device.meter().pow_proven[slot].get_or_init(|| self.pow_self_test::<H>(kernel))
+    }
+
+    fn pow_self_test<H: Hasher>(&self, kernel: Kernel) -> bool {
+        const {
+            let [(low_start, low_span), (high_start, high_span)] = SELF_TEST_WINDOWS;
+            assert!(low_span >= SELF_TEST_NONCES_MIN && low_span < POW_THREAD_NONCES_FROM);
+            assert!(high_span >= POW_THREAD_NONCES_FROM && high_span <= POW_DISPATCH_NONCES_MAX);
+            assert!(low_start < 1 << 32 && high_start < 1 << 32 && high_start + high_span > 1 << 32);
+            assert!(SELF_TEST_SCAN_MAX <= low_span && SELF_TEST_DEEP_BEFORE < SELF_TEST_DEEP_NONCES);
+        };
+        assert!(Kernel::pow_of::<H>() == Some(kernel) && kernel.slot() < SELF_TEST_DEEP.len());
+        for (start, span) in SELF_TEST_WINDOWS {
+            let mut scan = start..start + SELF_TEST_SCAN_MAX;
+            let Some(expected) = scan.find(|&nonce| H::pow_bits(&SELF_TEST_SEED, nonce) >= SELF_TEST_BITS)
+            else {
+                return false;
+            };
+            let found = self.search_window(kernel, &SELF_TEST_SEED, SELF_TEST_BITS, start, span);
+            if !matches!(found, Ok(Some(nonce)) if nonce == expected) {
+                return false;
+            }
+        }
+        let (seed_start, nonce, bits) = SELF_TEST_DEEP[kernel.slot()];
+        let seed: Digest = std::array::from_fn(|index| seed_start + index as u8);
+        assert!(nonce >= SELF_TEST_DEEP_BEFORE && (1..=64).contains(&bits));
+        let start = nonce - SELF_TEST_DEEP_BEFORE;
+        let found = self.search_window(kernel, &seed, bits, start, SELF_TEST_DEEP_NONCES);
+        H::pow_bits(&seed, nonce) >= bits && matches!(found, Ok(Some(deep)) if deep == nonce)
+    }
+
+    fn search_window(
+        &self,
+        kernel: Kernel,
+        seed: &Digest,
+        bits: u32,
+        start: u64,
+        span: u64,
+    ) -> Result<Option<u64>> {
+        assert!((1..=64).contains(&bits));
+        assert!((1..=POW_DISPATCH_NONCES_MAX).contains(&span) && start <= u64::MAX - (span - 1));
+        let thread_nonces = if span >= POW_THREAD_NONCES_FROM { POW_THREAD_NONCES } else { 1 };
+        let params = PowParams::new(kernel, seed, bits, start, span as u32, thread_nonces);
+        let threads = span.div_ceil(thread_nonces as u64) as usize;
+        let Some(found) = self.device.search(kernel, params.bytes(), threads)? else {
+            return Ok(None);
+        };
+        let mut offset = found as u64;
+        if offset >= span {
+            return Err(Error::Device("the gpu reports a nonce outside its window".into()));
+        }
+        if span > 1 && self.device.meter().nonce_lies() {
+            offset = (offset + 1) % span;
+        }
+        assert!(offset < span);
+        Ok(Some(start + offset))
     }
 
     pub fn find_pow_nonce<H: Hasher>(
@@ -310,18 +580,14 @@ impl Gpu {
             return Ok(Some(start));
         }
         assert!((1..=64).contains(&bits) && count >= 1);
+        self.pow_ready::<H>(kernel)?;
         let window = pow_dispatch_nonces(bits);
         let mut done = 0u64;
         for _ in 0..count.div_ceil(window) {
             let span = (count - done).min(window);
-            let thread_nonces = if span >= POW_THREAD_NONCES_FROM { POW_THREAD_NONCES } else { 1 };
-            let params = PowParams::new(kernel, seed, bits, start + done, span as u32, thread_nonces);
-            let threads = span.div_ceil(thread_nonces as u64) as usize;
-            if let Some(offset) = self.device.search(kernel, params.bytes(), threads)? {
-                if offset as u64 >= span {
-                    return Err(Error::Device("the gpu reports a nonce outside its window".into()));
-                }
-                return Ok(Some(start + done + offset as u64));
+            if let Some(nonce) = self.search_window(kernel, seed, bits, start + done, span)? {
+                assert!(nonce >= start && nonce - start < count);
+                return Ok(Some(nonce));
             }
             done += span;
         }

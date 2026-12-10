@@ -6,15 +6,17 @@ use crate::r1cs_protocol::{CustomHasher, sparse_instance};
 use crate::report::{Ctx, Failure, ensure};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use zo0k::arch::kernels;
+use zo0k::arch::{Isa, kernels};
+use zo0k::gpu::limits::{self, Class};
 use zo0k::gpu::{
-    MERKLE_GPU_BYTES_MIN, MERKLE_SKIP_MAX, POW_DISPATCH_NONCES_MAX, POW_DISPATCH_NONCES_MIN,
-    POW_THREAD_NONCES_FROM, pow_dispatch_nonces,
+    MERKLE_ROWS_MAX, MERKLE_SKIP_MAX, POW_DISPATCH_NONCES_MAX, POW_DISPATCH_NONCES_MIN,
+    POW_THREAD_NONCES_FROM, STAGING_BYTES_MIN, merkle_chunk_blocks, pow_dispatch_nonces,
 };
 use zo0k::hash::Digest;
+use zo0k::parallel::{self, THREADS_MAX};
 use zo0k::parameters::{Parameters, StageParameters, Variant};
 use zo0k::r1cs;
-use zo0k::transcript::{NONCE_BYTES, POW_GPU_BITS_MIN, ProverTranscript};
+use zo0k::transcript::{NONCE_BYTES, ProverTranscript};
 use zo0k::{Blake3, Cpu, Error, Field, Gf2_128, Gf2_256, Gpu, Hasher, Keccak256, Protocol, Rng, RsField};
 
 const LOW_WORD_NONCES: u64 = 1 << 32;
@@ -50,6 +52,12 @@ const KECCAK256_DEEP_NONCES: [(u64, u32); 4] =
     [(2_449_924_364, 32), (10_442_014_789, 33), (25_657_441_963, 34), (96_534_870_338, 37)];
 const DEEP_RANGE_BEFORE: u64 = 5;
 const DEEP_RANGE_NONCES: u64 = 8;
+const POW_PROBE_BITS: u32 = 20;
+const MERKLE_PROBE_BYTES: usize = 8 << 20;
+const LIMIT_THREADS: [usize; 7] = [1, 4, 8, 13, 32, 64, THREADS_MAX];
+const CHUNKS_MIN: usize = 4;
+const CHUNK_SHAPES: [(usize, usize, usize); 2] = [(40, 3, 0), (16, 5, 3)];
+const CHUNK_ANSWERS: [(usize, usize); 2] = [(1643, 410), (1027, 256)];
 
 static DEVICE: OnceLock<Option<Gpu>> = OnceLock::new();
 
@@ -58,7 +66,22 @@ pub fn device() -> Option<&'static Gpu> {
 }
 
 pub fn describe() -> String {
-    device().map_or_else(|| "no gpu".to_string(), |gpu| format!("gpu {}", gpu.name()))
+    device().map_or_else(|| "no gpu".to_string(), |gpu| format!("gpu {} [{}]", gpu.name(), gpu.backend()))
+}
+
+pub fn pow_bits_min<H: Hasher>(gpu: &Gpu) -> Option<u32> {
+    gpu.pow_bits_min::<H>(Cpu::detect().isa(), parallel::threads())
+}
+
+pub fn merkle_bytes_min<H: Hasher>(gpu: &Gpu) -> Option<usize> {
+    gpu.merkle_bytes_min::<H>(Cpu::detect().isa(), parallel::threads())
+}
+
+fn probe_bits(gpu: &Gpu) -> u32 {
+    let known = [pow_bits_min::<Blake3>(gpu), pow_bits_min::<Keccak256>(gpu)];
+    let bits = known.into_iter().flatten().max().unwrap_or(POW_PROBE_BITS);
+    assert!((limits::POW_BITS_FLOOR..=64).contains(&bits));
+    bits
 }
 
 fn reference<H: Hasher>(seed: &Digest, bits: u32, start: u64, count: u64) -> Option<u64> {
@@ -323,7 +346,7 @@ pub fn searches() -> Result<(), String> {
     deep_nonces::<Keccak256>(gpu, KECCAK256_DEEP_SEED_START, &KECCAK256_DEEP_NONCES)
 }
 
-fn work<H: Hasher>(statement: &[u8], gpu: Option<&Gpu>, bits: u32) -> Vec<u8> {
+pub fn work<H: Hasher>(statement: &[u8], gpu: Option<&Gpu>, bits: u32) -> Vec<u8> {
     let mut transcript = ProverTranscript::<H>::new(statement).with_gpu(gpu.cloned());
     transcript.send_bytes(statement);
     transcript.prove_work(&Cpu::detect(), bits);
@@ -332,8 +355,14 @@ fn work<H: Hasher>(statement: &[u8], gpu: Option<&Gpu>, bits: u32) -> Vec<u8> {
     proof
 }
 
-fn work_agrees<H: Hasher>(gpu: &Gpu, all_bits: &[u32], accelerated: bool) -> Result<(), String> {
+fn work_agrees<H: Hasher>(gpu: &Gpu, accelerated: bool) -> Result<(), String> {
     ensure(Gpu::has_pow_kernel::<H>() == accelerated, || format!("{}: a gpu kernel", H::NAME))?;
+    let bits_min = pow_bits_min::<H>(gpu);
+    ensure(accelerated || bits_min.is_none(), || format!("{}: a gpu minimum without a kernel", H::NAME))?;
+    let all_bits = match bits_min {
+        Some(min) => vec![min, min + 1, min, min - 1, 3, 0],
+        None => vec![probe_bits(gpu), 3, 0],
+    };
     for (index, &bits) in all_bits.iter().enumerate() {
         let statement = [b"zo0k/sim/gpu/".as_slice(), &[index as u8]].concat();
         let expected = work::<H>(&statement, None, bits);
@@ -341,7 +370,7 @@ fn work_agrees<H: Hasher>(gpu: &Gpu, all_bits: &[u32], accelerated: bool) -> Res
         let proof = work::<H>(&statement, Some(gpu), bits);
         let dispatches = gpu.dispatches() - before;
         ensure(proof == expected, || format!("{}: the gpu gives another nonce at {bits} bits", H::NAME))?;
-        let wanted = accelerated && bits >= POW_GPU_BITS_MIN;
+        let wanted = bits_min.is_some_and(|min| bits >= min);
         ensure((dispatches > 0) == wanted, || {
             format!("{}: {dispatches} gpu dispatches at {bits} bits", H::NAME)
         })?;
@@ -353,11 +382,10 @@ pub fn transcripts() -> Result<(), String> {
     let Some(gpu) = device() else {
         return Ok(());
     };
-    let all_bits = [POW_GPU_BITS_MIN, POW_GPU_BITS_MIN + 1, POW_GPU_BITS_MIN, POW_GPU_BITS_MIN - 1, 3, 0];
-    work_agrees::<Blake3>(gpu, &all_bits, true)?;
-    work_agrees::<Keccak256>(gpu, &all_bits, true)?;
-    work_agrees::<CustomHasher>(gpu, &[POW_GPU_BITS_MIN, 3], false)?;
-    let unsupported = gpu.find_pow_nonce::<CustomHasher>(&[0; 32], POW_GPU_BITS_MIN, 0, 1);
+    work_agrees::<Blake3>(gpu, true)?;
+    work_agrees::<Keccak256>(gpu, true)?;
+    work_agrees::<CustomHasher>(gpu, false)?;
+    let unsupported = gpu.find_pow_nonce::<CustomHasher>(&[0; 32], probe_bits(gpu), 0, 1);
     ensure(matches!(unsupported, Err(Error::InvalidInput(_))), || {
         format!("a hash without a gpu kernel gives {unsupported:?}")
     })
@@ -366,7 +394,12 @@ pub fn transcripts() -> Result<(), String> {
 fn proofs_agree<F: RsField, H: Hasher>(gpu: &Gpu, variant: Variant, seed: u64) -> Result<(), String> {
     let tag = format!("{}/{}/{variant:?}", F::NAME, H::NAME);
     let mut prng = Prng::new(seed);
-    for bits in [POW_GPU_BITS_MIN, POW_GPU_BITS_MIN - 1] {
+    let bits_min = pow_bits_min::<H>(gpu);
+    let cases = match bits_min {
+        Some(min) => vec![min, min - 1],
+        None => vec![probe_bits(gpu)],
+    };
+    for bits in cases {
         let mut parameters = parameters::<F>(9, &[(2, 1100), (3, 300)], bits, variant)?;
         parameters.stages[0].sumcheck_pow_bits = bits;
         let (table, point): (Vec<F>, Vec<F>) = (uniforms(&mut prng, 1 << 9), uniforms(&mut prng, 9));
@@ -381,7 +414,7 @@ fn proofs_agree<F: RsField, H: Hasher>(gpu: &Gpu, variant: Variant, seed: u64) -
         ensure(instance.commitment == expected.commitment && instance.proof == expected.proof, || {
             format!("{tag}: the gpu gives another proof at {bits} bits")
         })?;
-        ensure((dispatches > 0) == (bits >= POW_GPU_BITS_MIN), || {
+        ensure((dispatches > 0) == bits_min.is_some_and(|min| bits >= min), || {
             format!("{tag}: {dispatches} gpu dispatches at {bits} bits")
         })?;
         verify(&on_cpu, &instance).map_err(|e| format!("{tag}: {e}"))?;
@@ -395,14 +428,16 @@ fn r1cs_proofs_agree<H: Hasher>(gpu: &Gpu, variant: Variant) -> Result<(), Strin
     let system = sparse_instance::<Gf2_128>(false).map_err(|e| format!("{tag}: {e}"))?;
     let num_variables = system.num_variables_for(variant);
     let folding = if variant.is_zero_knowledge() { 2 } else { num_variables - 1 };
+    let bits_min = pow_bits_min::<H>(gpu);
+    let bits = bits_min.unwrap_or_else(|| probe_bits(gpu));
     let mut stage = StageParameters::new(folding, 2048, 100);
-    stage.sumcheck_pow_bits = POW_GPU_BITS_MIN;
+    stage.sumcheck_pow_bits = bits;
     let parameters = Parameters {
         num_variables,
         stages: vec![stage],
         security_bits: 24,
         pow_bits: 0,
-        base_case_pow_bits: POW_GPU_BITS_MIN,
+        base_case_pow_bits: bits,
         johnson_slack: 0.0002,
     };
     let new = || {
@@ -419,7 +454,9 @@ fn r1cs_proofs_agree<H: Hasher>(gpu: &Gpu, variant: Variant) -> Result<(), Strin
     let proof = run(&on_gpu)?;
     let dispatches = gpu.dispatches() - before;
     ensure(proof == expected, || format!("{tag}: the gpu gives another proof"))?;
-    ensure(dispatches > 0, || format!("{tag}: the prover does not use its gpu"))?;
+    ensure((dispatches > 0) == bits_min.is_some(), || {
+        format!("{tag}: {dispatches} gpu dispatches at {bits} bits with a minimum of {bits_min:?}")
+    })?;
     r1cs::verify(&system, &on_cpu, &proof).map_err(|e| format!("{tag}: {e}"))
 }
 
@@ -496,6 +533,10 @@ fn merkle_cases_agree<H: Hasher, F: Field>(gpu: &Gpu, prng: &mut Prng) -> Result
         (33, 300, 8, 3),
         (64, 40, 4, 1),
         (96, 32, 0, 5),
+        (130, 84, 4, 1),
+        (257, 146, 2, 2),
+        (449, 18, 1, 0),
+        (MERKLE_ROWS_MAX, 768, 0, 4),
     ];
     for (num_rows, len, start, skip_levels) in cases {
         let rows: Vec<Vec<F>> = (0..num_rows).map(|_| uniforms(prng, len)).collect();
@@ -517,14 +558,34 @@ fn merkle_cases_agree<H: Hasher, F: Field>(gpu: &Gpu, prng: &mut Prng) -> Result
     Ok(())
 }
 
+fn chunk_count(blocks: usize, num_rows: usize, elem_bytes: usize, skip_levels: usize) -> usize {
+    assert!(blocks >= 1 && skip_levels <= MERKLE_SKIP_MAX);
+    let chunk_blocks = merkle_chunk_blocks(blocks, num_rows, elem_bytes, skip_levels);
+    let chunks = blocks.div_ceil(chunk_blocks);
+    assert!(chunks >= 1 && chunks <= blocks);
+    chunks
+}
+
+fn commit_chunks_min<F: Field>(num_rows: usize, len: usize) -> usize {
+    assert!(num_rows >= 1 && len >> MERKLE_SKIP_MAX >= 1);
+    let counts = (0..=MERKLE_SKIP_MAX).map(|skip| chunk_count(len >> skip, num_rows, F::BYTES, skip));
+    let chunks_min = counts.min().expect("at least one skip level");
+    assert!(chunks_min >= 1);
+    chunks_min
+}
+
 fn merkle_large_commit_agrees<H: Hasher, F: RsField>(gpu: &Gpu, seed: u64) -> Result<(), String> {
     let tag = format!("merkle-commit/{}/{}", F::NAME, H::NAME);
     let mut prng = Prng::new(seed);
-    let domain_size = (MERKLE_GPU_BYTES_MIN / (8 * F::BYTES)).next_power_of_two() + 37;
+    let bytes_min = merkle_bytes_min::<H>(gpu);
+    let commit_bytes = bytes_min.unwrap_or(MERKLE_PROBE_BYTES);
+    let domain_size = (commit_bytes / (8 * F::BYTES)).next_power_of_two() + 37;
     let params = parameters::<F>(14, &[(3, domain_size)], 0, Variant::ZeroKnowledge)?;
     let (table, point): (Vec<F>, Vec<F>) = (uniforms(&mut prng, 1 << 14), uniforms(&mut prng, 14));
     let on_cpu = Protocol::<F, H>::new(params.clone()).map_err(|e| format!("{tag}: {e}"))?;
     let on_gpu = Protocol::<F, H>::new(params).map_err(|e| format!("{tag}: {e}"))?.with_gpu(gpu.clone());
+    let stage = &on_gpu.layout().stages[0];
+    let chunks_min = commit_chunks_min::<F>(stage.rows() + 1, stage.domain_size);
     let expected = prove(&on_cpu, table.clone(), &point, [23; 32]).map_err(|e| format!("{tag}: {e}"))?;
     let before = gpu.dispatches();
     let instance = prove(&on_gpu, table, &point, [23; 32]).map_err(|e| format!("{tag}: {e}"))?;
@@ -532,8 +593,156 @@ fn merkle_large_commit_agrees<H: Hasher, F: RsField>(gpu: &Gpu, seed: u64) -> Re
     ensure(instance.commitment == expected.commitment && instance.proof == expected.proof, || {
         format!("{tag}: gpu commit gives another commitment or proof")
     })?;
-    ensure(dispatches >= 2, || format!("{tag}: large commit ran only {dispatches} gpu dispatches"))?;
+    let chunked = gpu.class() != Class::Unified || chunks_min >= 2;
+    let wanted = match bytes_min {
+        Some(_) => chunked && dispatches >= chunks_min as u64,
+        None => dispatches == 0,
+    };
+    ensure(wanted, || {
+        let class = gpu.class();
+        format!(
+            "{tag}: {dispatches} dispatches on a {class:?} gpu for {chunks_min} chunks from {bytes_min:?}"
+        )
+    })?;
     verify(&on_cpu, &instance).map_err(|e| format!("{tag}: {e}"))
+}
+
+fn merkle_chunks_agree<H: Hasher>(
+    gpu: &Gpu,
+    rows: &[Vec<Gf2_256>],
+    skip_levels: usize,
+    start: usize,
+    blocks: usize,
+) -> Result<(), String> {
+    let tag = format!("merkle-chunks/{}/{} rows", H::NAME, rows.len());
+    let chunk_blocks = merkle_chunk_blocks(blocks, rows.len(), Gf2_256::BYTES, skip_levels);
+    let wanted = chunk_count(blocks, rows.len(), Gf2_256::BYTES, skip_levels);
+    ensure(wanted > CHUNKS_MIN && !blocks.is_multiple_of(chunk_blocks), || {
+        format!(
+            "{tag}: {blocks} blocks in chunks of {chunk_blocks} are not {CHUNKS_MIN} chunks and a ragged one"
+        )
+    })?;
+    let expected = cpu_merkle_blocks::<H, Gf2_256>(&Cpu::detect(), rows, start, skip_levels, blocks);
+    let mut got = vec![[0u8; 32]; blocks];
+    let before = gpu.dispatches();
+    gpu.hash_merkle_blocks::<H, Gf2_256>(rows, start, skip_levels, &mut got)
+        .map_err(|e| format!("{tag}: {e}"))?;
+    let dispatches = gpu.dispatches() - before;
+    let differs = got.iter().zip(&expected).position(|(found, wanted)| found != wanted);
+    ensure(differs.is_none(), || {
+        format!("{tag}: block {differs:?} of {blocks} differs from the cpu, in chunks of {chunk_blocks}")
+    })?;
+    ensure(dispatches == wanted as u64, || format!("{tag}: {dispatches} gpu dispatches for {wanted} chunks"))
+}
+
+fn chunk_shape_blocks(num_rows: usize, skip_levels: usize) -> usize {
+    assert!((1..=MERKLE_ROWS_MAX).contains(&num_rows) && skip_levels <= MERKLE_SKIP_MAX);
+    let block_bytes = (num_rows * Gf2_256::BYTES) << skip_levels;
+    let blocks = (CHUNKS_MIN * STAGING_BYTES_MIN).div_ceil(block_bytes).next_multiple_of(CHUNKS_MIN) + 3;
+    assert!(blocks > CHUNKS_MIN && blocks % CHUNKS_MIN == 3);
+    blocks
+}
+
+fn chunk_answers_hold() -> Result<(), String> {
+    for ((num_rows, skip_levels, _), (blocks_wanted, chunk_wanted)) in
+        CHUNK_SHAPES.into_iter().zip(CHUNK_ANSWERS)
+    {
+        let blocks = chunk_shape_blocks(num_rows, skip_levels);
+        let chunk_blocks = merkle_chunk_blocks(blocks, num_rows, Gf2_256::BYTES, skip_levels);
+        ensure(blocks == blocks_wanted && chunk_blocks == chunk_wanted, || {
+            format!(
+                "{num_rows} rows, skip {skip_levels}: {blocks} blocks in chunks of {chunk_blocks}, not {blocks_wanted} in chunks of {chunk_wanted}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub fn merkle_chunks() -> Result<(), String> {
+    chunk_answers_hold()?;
+    let Some(gpu) = device() else {
+        return Ok(());
+    };
+    if !gpu.supports_merkle() {
+        return Ok(());
+    }
+    let mut prng = Prng::new(0x5eed_6730);
+    for (num_rows, skip_levels, start) in CHUNK_SHAPES {
+        let blocks = chunk_shape_blocks(num_rows, skip_levels);
+        let len = start + (blocks << skip_levels) + 1;
+        let rows: Vec<Vec<Gf2_256>> = (0..num_rows).map(|_| uniforms(&mut prng, len)).collect();
+        merkle_chunks_agree::<Blake3>(gpu, &rows, skip_levels, start, blocks)?;
+        merkle_chunks_agree::<Keccak256>(gpu, &rows, skip_levels, start, blocks)?;
+    }
+    Ok(())
+}
+
+fn limit_floors_hold(found: limits::Limits, tag: &str) -> Result<(), String> {
+    for hash in [limits::BLAKE3, limits::KECCAK256] {
+        let bits = found.pow_bits_min[hash];
+        ensure(bits.is_none_or(|bits| (limits::POW_BITS_FLOOR..=64).contains(&bits)), || {
+            format!("{tag}: a proof-of-work minimum of {bits:?} bits for hash {hash}")
+        })?;
+        let bytes = found.merkle_bytes_min[hash];
+        ensure(bytes.is_none_or(|bytes| bytes >= limits::MERKLE_BYTES_FLOOR), || {
+            format!("{tag}: a merkle minimum of {bytes:?} bytes for hash {hash}")
+        })?;
+    }
+    Ok(())
+}
+
+fn limits_are_present(class: Class, found: limits::Limits, tag: &str) -> Result<(), String> {
+    let bits = found.pow_bits_min;
+    ensure(bits.iter().all(Option::is_some), || format!("{tag}: proof-of-work minimums of {bits:?}"))?;
+    let bytes = found.merkle_bytes_min;
+    ensure(class != Class::Unified || bytes.iter().all(Option::is_some), || {
+        format!("{tag}: merkle minimums of {bytes:?}")
+    })
+}
+
+fn limit_accessors_agree(gpu: &Gpu, isa: Isa, threads: usize, tag: &str) -> Result<(), String> {
+    let table = limits::of(gpu.class(), isa, threads);
+    let live = !gpu.is_retired();
+    let bits = [gpu.pow_bits_min::<Blake3>(isa, threads), gpu.pow_bits_min::<Keccak256>(isa, threads)];
+    let bits_wanted = table.pow_bits_min.map(|entry| entry.filter(|_| live));
+    ensure(bits == bits_wanted.map(|entry| entry.map(|bits| bits.max(limits::POW_BITS_FLOOR))), || {
+        format!("{tag}: the gpu reports proof-of-work minimums {bits:?} for {bits_wanted:?}")
+    })?;
+    let bytes =
+        [gpu.merkle_bytes_min::<Blake3>(isa, threads), gpu.merkle_bytes_min::<Keccak256>(isa, threads)];
+    let bytes_wanted = table.merkle_bytes_min.map(|entry| entry.filter(|_| live && gpu.supports_merkle()));
+    ensure(
+        bytes == bytes_wanted.map(|entry| entry.map(|bytes| bytes.max(limits::MERKLE_BYTES_FLOOR))),
+        || format!("{tag}: the gpu reports merkle minimums {bytes:?} for {bytes_wanted:?}"),
+    )?;
+    let floors = bits.into_iter().flatten().all(|bits| bits >= limits::POW_BITS_FLOOR)
+        && bytes.into_iter().flatten().all(|bytes| bytes >= limits::MERKLE_BYTES_FLOOR);
+    ensure(floors, || format!("{tag}: the gpu reports {bits:?} bits and {bytes:?} bytes below the floors"))?;
+    let custom_bits = gpu.pow_bits_min::<CustomHasher>(isa, threads);
+    let custom_bytes = gpu.merkle_bytes_min::<CustomHasher>(isa, threads);
+    ensure(custom_bits.is_none() && custom_bytes.is_none(), || {
+        format!("{tag}: a hash without a kernel has minimums {custom_bits:?} and {custom_bytes:?}")
+    })
+}
+
+pub fn limits_are_sane() -> Result<(), String> {
+    ensure((1..=64).contains(&limits::POW_BITS_FLOOR) && limits::MERKLE_BYTES_FLOOR > 0, || {
+        format!("floors of {} bits and {} bytes", limits::POW_BITS_FLOOR, limits::MERKLE_BYTES_FLOOR)
+    })?;
+    for isa in Isa::ALL {
+        for threads in LIMIT_THREADS {
+            for class in Class::ALL {
+                let tag = format!("{class:?} gpu, {}, {threads} threads", isa.name());
+                limit_floors_hold(limits::of(class, isa, threads), &tag)?;
+                limits_are_present(class, limits::of(class, isa, threads), &tag)?;
+            }
+            if let Some(gpu) = device() {
+                let tag = format!("{}, {}, {threads} threads", gpu.name(), isa.name());
+                limit_accessors_agree(gpu, isa, threads, &tag)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn merkle() -> Result<(), String> {

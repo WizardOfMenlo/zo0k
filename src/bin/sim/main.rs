@@ -8,6 +8,8 @@ mod fields;
 mod fixed;
 mod fixed_protocol;
 mod gpu;
+mod gpu_faults;
+mod gpu_text;
 mod guard;
 mod hashes;
 mod isa;
@@ -29,12 +31,15 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zo0k::arch::Isa;
+use zo0k::gpu::Kernel;
+use zo0k::gpu::shaders::Dialect;
 
 const GATE_FRESH_SEEDS: usize = 1000;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
-const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]]";
+const USAGE: &str =
+    "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT";
 const UNKNOWN_ISA: &str = "x86_64-avx99";
 const FORCED_CHILD_SEED: u64 = 0xa;
 
@@ -83,6 +88,15 @@ fn one_off_checks() -> Vec<OneOff> {
         ("gpu_merkle_matches_cpu", gpu::merkle),
         ("gpu_transcripts_match_cpu", gpu::transcripts),
         ("gpu_proofs_match_cpu", gpu::protocols),
+        ("gpu_limits_are_sane", gpu::limits_are_sane),
+        ("gpu_merkle_chunks_match_cpu", gpu::merkle_chunks),
+        ("gpu_kernel_text_is_portable", gpu_text::kernel_text_is_portable),
+        ("gpu_opencl_text_builds", gpu_text::opencl_text_builds),
+        ("gpu_opencl_text_is_proven", gpu_text::opencl_text_is_proven),
+        ("gpu_faults_fall_back_to_cpu", gpu_faults::faults_fall_back_to_cpu),
+        ("gpu_lies_are_caught", gpu_faults::lies_are_caught),
+        ("gpu_kernel_build_failure_falls_back", gpu_faults::kernel_build_failure_falls_back),
+        ("cli_gpu_hidden_device", cli::gpu_hidden_device),
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),
         ("cli_serial_verifier", cli::serial_verifier),
@@ -108,6 +122,7 @@ enum Mode {
     Gate { fresh: usize },
     Seed(u64),
     Hunt { seconds: u64 },
+    GpuText(Kernel, Dialect),
     Guard(guard::Stage),
 }
 
@@ -129,6 +144,9 @@ fn parse_mode(words: &[&str]) -> Result<Mode, String> {
         ["--seed", seed] => Ok(Mode::Seed(parse_seed(seed)?)),
         ["--hunt"] => Ok(Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }),
         ["--hunt", "--seconds", seconds] => Ok(Mode::Hunt { seconds: number(seconds)? }),
+        ["--gpu-text", kernel, dialect] => {
+            gpu_text::parse_text(kernel, dialect).map(|(kernel, dialect)| Mode::GpuText(kernel, dialect))
+        }
         ["--guard", stage] => guard::Stage::from_name(stage).map(Mode::Guard),
         _ => Err(format!("unknown arguments {words:?}")),
     }
@@ -556,6 +574,7 @@ fn main() -> ExitCode {
         Mode::Gate { fresh } => run_gate(fresh, forced),
         Mode::Seed(seed) => run_single(seed, forced),
         Mode::Hunt { seconds } => run_hunt(seconds, forced),
+        Mode::GpuText(kernel, dialect) => gpu_text::print_text(kernel, dialect),
         Mode::Guard(stage) => return guard::run_child(stage),
     };
     if failures == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }

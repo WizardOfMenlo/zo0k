@@ -30,8 +30,9 @@ zero knowledge. The simulator exists to catch exactly that.
    implementation in a throwaway harness), and record known answers in
    `src/bin/sim/vectors.rs`. The GPU backend is the one place that reaches
    past std: it calls the operating system's own frameworks (Metal on macOS)
-   through `dlopen`. That is still no crate and nothing linked at build time,
-   and nothing is loaded until a `Gpu` is asked for.
+   and the OpenCL library of the NVIDIA driver (Linux on x86-64) through
+   `dlopen`. That is still no crate and nothing linked at build time, and
+   nothing is loaded until a `Gpu` is asked for.
 5. **TigerStyle.**
    - Assert preconditions, postconditions and invariants, at least two per
      non-trivial function.
@@ -113,9 +114,13 @@ zero knowledge. The simulator exists to catch exactly that.
   `protocol_proofs_independent_of_cpu` requires the same proof bytes on every
   tier and profile.
 - **The GPU computes what the CPU computes.** A `Protocol` uses a GPU only
-  when it is given one (`with_gpu`), and then to grind proofs of work of at
-  least `POW_GPU_BITS_MIN` bits and to build Merkle trees of at least
-  `MERKLE_GPU_BYTES_MIN` bytes of leaf input. `Gpu::find_pow_nonce` returns
+  when it is given one (`with_gpu`), and then to grind proofs of work and to
+  build Merkle trees from the minimum bits and bytes of leaf input that
+  `src/gpu/limits.rs` gives the class of the GPU. A discrete GPU (NVIDIA,
+  through OpenCL) grinds proofs of work and builds no Merkle trees. Metal and
+  OpenCL run one kernel text (`src/gpu/shaders.rs`), and a `Gpu` proves its
+  proof-of-work kernel against the CPU before its first search.
+  `Gpu::find_pow_nonce` returns
   the smallest nonce of its range and `Gpu::hash_merkle_blocks` computes the
   same subtree roots as the CPU kernels, so commitments and proof bytes do not
   change. The transcript checks each GPU nonce with one hash on the CPU, and
@@ -148,7 +153,7 @@ zero knowledge. The simulator exists to catch exactly that.
 | Hashes | `hash`, `blake3`, `keccak` |
 | ISA tiers, cache profiles, per-ISA kernels | `arch` |
 | The `Cpu` a protocol runs on | `backend` |
-| The `Gpu` a protocol may offload to (Metal) | `gpu` |
+| The `Gpu` a protocol may offload to (Metal, OpenCL on NVIDIA) | `gpu` |
 | Parallelism, JSON, entropy | `parallel`, `json`, `entropy` |
 | Protocol composition | `lib.rs` |
 | CLI | `src/bin/zo0k/` |

@@ -9,6 +9,7 @@ use zo0k::arch::Isa;
 use zo0k::{Blake3, Field, Gf2_256, Parameters, Protocol, Rng, Variant};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+const GPU_MISSING: &str = "--gpu needs a GPU that zo0k supports, and this machine has none";
 
 fn binary() -> Result<PathBuf, String> {
     let current = std::env::current_exe().map_err(|e| format!("no current executable: {e}"))?;
@@ -433,6 +434,24 @@ pub fn gpu_flag() -> Result<(), String> {
     ensure(report.number(&["gpu_dispatches"])? > 0.0, || "bench --gpu does not use the gpu".into())?;
     let report = document(&succeeds(&r1cs_on_gpu)?)?;
     ensure(report.text(&["gpu"])? == gpu.name(), || "r1cs-bench --gpu names another gpu".into())
+}
+
+pub fn gpu_hidden_device() -> Result<(), String> {
+    if !cfg!(target_os = "linux") || crate::gpu::device().is_none() {
+        return Ok(());
+    }
+    let arguments = ["bench", "--paper", "sublinear-16", "--repeats", "1", "--gpu"];
+    let binary = binary()?;
+    let output = Command::new(&binary)
+        .args(arguments)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).replace('\n', " ");
+    ensure(output.status.code() == Some(1), || {
+        format!("zo0k {} with a hidden gpu ends with {}: {stderr}", arguments.join(" "), output.status)
+    })?;
+    ensure(stderr.contains(GPU_MISSING), || format!("zo0k --gpu with a hidden gpu prints {stderr:?}"))
 }
 
 pub fn isa_flag() -> Result<(), String> {

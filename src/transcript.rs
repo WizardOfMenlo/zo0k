@@ -2,7 +2,7 @@ use crate::arch::{Isa, kernels};
 use crate::backend::Cpu;
 use crate::error::{Error, Result};
 use crate::field::Field;
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, limits};
 use crate::hash::{DIGEST_BYTES, Digest, Domain, Hasher};
 use crate::parallel;
 use std::marker::PhantomData;
@@ -15,7 +15,6 @@ const SPONGE_FLUSH_BYTES: usize = 64 * 1024 + 64;
 const POW_SEQUENTIAL_BITS_MAX: u32 = 11;
 const POW_SEQUENTIAL_PREFIX: usize = 1536;
 const POW_WINDOW_NONCES: u64 = 1u64 << 44;
-pub const POW_GPU_BITS_MIN: u32 = 22;
 const POW_GPU_SPAN_SHIFT: u32 = 6;
 
 #[repr(align(128))]
@@ -189,17 +188,22 @@ fn search_nonce_window<H: Hasher>(isa: Isa, seed: &Digest, bits: u32, start: u64
 }
 
 fn search_nonce_gpu<H: Hasher>(isa: Isa, gpu: &Gpu, seed: &Digest, bits: u32) -> Option<u64> {
-    assert!((POW_GPU_BITS_MIN..=64).contains(&bits));
+    assert!((limits::POW_BITS_FLOOR..=64).contains(&bits));
     let span = 1u64 << (bits + POW_GPU_SPAN_SHIFT).min(POW_WINDOW_NONCES.trailing_zeros());
     let nonce = gpu.find_pow_nonce::<H>(seed, bits, 0, span).ok().flatten()?;
     assert!(nonce < span && span <= POW_WINDOW_NONCES);
-    (kernels::pow_bits::<H>(isa, seed, nonce) >= bits).then_some(nonce)
+    if kernels::pow_bits::<H>(isa, seed, nonce) < bits {
+        gpu.retire();
+        assert!(gpu.is_retired());
+        return None;
+    }
+    Some(nonce)
 }
 
 fn search_nonce<H: Hasher>(isa: Isa, gpu: Option<&Gpu>, seed: &Digest, bits: u32) -> u64 {
     assert!(bits <= 64, "a proof-of-work hash has 64 bits");
-    if bits >= POW_GPU_BITS_MIN
-        && let Some(gpu) = gpu
+    if let Some(gpu) = gpu
+        && gpu.pow_bits_min::<H>(isa, parallel::threads()).is_some_and(|min| bits >= min)
         && let Some(nonce) = search_nonce_gpu::<H>(isa, gpu, seed, bits)
     {
         return nonce;

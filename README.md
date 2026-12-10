@@ -80,8 +80,16 @@ the CPU is done before the GPU wakes up. The crate still has no dependencies
 and links nothing more. It loads the system frameworks at run time, when a GPU
 is first asked for, which takes about 25 ms, and compiles a hash kernel when it
 is first used, which takes about 0.1 s the first time and a few milliseconds
-once the system has cached the kernel. On other systems `Gpu::detect` returns
-`None`.
+once the system has cached the kernel.
+
+On Linux on x86-64 with an NVIDIA GPU the same `--gpu` and `Gpu::detect()`
+offload proofs of work of at least 20 bits, through OpenCL. Merkle trees stay
+on the CPU there: a discrete GPU would have to copy the leaves over the bus.
+zo0k loads the OpenCL library of the NVIDIA driver (`libnvidia-opencl.so.1`)
+at run time, when a GPU is first asked for, and needs no OpenCL loader and no
+CUDA toolkit. Both systems run the same kernel text, and a GPU has to
+reproduce known answers of the CPU before its first search. On other systems
+`Gpu::detect` returns `None`.
 
 ## Experimental R1CS reduction
 
@@ -328,7 +336,7 @@ work account for the remaining 24 bits.
 | Fields: the `Field` trait, `GF(2^128)`, `GF(2^256)` | `field` |
 | Hash functions: the `Hasher` trait, BLAKE3, Keccak-256 | `hash`, `blake3`, `keccak` |
 | Instruction-set tiers, cache profiles, the CPU of a protocol | `arch`, `backend` |
-| Proof-of-work and Merkle kernels on the GPU (Metal) | `gpu` |
+| Proof-of-work and Merkle kernels on the GPU (Metal, OpenCL on NVIDIA) | `gpu` |
 | Threads, JSON, operating-system entropy | `parallel`, `json`, `entropy` |
 
 `lib.rs` composes the stages into `Protocol::commit`, `prove` and `verify`.

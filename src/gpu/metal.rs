@@ -1,11 +1,11 @@
-use super::{Kernel, MERKLE_ROWS_MAX, MERKLE_SKIP_MAX, shaders};
+use super::limits::Class;
+use super::{Kernel, MERKLE_ROWS_MAX, MERKLE_SKIP_MAX, Meter, shaders};
 use crate::error::{Error, Result};
 use crate::hash::Digest;
 use crate::parallel;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::transmute;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 type Id = *mut c_void;
@@ -35,8 +35,6 @@ const BEST_BYTES: usize = 4;
 const THREADS_MAX: usize = 1 << 26;
 const NOT_FOUND: u32 = u32::MAX;
 const PIPELINES: usize = 5;
-const STAGING_BYTES_MIN: usize = 4 << 20;
-const STAGING_BYTES_MAX: usize = 32 << 20;
 const COPY_PARALLEL_BYTES_MIN: usize = 256 << 10;
 const MERKLE_PARAMS_BYTES: usize = 96;
 
@@ -238,7 +236,7 @@ pub(super) struct Device {
     has_gpu_address: bool,
     pipelines: [OnceLock<Compiled>; PIPELINES],
     dispatch: Mutex<Workspace>,
-    dispatches: AtomicU64,
+    meter: Meter,
     best_contents: *mut u32,
     best: Owned,
     queue: Owned,
@@ -368,7 +366,7 @@ impl Device {
             has_gpu_address,
             pipelines: [const { OnceLock::new() }; PIPELINES],
             dispatch: Mutex::new(Workspace { slots: [empty_slot(), empty_slot()] }),
-            dispatches: AtomicU64::new(0),
+            meter: Meter::new(),
             best_contents,
             best,
             queue,
@@ -380,18 +378,34 @@ impl Device {
         &self.name
     }
 
-    pub(super) fn dispatches(&self) -> u64 {
-        self.dispatches.load(Ordering::Relaxed)
+    pub(super) fn backend(&self) -> &'static str {
+        "metal"
+    }
+
+    pub(super) fn class(&self) -> Class {
+        Class::Unified
+    }
+
+    pub(super) fn meter(&self) -> &Meter {
+        &self.meter
+    }
+
+    pub(super) fn is_dead(&self) -> bool {
+        false
     }
 
     pub(super) fn supports_merkle(&self) -> bool {
         self.has_gpu_address
     }
 
-    fn library(&self, kernel: Kernel) -> std::result::Result<Owned, String> {
+    pub(super) fn prepare(&self, kernel: Kernel) -> Result<()> {
+        self.pipeline(kernel).map(|_| ())
+    }
+
+    fn library(&self, kernel: Kernel, suffix: &str) -> std::result::Result<Owned, String> {
         let runtime = self.runtime;
-        let source = shaders::source(kernel);
-        assert!(!source.is_empty());
+        let source = shaders::source(kernel, shaders::Dialect::Metal) + suffix;
+        assert!(!source.is_empty() && source.ends_with(suffix));
         let source = ns_string(runtime, &source).ok_or("metal gave no string for the shader")?;
         let mut error: Id = ptr::null_mut();
         let library = unsafe {
@@ -411,12 +425,12 @@ impl Device {
         })
     }
 
-    fn compile(&self, kernel: Kernel) -> Compiled {
+    fn compile(&self, kernel: Kernel, suffix: &str) -> Compiled {
         let runtime = self.runtime;
         let _pool = runtime.pool();
         let function_name = shaders::function(kernel);
         assert!(!function_name.is_empty());
-        let library = self.library(kernel)?;
+        let library = self.library(kernel, suffix)?;
         let name = ns_string(runtime, function_name).ok_or("metal gave no string for the kernel name")?;
         let function =
             unsafe { msg!(runtime, Id, library.object, c"newFunctionWithName:", name.object => Id) };
@@ -450,7 +464,15 @@ impl Device {
     fn pipeline(&self, kernel: Kernel) -> Result<&Pipeline> {
         let slot = kernel.slot();
         assert!(slot < PIPELINES);
-        match self.pipelines[slot].get_or_init(|| self.compile(kernel)) {
+        if self.meter.poisoned() {
+            let reason = match self.compile(kernel, shaders::POISON) {
+                Ok(_) => "the poisoned kernel builds".to_string(),
+                Err(reason) => reason,
+            };
+            assert!(!reason.is_empty());
+            return Err(Error::Device(reason));
+        }
+        match self.pipelines[slot].get_or_init(|| self.compile(kernel, "")) {
             Ok(pipeline) => {
                 assert!((1..=GROUP_THREADS_MAX).contains(&pipeline.group_threads));
                 assert!(!pipeline.state.object.is_null());
@@ -463,6 +485,7 @@ impl Device {
     pub(super) fn search(&self, kernel: Kernel, params: &[u8], threads: usize) -> Result<Option<u32>> {
         assert!(!params.is_empty() && params.len() <= PARAMS_BYTES_MAX);
         assert!((1..=THREADS_MAX).contains(&threads));
+        self.meter.alive()?;
         let runtime = self.runtime;
         let pipeline = self.pipeline(kernel)?;
         let group_threads = threads.min(pipeline.group_threads);
@@ -517,7 +540,7 @@ impl Device {
             return Err(Error::Device(format!("the metal command ended with status {status}: {reason}")));
         }
         let best = unsafe { self.best_contents.read_volatile() };
-        self.dispatches.fetch_add(1, Ordering::Relaxed);
+        self.meter.complete()?;
         Ok((best != NOT_FOUND).then_some(best))
     }
 
@@ -599,7 +622,7 @@ impl Device {
                 out_bytes,
             );
         }
-        self.dispatches.fetch_add(1, Ordering::Relaxed);
+        self.meter.complete()?;
         Ok(())
     }
 
@@ -657,6 +680,7 @@ impl Device {
     ) -> Result<()> {
         assert!(!rows.is_empty() && rows.len() <= MERKLE_ROWS_MAX);
         assert!(skip_levels <= MERKLE_SKIP_MAX && (elem_bytes == 16 || elem_bytes == 32));
+        self.meter.alive()?;
         if !self.has_gpu_address {
             return Err(Error::Device("metal gpuAddress is not supported on this system".into()));
         }
@@ -666,10 +690,7 @@ impl Device {
         let block_size = 1usize << skip_levels;
         let pipeline = self.pipeline(kernel)?;
         let mut workspace = self.dispatch.lock().unwrap_or_else(PoisonError::into_inner);
-        let total_bytes = out.len().saturating_mul(block_size).saturating_mul(rows.len() * elem_bytes);
-        let chunk_budget = (total_bytes / 4).clamp(STAGING_BYTES_MIN, STAGING_BYTES_MAX);
-        let cols_per_chunk = (chunk_budget / (rows.len() * elem_bytes)).max(block_size);
-        let blocks_per_chunk = (cols_per_chunk / block_size).max(1);
+        let blocks_per_chunk = super::merkle_chunk_blocks(out.len(), rows.len(), elem_bytes, skip_levels);
         let steps = out.len().div_ceil(blocks_per_chunk);
         let mut row_addrs = vec![0u64; rows.len()];
         let mut inflight: Option<InFlight> = None;

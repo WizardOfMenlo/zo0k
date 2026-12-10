@@ -1,4 +1,5 @@
-use super::Kernel;
+use super::limits::Class;
+use super::{Kernel, Meter};
 use crate::error::Result;
 use crate::hash::Digest;
 
@@ -13,11 +14,28 @@ impl Device {
         match *self {}
     }
 
-    pub(super) fn dispatches(&self) -> u64 {
+    pub(super) fn backend(&self) -> &'static str {
+        match *self {}
+    }
+
+    pub(super) fn class(&self) -> Class {
+        match *self {}
+    }
+
+    pub(super) fn meter(&self) -> &Meter {
+        match *self {}
+    }
+
+    pub(super) fn is_dead(&self) -> bool {
         match *self {}
     }
 
     pub(super) fn supports_merkle(&self) -> bool {
+        match *self {}
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn prepare(&self, _kernel: Kernel) -> Result<()> {
         match *self {}
     }
 

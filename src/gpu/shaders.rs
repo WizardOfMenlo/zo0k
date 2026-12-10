@@ -6,7 +6,7 @@ use crate::arch::keccak::portable::{LANES, ROUND_CONSTANTS, ROUNDS};
 use std::fmt::Write;
 
 const POW_INPUT_BYTES: u32 = 40;
-pub(super) const MERKLE_GROUP_THREADS: usize = 256;
+pub const MERKLE_GROUP_THREADS: usize = 256;
 const BLAKE3_QUARTERS: [[usize; 4]; 8] = [
     [0, 4, 8, 12],
     [1, 5, 9, 13],
@@ -20,9 +20,101 @@ const BLAKE3_QUARTERS: [[usize; 4]; 8] = [
 const KECCAK_RHO: [u32; LANES] =
     [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14];
 
-const HEADER: &str = "#include <metal_stdlib>
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialect {
+    Metal,
+    OpenCl,
+}
+
+impl Dialect {
+    pub const ALL: [Dialect; 2] = [Dialect::Metal, Dialect::OpenCl];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Dialect::Metal => "metal",
+            Dialect::OpenCl => "opencl",
+        }
+    }
+}
+
+pub const POISON: &str = "\nstatic inline void zo0k_injected(void) { zo0k_undeclared = 1; }\n";
+
+const METAL_PRELUDE: &str = "#include <metal_stdlib>
 using namespace metal;
+#define params_mem constant
+#define GROUP_MEMORY mem_flags::mem_threadgroup
+#define ROW(T, r) ((device const T *)row_addrs[r])
 ";
+
+const OPENCL_PRELUDE: &str = "#define thread
+#define device __global
+#define threadgroup __local
+#define params_mem
+#define memory_order_relaxed 0
+#define atomic_load_explicit(object, order) (*(object))
+#define atomic_fetch_min_explicit(object, value, order) atomic_min(object, value)
+#define GROUP_MEMORY CLK_LOCAL_MEM_FENCE
+#define threadgroup_barrier(flags) barrier(flags)
+#define uint2(a, b) ((uint2)(a, b))
+#define uint4(a) ((uint4)(a))
+#define ROW(T, r) ((__global const T *)(rows + (ulong)(r) * (ulong)p.row_bytes))
+";
+
+pub const fn prelude(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Metal => METAL_PRELUDE,
+        Dialect::OpenCl => OPENCL_PRELUDE,
+    }
+}
+
+fn pow_entry(dialect: Dialect, name: &str, params: &str) -> String {
+    assert!(!name.is_empty() && !params.is_empty());
+    let entry = match dialect {
+        Dialect::Metal => format!(
+            "
+kernel void {name}(constant {params} &p [[buffer(0)]],
+                device atomic_uint *best [[buffer(1)]],
+                uint gid [[thread_position_in_grid]]) {{
+"
+        ),
+        Dialect::OpenCl => format!(
+            "
+__kernel void {name}({params} p, __global volatile uint *best) {{
+    uint gid = (uint)get_global_id(0);
+"
+        ),
+    };
+    assert!(entry.starts_with('\n') && entry.ends_with('\n'));
+    entry
+}
+
+fn merkle_entry(dialect: Dialect, name: &str, params: &str, word: &str) -> String {
+    assert!(!name.is_empty() && !params.is_empty() && !word.is_empty());
+    let entry = match dialect {
+        Dialect::Metal => format!(
+            "
+kernel void {name}(constant {params} &p [[buffer(0)]],
+                constant ulong *row_addrs [[buffer(1)]],
+                device {word} *out_digests [[buffer(2)]],
+                uint gid [[thread_position_in_grid]],
+                uint lid [[thread_position_in_threadgroup]],
+                uint tgid [[threadgroup_position_in_grid]],
+                uint tg_size [[threads_per_threadgroup]]) {{
+"
+        ),
+        Dialect::OpenCl => format!(
+            "
+__kernel void {name}({params} p, __global const uchar *rows, __global {word} *out_digests) {{
+    uint gid = (uint)get_global_id(0);
+    uint lid = (uint)get_local_id(0);
+    uint tgid = (uint)get_group_id(0);
+    uint tg_size = (uint)get_local_size(0);
+"
+        ),
+    };
+    assert!(entry.starts_with('\n') && entry.ends_with('\n'));
+    entry
+}
 
 const BLAKE3_G_MACROS: &str = "
 #define G(a, b, c, d, x, y) \\
@@ -43,8 +135,8 @@ const BLAKE3_G_MACROS: &str = "
     c = c + d;
 ";
 
-const BLAKE3_POW_HEAD: &str = "
-struct Blake3Pow {
+const BLAKE3_POW_PARAMS: &str = "
+typedef struct {
     uint init[16];
     uint seed[8];
     uint start_lo;
@@ -55,12 +147,10 @@ struct Blake3Pow {
     uint thread_nonces;
     uint pad0;
     uint pad1;
-};
+} Blake3Pow;
+";
 
-kernel void blake3_pow(constant Blake3Pow &p [[buffer(0)]],
-                       device atomic_uint *best [[buffer(1)]],
-                       uint gid [[thread_position_in_grid]]) {
-    uint base = gid * p.thread_nonces;
+const BLAKE3_POW_HEAD: &str = "    uint base = gid * p.thread_nonces;
     if (atomic_load_explicit(best, memory_order_relaxed) < base) {
         return;
     }
@@ -108,20 +198,18 @@ static inline ulong deinterleave64(uint2 v) {
 }
 ";
 
-const KECCAK_POW_HEAD: &str = "
-struct KeccakPow {
+const KECCAK_POW_PARAMS: &str = "
+typedef struct {
     uint2 key[4];
     uint2 seed[4];
     uint2 mask;
     ulong start;
     uint count;
     uint thread_nonces;
-};
+} KeccakPow;
+";
 
-kernel void keccak_pow(constant KeccakPow &p [[buffer(0)]],
-                       device atomic_uint *best [[buffer(1)]],
-                       uint gid [[thread_position_in_grid]]) {
-    uint base = gid * p.thread_nonces;
+const KECCAK_POW_HEAD: &str = "    uint base = gid * p.thread_nonces;
     if (atomic_load_explicit(best, memory_order_relaxed) < base) {
         return;
     }
@@ -135,8 +223,8 @@ kernel void keccak_pow(constant KeccakPow &p [[buffer(0)]],
         }
 ";
 
-const BLAKE3_MERKLE_SINGLE_BODY: &str = "
-struct Blake3Merkle {
+const BLAKE3_MERKLE_PARAMS: &str = "
+typedef struct {
     uint leaf_key[8];
     uint node_key[8];
     ulong start_col;
@@ -145,17 +233,11 @@ struct Blake3Merkle {
     uint num_blocks;
     uint skip_levels;
     uint block_size;
-    uint pad0;
-};
+    uint row_bytes;
+} Blake3Merkle;
+";
 
-kernel void blake3_merkle_single(constant Blake3Merkle &p [[buffer(0)]],
-                                 constant ulong *row_addrs [[buffer(1)]],
-                                 device uint *out_digests [[buffer(2)]],
-                                 uint gid [[thread_position_in_grid]],
-                                 uint lid [[thread_position_in_threadgroup]],
-                                 uint tgid [[threadgroup_position_in_grid]],
-                                 uint tg_size [[threads_per_threadgroup]]) {
-    threadgroup uint tg[MERKLE_TG][8];
+const BLAKE3_MERKLE_SINGLE_BODY: &str = "    threadgroup uint tg[MERKLE_TG][8];
     uint tg_blocks = tg_size >> p.skip_levels;
     uint tg_block_base = tgid * tg_blocks;
     uint tg_valid_blocks = tg_block_base < p.num_blocks ? min(tg_blocks, p.num_blocks - tg_block_base) : 0u;
@@ -170,13 +252,13 @@ kernel void blake3_merkle_single(constant Blake3Merkle &p [[buffer(0)]],
         if (p.elem_words == 8u) {
             uint r = 0u;
             for (; r + 1u < p.num_rows; r += 2u) {
-                device const uint4 *ra = (device const uint4 *)row_addrs[r];
-                device const uint4 *rb = (device const uint4 *)row_addrs[r + 1u];
+                device const uint4 *ra = ROW(uint4, r);
+                device const uint4 *rb = ROW(uint4, r + 1u);
                 uint4 v0 = ra[2u * gid];
                 uint4 v1 = ra[2u * gid + 1u];
                 uint4 v2 = rb[2u * gid];
                 uint4 v3 = rb[2u * gid + 1u];
-                blake3_compress_reg(cv0, cv1, cv2, cv3, cv4, cv5, cv6, cv7,
+                blake3_compress_reg(&cv0, &cv1, &cv2, &cv3, &cv4, &cv5, &cv6, &cv7,
                     c0, c1, v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, v2.x, v2.y, v2.z, v2.w, v3.x, v3.y,
                     64u, flags);
                 flags = B3_KEYED_HASH;
@@ -184,25 +266,25 @@ kernel void blake3_merkle_single(constant Blake3Merkle &p [[buffer(0)]],
                 c1 = v3.w;
             }
             if (r < p.num_rows) {
-                device const uint4 *ra = (device const uint4 *)row_addrs[r];
+                device const uint4 *ra = ROW(uint4, r);
                 uint4 v0 = ra[2u * gid];
                 uint4 v1 = ra[2u * gid + 1u];
-                blake3_compress_reg(cv0, cv1, cv2, cv3, cv4, cv5, cv6, cv7,
+                blake3_compress_reg(&cv0, &cv1, &cv2, &cv3, &cv4, &cv5, &cv6, &cv7,
                     c0, c1, v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, 0u, 0u, 0u, 0u, 0u, 0u,
                     40u, flags | B3_CHUNK_END | B3_ROOT);
             } else {
-                blake3_compress_reg(cv0, cv1, cv2, cv3, cv4, cv5, cv6, cv7,
+                blake3_compress_reg(&cv0, &cv1, &cv2, &cv3, &cv4, &cv5, &cv6, &cv7,
                     c0, c1, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
                     8u, flags | B3_CHUNK_END | B3_ROOT);
             }
         } else {
             uint r = 0u;
             for (; r + 3u < p.num_rows; r += 4u) {
-                uint4 v0 = ((device const uint4 *)row_addrs[r])[gid];
-                uint4 v1 = ((device const uint4 *)row_addrs[r + 1u])[gid];
-                uint4 v2 = ((device const uint4 *)row_addrs[r + 2u])[gid];
-                uint4 v3 = ((device const uint4 *)row_addrs[r + 3u])[gid];
-                blake3_compress_reg(cv0, cv1, cv2, cv3, cv4, cv5, cv6, cv7,
+                uint4 v0 = (ROW(uint4, r))[gid];
+                uint4 v1 = (ROW(uint4, r + 1u))[gid];
+                uint4 v2 = (ROW(uint4, r + 2u))[gid];
+                uint4 v3 = (ROW(uint4, r + 3u))[gid];
+                blake3_compress_reg(&cv0, &cv1, &cv2, &cv3, &cv4, &cv5, &cv6, &cv7,
                     c0, c1, v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, v2.x, v2.y, v2.z, v2.w, v3.x, v3.y,
                     64u, flags);
                 flags = B3_KEYED_HASH;
@@ -210,10 +292,10 @@ kernel void blake3_merkle_single(constant Blake3Merkle &p [[buffer(0)]],
                 c1 = v3.w;
             }
             uint rem = p.num_rows - r;
-            uint4 v0 = rem >= 1u ? ((device const uint4 *)row_addrs[r])[gid] : uint4(0u);
-            uint4 v1 = rem >= 2u ? ((device const uint4 *)row_addrs[r + 1u])[gid] : uint4(0u);
-            uint4 v2 = rem >= 3u ? ((device const uint4 *)row_addrs[r + 2u])[gid] : uint4(0u);
-            blake3_compress_reg(cv0, cv1, cv2, cv3, cv4, cv5, cv6, cv7,
+            uint4 v0 = rem >= 1u ? (ROW(uint4, r))[gid] : uint4(0u);
+            uint4 v1 = rem >= 2u ? (ROW(uint4, r + 1u))[gid] : uint4(0u);
+            uint4 v2 = rem >= 3u ? (ROW(uint4, r + 2u))[gid] : uint4(0u);
+            blake3_compress_reg(&cv0, &cv1, &cv2, &cv3, &cv4, &cv5, &cv6, &cv7,
                 c0, c1, v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w, v2.x, v2.y, v2.z, v2.w, 0u, 0u,
                 8u + rem * 16u, flags | B3_CHUNK_END | B3_ROOT);
         }
@@ -234,7 +316,7 @@ kernel void blake3_merkle_single(constant Blake3Merkle &p [[buffer(0)]],
     if (p.skip_levels == 0u) {
         return;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(GROUP_MEMORY);
     for (uint step = 0u; step < p.skip_levels; step++) {
         uint active = tg_valid_leaves >> (step + 1u);
         uint n0, n1, n2, n3, n4, n5, n6, n7;
@@ -243,19 +325,19 @@ kernel void blake3_merkle_single(constant Blake3Merkle &p [[buffer(0)]],
             uint right_i = left_i + 1u;
             n0 = p.node_key[0]; n1 = p.node_key[1]; n2 = p.node_key[2]; n3 = p.node_key[3];
             n4 = p.node_key[4]; n5 = p.node_key[5]; n6 = p.node_key[6]; n7 = p.node_key[7];
-            blake3_compress_reg(n0, n1, n2, n3, n4, n5, n6, n7,
+            blake3_compress_reg(&n0, &n1, &n2, &n3, &n4, &n5, &n6, &n7,
                 tg[left_i][0], tg[left_i][1], tg[left_i][2], tg[left_i][3],
                 tg[left_i][4], tg[left_i][5], tg[left_i][6], tg[left_i][7],
                 tg[right_i][0], tg[right_i][1], tg[right_i][2], tg[right_i][3],
                 tg[right_i][4], tg[right_i][5], tg[right_i][6], tg[right_i][7],
                 64u, B3_KEYED_HASH | B3_CHUNK_START | B3_CHUNK_END | B3_ROOT);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(GROUP_MEMORY);
         if (lid < active) {
             tg[lid][0] = n0; tg[lid][1] = n1; tg[lid][2] = n2; tg[lid][3] = n3;
             tg[lid][4] = n4; tg[lid][5] = n5; tg[lid][6] = n6; tg[lid][7] = n7;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(GROUP_MEMORY);
     }
     if (lid < tg_valid_blocks) {
         uint out_base = (tg_block_base + lid) * 8u;
@@ -264,94 +346,76 @@ kernel void blake3_merkle_single(constant Blake3Merkle &p [[buffer(0)]],
 }
 ";
 
-const BLAKE3_MERKLE_BODY: &str = "
-struct Blake3Merkle {
-    uint leaf_key[8];
-    uint node_key[8];
-    ulong start_col;
-    uint num_rows;
-    uint elem_words;
-    uint num_blocks;
-    uint skip_levels;
-    uint block_size;
-    uint pad0;
-};
-
+const BLAKE3_MERKLE_HELPERS: &str = "
 static inline void blake3_push_full(
-    constant uint leaf_key[8],
+    params_mem uint leaf_key[8],
     thread uint chunk_cv[8],
     thread uint block[16],
-    thread uint &blocks_in_chunk,
-    thread uint &chunk_counter,
+    thread uint *blocks_in_chunk,
+    thread uint *chunk_counter,
     thread uint cv_stack[6][8],
-    thread uint &stack_len
+    thread uint *stack_len
 ) {
-    uint flags = B3_KEYED_HASH | (blocks_in_chunk == 0u ? B3_CHUNK_START : 0u)
-        | (blocks_in_chunk == 15u ? B3_CHUNK_END : 0u);
+    uint flags = B3_KEYED_HASH | (*blocks_in_chunk == 0u ? B3_CHUNK_START : 0u)
+        | (*blocks_in_chunk == 15u ? B3_CHUNK_END : 0u);
     uint out[8];
-    blake3_compress(chunk_cv, block, chunk_counter, 0u, 64u, flags, out);
-    if (blocks_in_chunk < 15u) {
+    blake3_compress(chunk_cv, block, *chunk_counter, 0u, 64u, flags, out);
+    if (*blocks_in_chunk < 15u) {
         for (uint i = 0u; i < 8u; i++) chunk_cv[i] = out[i];
-        blocks_in_chunk++;
+        (*blocks_in_chunk)++;
         return;
     }
-    uint total = chunk_counter + 1u;
+    uint total = *chunk_counter + 1u;
     uint key_copy[8];
     for (uint i = 0u; i < 8u; i++) key_copy[i] = leaf_key[i];
     while ((total & 1u) == 0u) {
-        stack_len--;
+        (*stack_len)--;
         uint pblock[16];
         for (uint i = 0u; i < 8u; i++) {
-            pblock[i] = cv_stack[stack_len][i];
+            pblock[i] = cv_stack[*stack_len][i];
             pblock[i + 8u] = out[i];
         }
         blake3_compress(key_copy, pblock, 0u, 0u, 64u, B3_KEYED_HASH | B3_PARENT, out);
         total >>= 1u;
     }
     for (uint i = 0u; i < 8u; i++) {
-        cv_stack[stack_len][i] = out[i];
+        cv_stack[*stack_len][i] = out[i];
         chunk_cv[i] = leaf_key[i];
     }
-    stack_len++;
-    blocks_in_chunk = 0u;
-    chunk_counter++;
+    (*stack_len)++;
+    *blocks_in_chunk = 0u;
+    (*chunk_counter)++;
 }
 
 static inline void blake3_push_u4(
-    constant uint leaf_key[8],
+    params_mem uint leaf_key[8],
     thread uint chunk_cv[8],
     thread uint block[16],
-    thread uint &bpos,
-    thread uint &blocks_in_chunk,
-    thread uint &chunk_counter,
+    thread uint *bpos,
+    thread uint *blocks_in_chunk,
+    thread uint *chunk_counter,
     thread uint cv_stack[6][8],
-    thread uint &stack_len,
+    thread uint *stack_len,
     uint4 v
 ) {
-    if (bpos < 14u) {
-        block[bpos] = v.x;
-        block[bpos + 1u] = v.y;
-        block[bpos + 2u] = v.z;
-        block[bpos + 3u] = v.w;
-        bpos += 4u;
+    if (*bpos < 14u) {
+        block[*bpos] = v.x;
+        block[*bpos + 1u] = v.y;
+        block[*bpos + 2u] = v.z;
+        block[*bpos + 3u] = v.w;
+        *bpos += 4u;
     } else {
         block[14] = v.x;
         block[15] = v.y;
         blake3_push_full(leaf_key, chunk_cv, block, blocks_in_chunk, chunk_counter, cv_stack, stack_len);
         block[0] = v.z;
         block[1] = v.w;
-        bpos = 2u;
+        *bpos = 2u;
     }
 }
+";
 
-kernel void blake3_merkle(constant Blake3Merkle &p [[buffer(0)]],
-                          constant ulong *row_addrs [[buffer(1)]],
-                          device uint *out_digests [[buffer(2)]],
-                          uint gid [[thread_position_in_grid]],
-                          uint lid [[thread_position_in_threadgroup]],
-                          uint tgid [[threadgroup_position_in_grid]],
-                          uint tg_size [[threads_per_threadgroup]]) {
-    threadgroup uint tg[MERKLE_TG][8];
+const BLAKE3_MERKLE_BODY: &str = "    threadgroup uint tg[MERKLE_TG][8];
     uint tg_blocks = tg_size >> p.skip_levels;
     uint tg_block_base = tgid * tg_blocks;
     uint tg_valid_blocks = tg_block_base < p.num_blocks ? min(tg_blocks, p.num_blocks - tg_block_base) : 0u;
@@ -369,12 +433,12 @@ kernel void blake3_merkle(constant Blake3Merkle &p [[buffer(0)]],
         uint cv_stack[6][8];
         uint stack_len = 0u;
         for (uint r = 0u; r < p.num_rows; r++) {
-            device const uint4 *row = (device const uint4 *)row_addrs[r];
+            device const uint4 *row = ROW(uint4, r);
             if (p.elem_words == 4u) {
-                blake3_push_u4(p.leaf_key, chunk_cv, block, bpos, blocks_in_chunk, chunk_counter, cv_stack, stack_len, row[gid]);
+                blake3_push_u4(p.leaf_key, chunk_cv, block, &bpos, &blocks_in_chunk, &chunk_counter, cv_stack, &stack_len, row[gid]);
             } else {
-                blake3_push_u4(p.leaf_key, chunk_cv, block, bpos, blocks_in_chunk, chunk_counter, cv_stack, stack_len, row[2u * gid]);
-                blake3_push_u4(p.leaf_key, chunk_cv, block, bpos, blocks_in_chunk, chunk_counter, cv_stack, stack_len, row[2u * gid + 1u]);
+                blake3_push_u4(p.leaf_key, chunk_cv, block, &bpos, &blocks_in_chunk, &chunk_counter, cv_stack, &stack_len, row[2u * gid]);
+                blake3_push_u4(p.leaf_key, chunk_cv, block, &bpos, &blocks_in_chunk, &chunk_counter, cv_stack, &stack_len, row[2u * gid + 1u]);
             }
         }
         for (uint i = bpos; i < 16u; i++) block[i] = 0u;
@@ -411,7 +475,7 @@ kernel void blake3_merkle(constant Blake3Merkle &p [[buffer(0)]],
     if (p.skip_levels == 0u) {
         return;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(GROUP_MEMORY);
     uint node_key[8];
     for (uint i = 0u; i < 8u; i++) node_key[i] = p.node_key[i];
     for (uint step = 0u; step < p.skip_levels; step++) {
@@ -427,11 +491,11 @@ kernel void blake3_merkle(constant Blake3Merkle &p [[buffer(0)]],
             }
             blake3_compress(node_key, pblock, 0u, 0u, 64u, B3_KEYED_HASH | B3_CHUNK_START | B3_CHUNK_END | B3_ROOT, parent);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(GROUP_MEMORY);
         if (lid < active) {
             for (uint i = 0u; i < 8u; i++) tg[lid][i] = parent[i];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(GROUP_MEMORY);
     }
     if (lid < tg_valid_blocks) {
         uint out_base = (tg_block_base + lid) * 8u;
@@ -440,8 +504,8 @@ kernel void blake3_merkle(constant Blake3Merkle &p [[buffer(0)]],
 }
 ";
 
-const KECCAK_MERKLE_BODY: &str = "
-struct KeccakMerkle {
+const KECCAK_MERKLE_PARAMS: &str = "
+typedef struct {
     uint2 leaf_key[4];
     uint2 node_key[4];
     ulong start_col;
@@ -450,26 +514,22 @@ struct KeccakMerkle {
     uint num_blocks;
     uint skip_levels;
     uint block_size;
-    uint pad0;
-};
+    uint row_bytes;
+} KeccakMerkle;
+";
 
-static inline void keccak_absorb(thread KeccakState &s, thread uint &lane, uint2 val) {
-    keccak_xor_lane(s, lane, val);
-    lane++;
-    if (lane == 17u) {
+const KECCAK_MERKLE_HELPERS: &str = "
+static inline void keccak_absorb(thread KeccakState *s, thread uint *lane, uint2 val) {
+    keccak_xor_lane(s, *lane, val);
+    (*lane)++;
+    if (*lane == 17u) {
         keccak_f1600(s);
-        lane = 0u;
+        *lane = 0u;
     }
 }
+";
 
-kernel void keccak_merkle(constant KeccakMerkle &p [[buffer(0)]],
-                          constant ulong *row_addrs [[buffer(1)]],
-                          device ulong *out_digests [[buffer(2)]],
-                          uint gid [[thread_position_in_grid]],
-                          uint lid [[thread_position_in_threadgroup]],
-                          uint tgid [[threadgroup_position_in_grid]],
-                          uint tg_size [[threads_per_threadgroup]]) {
-    threadgroup uint2 tg[MERKLE_TG][4];
+const KECCAK_MERKLE_BODY: &str = "    threadgroup uint2 tg[MERKLE_TG][4];
     uint tg_blocks = tg_size >> p.skip_levels;
     uint tg_block_base = tgid * tg_blocks;
     uint tg_valid_blocks = tg_block_base < p.num_blocks ? min(tg_blocks, p.num_blocks - tg_block_base) : 0u;
@@ -477,7 +537,7 @@ kernel void keccak_merkle(constant KeccakMerkle &p [[buffer(0)]],
     if (lid < tg_valid_leaves) {
         ulong pos = p.start_col + (ulong)gid;
         KeccakState s;
-        keccak_zero(s);
+        keccak_zero(&s);
         s.a0 = p.leaf_key[0];
         s.a1 = p.leaf_key[1];
         s.a2 = p.leaf_key[2];
@@ -485,23 +545,23 @@ kernel void keccak_merkle(constant KeccakMerkle &p [[buffer(0)]],
         s.a4 = interleave64(pos);
         uint pos_lane = 5u;
         for (uint r = 0u; r < p.num_rows; r++) {
-            device const ulong2 *row = (device const ulong2 *)row_addrs[r];
+            device const ulong2 *row = ROW(ulong2, r);
             if (p.elem_lanes == 2u) {
                 ulong2 v = row[gid];
-                keccak_absorb(s, pos_lane, interleave64(v.x));
-                keccak_absorb(s, pos_lane, interleave64(v.y));
+                keccak_absorb(&s, &pos_lane, interleave64(v.x));
+                keccak_absorb(&s, &pos_lane, interleave64(v.y));
             } else {
                 ulong2 v0 = row[2u * gid];
                 ulong2 v1 = row[2u * gid + 1u];
-                keccak_absorb(s, pos_lane, interleave64(v0.x));
-                keccak_absorb(s, pos_lane, interleave64(v0.y));
-                keccak_absorb(s, pos_lane, interleave64(v1.x));
-                keccak_absorb(s, pos_lane, interleave64(v1.y));
+                keccak_absorb(&s, &pos_lane, interleave64(v0.x));
+                keccak_absorb(&s, &pos_lane, interleave64(v0.y));
+                keccak_absorb(&s, &pos_lane, interleave64(v1.x));
+                keccak_absorb(&s, &pos_lane, interleave64(v1.y));
             }
         }
-        keccak_xor_lane(s, pos_lane, uint2(1u, 0u));
+        keccak_xor_lane(&s, pos_lane, uint2(1u, 0u));
         s.a16 ^= uint2(0u, 0x80000000u);
-        keccak_f1600(s);
+        keccak_f1600(&s);
         if (p.skip_levels == 0u) {
             out_digests[gid * 4u + 0u] = deinterleave64(s.a0);
             out_digests[gid * 4u + 1u] = deinterleave64(s.a1);
@@ -517,7 +577,7 @@ kernel void keccak_merkle(constant KeccakMerkle &p [[buffer(0)]],
     if (p.skip_levels == 0u) {
         return;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(GROUP_MEMORY);
     for (uint step = 0u; step < p.skip_levels; step++) {
         uint active = tg_valid_leaves >> (step + 1u);
         uint2 d0, d1, d2, d3;
@@ -525,7 +585,7 @@ kernel void keccak_merkle(constant KeccakMerkle &p [[buffer(0)]],
             uint left_i = 2u * lid;
             uint right_i = left_i + 1u;
             KeccakState s;
-            keccak_zero(s);
+            keccak_zero(&s);
             s.a0 = p.node_key[0];
             s.a1 = p.node_key[1];
             s.a2 = p.node_key[2];
@@ -540,20 +600,20 @@ kernel void keccak_merkle(constant KeccakMerkle &p [[buffer(0)]],
             s.a11 = tg[right_i][3];
             s.a12 = uint2(1u, 0u);
             s.a16 = uint2(0u, 0x80000000u);
-            keccak_f1600(s);
+            keccak_f1600(&s);
             d0 = s.a0;
             d1 = s.a1;
             d2 = s.a2;
             d3 = s.a3;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(GROUP_MEMORY);
         if (lid < active) {
             tg[lid][0] = d0;
             tg[lid][1] = d1;
             tg[lid][2] = d2;
             tg[lid][3] = d3;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(GROUP_MEMORY);
     }
     if (lid < tg_valid_blocks) {
         uint out_base = (tg_block_base + lid) * 4u;
@@ -575,9 +635,11 @@ fn blake3_message(word: usize) -> String {
     }
 }
 
-fn blake3_pow() -> String {
+fn blake3_pow(dialect: Dialect) -> String {
     const { assert!(BLOCK_LEN == 64 && POW_INPUT_BYTES as usize <= BLOCK_LEN) };
-    let mut text = format!("{HEADER}{BLAKE3_G_MACROS}{BLAKE3_POW_HEAD}");
+    let entry = pow_entry(dialect, "blake3_pow", "Blake3Pow");
+    let mut text =
+        format!("{}{BLAKE3_G_MACROS}{BLAKE3_POW_PARAMS}{entry}{BLAKE3_POW_HEAD}", prelude(dialect));
     for word in 0..16 {
         writeln!(text, "        uint s{word} = p.init[{word}];").expect("a string grows");
     }
@@ -618,10 +680,10 @@ fn blake3_pow() -> String {
     text
 }
 
-fn blake3_merkle_single() -> String {
+fn blake3_merkle_single(dialect: Dialect) -> String {
     const { assert!(BLOCK_LEN == 64 && MERKLE_GROUP_THREADS == 256) };
-    let mut text = format!("{HEADER}{BLAKE3_G_MACROS}");
-    writeln!(text, "constant uint MERKLE_TG = {MERKLE_GROUP_THREADS}u;").expect("a string grows");
+    let mut text = format!("{}{BLAKE3_G_MACROS}", prelude(dialect));
+    writeln!(text, "#define MERKLE_TG {MERKLE_GROUP_THREADS}u").expect("a string grows");
     writeln!(text, "constant uint B3_CHUNK_START = {CHUNK_START}u;").expect("a string grows");
     writeln!(text, "constant uint B3_CHUNK_END = {CHUNK_END}u;").expect("a string grows");
     writeln!(text, "constant uint B3_ROOT = {ROOT}u;").expect("a string grows");
@@ -629,13 +691,16 @@ fn blake3_merkle_single() -> String {
     writeln!(
         text,
         "static inline void blake3_compress_reg(\
-         thread uint &s0, thread uint &s1, thread uint &s2, thread uint &s3, \
-         thread uint &s4, thread uint &s5, thread uint &s6, thread uint &s7, \
+         thread uint *h0, thread uint *h1, thread uint *h2, thread uint *h3, \
+         thread uint *h4, thread uint *h5, thread uint *h6, thread uint *h7, \
          uint m0, uint m1, uint m2, uint m3, uint m4, uint m5, uint m6, uint m7, \
          uint m8, uint m9, uint m10, uint m11, uint m12, uint m13, uint m14, uint m15, \
          uint block_len, uint flags) {{"
     )
     .expect("a string grows");
+    for i in 0..8 {
+        writeln!(text, "    uint s{i} = *h{i};").expect("a string grows");
+    }
     for (i, constant) in IV.iter().take(4).enumerate() {
         writeln!(text, "    uint s{} = {constant:#010x}u;", i + 8).expect("a string grows");
     }
@@ -647,18 +712,20 @@ fn blake3_merkle_single() -> String {
         }
     }
     for i in 0..8 {
-        writeln!(text, "    s{i} ^= s{};", i + 8).expect("a string grows");
+        writeln!(text, "    *h{i} = s{i} ^ s{};", i + 8).expect("a string grows");
     }
     writeln!(text, "}}").expect("a string grows");
+    text.push_str(BLAKE3_MERKLE_PARAMS);
+    text.push_str(&merkle_entry(dialect, "blake3_merkle_single", "Blake3Merkle", "uint"));
     text.push_str(BLAKE3_MERKLE_SINGLE_BODY);
     assert!(text.contains("blake3_merkle_single"));
     text
 }
 
-fn blake3_merkle() -> String {
+fn blake3_merkle(dialect: Dialect) -> String {
     const { assert!(BLOCK_LEN == 64 && MERKLE_GROUP_THREADS == 256) };
-    let mut text = format!("{HEADER}{BLAKE3_G_MACROS}");
-    writeln!(text, "constant uint MERKLE_TG = {MERKLE_GROUP_THREADS}u;").expect("a string grows");
+    let mut text = format!("{}{BLAKE3_G_MACROS}", prelude(dialect));
+    writeln!(text, "#define MERKLE_TG {MERKLE_GROUP_THREADS}u").expect("a string grows");
     writeln!(text, "constant uint B3_CHUNK_START = {CHUNK_START}u;").expect("a string grows");
     writeln!(text, "constant uint B3_CHUNK_END = {CHUNK_END}u;").expect("a string grows");
     writeln!(text, "constant uint B3_PARENT = {PARENT}u;").expect("a string grows");
@@ -688,6 +755,9 @@ fn blake3_merkle() -> String {
         writeln!(text, "    out[{i}] = s{i} ^ s{};", i + 8).expect("a string grows");
     }
     writeln!(text, "}}").expect("a string grows");
+    text.push_str(BLAKE3_MERKLE_PARAMS);
+    text.push_str(BLAKE3_MERKLE_HELPERS);
+    text.push_str(&merkle_entry(dialect, "blake3_merkle", "Blake3Merkle", "uint"));
     text.push_str(BLAKE3_MERKLE_BODY);
     assert!(text.contains("blake3_merkle"));
     text
@@ -801,12 +871,14 @@ fn keccak_final_lane0(text: &mut String) {
     assert!(text.ends_with("RC[23];\n"));
 }
 
-fn keccak_pow() -> String {
+fn keccak_pow(dialect: Dialect) -> String {
     const { assert!(LANES == 25 && ROUNDS == 24) };
     let cycle = keccak_pi_cycle();
-    let mut text = HEADER.to_string();
+    let mut text = prelude(dialect).to_string();
     keccak_rc_table(&mut text);
     text.push_str(INTERLEAVE_HELPERS);
+    text.push_str(KECCAK_POW_PARAMS);
+    text.push_str(&pow_entry(dialect, "keccak_pow", "KeccakPow"));
     text.push_str(KECCAK_POW_HEAD);
     for lane in 0..LANES {
         let value = match lane {
@@ -834,41 +906,44 @@ fn keccak_pow() -> String {
     text
 }
 
-fn keccak_merkle() -> String {
+fn keccak_merkle(dialect: Dialect) -> String {
     const { assert!(LANES == 25 && ROUNDS == 24 && MERKLE_GROUP_THREADS == 256) };
     let cycle = keccak_pi_cycle();
-    let mut text = HEADER.to_string();
-    writeln!(text, "constant uint MERKLE_TG = {MERKLE_GROUP_THREADS}u;").expect("a string grows");
+    let mut text = prelude(dialect).to_string();
+    writeln!(text, "#define MERKLE_TG {MERKLE_GROUP_THREADS}u").expect("a string grows");
     keccak_rc_table(&mut text);
     text.push_str(INTERLEAVE_HELPERS);
     text.push_str(DEINTERLEAVE_HELPERS);
-    writeln!(text, "struct KeccakState {{").expect("a string grows");
+    writeln!(text, "typedef struct {{").expect("a string grows");
     for lane in 0..LANES {
         writeln!(text, "    uint2 a{lane};").expect("a string grows");
     }
-    writeln!(text, "}};").expect("a string grows");
-    writeln!(text, "static inline void keccak_zero(thread KeccakState &s) {{").expect("a string grows");
+    writeln!(text, "}} KeccakState;").expect("a string grows");
+    writeln!(text, "static inline void keccak_zero(thread KeccakState *s) {{").expect("a string grows");
     for lane in 0..LANES {
-        writeln!(text, "    s.a{lane} = uint2(0u, 0u);").expect("a string grows");
+        writeln!(text, "    s->a{lane} = uint2(0u, 0u);").expect("a string grows");
     }
     writeln!(text, "}}").expect("a string grows");
-    writeln!(text, "static inline void keccak_xor_lane(thread KeccakState &s, uint lane, uint2 v) {{")
+    writeln!(text, "static inline void keccak_xor_lane(thread KeccakState *s, uint lane, uint2 v) {{")
         .expect("a string grows");
     writeln!(text, "    switch (lane) {{").expect("a string grows");
     for lane in 0..17 {
-        writeln!(text, "        case {lane}u: s.a{lane} ^= v; break;").expect("a string grows");
+        writeln!(text, "        case {lane}u: s->a{lane} ^= v; break;").expect("a string grows");
     }
     writeln!(text, "        default: break;\n    }}\n}}").expect("a string grows");
-    writeln!(text, "static inline void keccak_f1600(thread KeccakState &s) {{").expect("a string grows");
+    writeln!(text, "static inline void keccak_f1600(thread KeccakState *s) {{").expect("a string grows");
     writeln!(text, "    for (uint r = 0u; r < {ROUNDS}u; r++) {{").expect("a string grows");
-    keccak_round_inplace(&mut text, &cycle, "s.");
+    keccak_round_inplace(&mut text, &cycle, "s->");
     writeln!(text, "    }}\n}}").expect("a string grows");
+    text.push_str(KECCAK_MERKLE_PARAMS);
+    text.push_str(KECCAK_MERKLE_HELPERS);
+    text.push_str(&merkle_entry(dialect, "keccak_merkle", "KeccakMerkle", "ulong"));
     text.push_str(KECCAK_MERKLE_BODY);
     assert!(text.contains("keccak_merkle"));
     text
 }
 
-pub(super) fn function(kernel: Kernel) -> &'static str {
+pub fn function(kernel: Kernel) -> &'static str {
     match kernel {
         Kernel::PowBlake3 => "blake3_pow",
         Kernel::PowKeccak256 => "keccak_pow",
@@ -878,15 +953,15 @@ pub(super) fn function(kernel: Kernel) -> &'static str {
     }
 }
 
-pub(super) fn source(kernel: Kernel) -> String {
+pub fn source(kernel: Kernel, dialect: Dialect) -> String {
     let text = match kernel {
-        Kernel::PowBlake3 => blake3_pow(),
-        Kernel::PowKeccak256 => keccak_pow(),
-        Kernel::MerkleBlake3Single => blake3_merkle_single(),
-        Kernel::MerkleBlake3 => blake3_merkle(),
-        Kernel::MerkleKeccak256 => keccak_merkle(),
+        Kernel::PowBlake3 => blake3_pow(dialect),
+        Kernel::PowKeccak256 => keccak_pow(dialect),
+        Kernel::MerkleBlake3Single => blake3_merkle_single(dialect),
+        Kernel::MerkleBlake3 => blake3_merkle(dialect),
+        Kernel::MerkleKeccak256 => keccak_merkle(dialect),
     };
-    assert!(text.starts_with(HEADER));
+    assert!(text.starts_with(prelude(dialect)));
     assert!(text.contains(function(kernel)));
     text
 }

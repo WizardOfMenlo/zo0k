@@ -2,7 +2,7 @@ use crate::arch::{CacheProfile, Isa, kernels};
 use crate::backend::Cpu;
 use crate::error::{Error, Result};
 use crate::field::Field;
-use crate::gpu::{Gpu, MERKLE_GPU_BYTES_MIN, MERKLE_ROWS_MAX, MERKLE_SKIP_MAX};
+use crate::gpu::{Gpu, MERKLE_ROWS_MAX, MERKLE_SKIP_MAX};
 use crate::hash::{Digest, Domain, Hasher};
 use crate::parallel;
 use std::ptr;
@@ -315,7 +315,9 @@ fn try_from_rows_gpu<H: Hasher, F: Field>(
         || !gpu.supports_merkle()
         || rows.len() > MERKLE_ROWS_MAX
         || skip_levels > MERKLE_SKIP_MAX
-        || len.saturating_mul(leaf_len_bytes) < MERKLE_GPU_BYTES_MIN
+        || gpu
+            .merkle_bytes_min::<H>(cpu.isa(), parallel::threads())
+            .is_none_or(|min| len.saturating_mul(leaf_len_bytes) < min)
     {
         return None;
     }
