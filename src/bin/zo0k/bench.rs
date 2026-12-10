@@ -188,6 +188,14 @@ struct Repeats {
     argument_bytes: Vec<f64>,
 }
 
+fn copy_for_prover<F: RsField>(table: &[F]) -> Vec<F> {
+    assert!(!table.is_empty());
+    let mut copy: Vec<F> = zo0k::pages::vec_with_capacity(table.len());
+    copy.extend_from_slice(table);
+    assert_eq!(copy.len(), table.len());
+    copy
+}
+
 pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let variant = arguments.variant;
     let parameters = arguments.source.parameters(variant, F::SIZE)?;
@@ -215,7 +223,7 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let mut repeats = Repeats::default();
     let mut last = None;
     for _ in 0..arguments.repeats {
-        let table = table.clone();
+        let table = copy_for_prover(&table);
         let mut rng = arguments.prover_rng();
         let start = Instant::now();
         let (commitment, witness) = protocol.commit(table, &mut rng)?;

@@ -1,6 +1,7 @@
 use crate::arch::gf2;
 use crate::arch::{CacheProfile, Isa};
 use crate::field::{BinaryField, Field, Gf2_128, Gf2_256};
+use crate::pages;
 use crate::parallel;
 use std::any::TypeId;
 use std::mem::MaybeUninit;
@@ -1052,7 +1053,7 @@ fn prepare_novel_buffer<F: BinaryField>(
 ) -> (Vec<F>, Vec<F>) {
     assert!(count >= 2 && half >= 1 && half.is_power_of_two());
     assert!(half <= count && count <= 2 * half && alloc_len >= count);
-    let mut values: Vec<F> = Vec::with_capacity(alloc_len);
+    let mut values: Vec<F> = pages::vec_with_capacity(alloc_len);
     let spare = &mut values.spare_capacity_mut()[..alloc_len];
     let mut offset = 0;
     for part in parts {
@@ -1079,7 +1080,7 @@ fn prepare_novel_factored<F: BinaryField>(
 ) -> (Vec<F>, Vec<F>, usize) {
     assert!(count >= 2 && half >= 16 && half.is_power_of_two());
     assert!(half <= count && count <= 2 * half && alloc_len >= count);
-    let mut values: Vec<F> = Vec::with_capacity(alloc_len);
+    let mut values: Vec<F> = pages::vec_with_capacity(alloc_len);
     let spare = &mut values.spare_capacity_mut()[..alloc_len];
     let mut offset = 0;
     for part in parts {
@@ -1141,7 +1142,7 @@ pub(crate) fn encode_parts_with<F: BinaryField>(
         return vec![single; len];
     }
     if count == len && count.is_power_of_two() {
-        let mut values: Vec<F> = Vec::with_capacity(len);
+        let mut values: Vec<F> = pages::vec_with_capacity(len);
         let spare = &mut values.spare_capacity_mut()[..len];
         let mut offset = 0;
         for part in parts {

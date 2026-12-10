@@ -103,6 +103,20 @@ CUDA toolkit. Both systems run the same kernel text, and a GPU has to
 reproduce known answers of the CPU before its first search. On other systems
 `Gpu::detect` returns `None`.
 
+On Linux the prover asks for transparent huge pages for its codewords:
+`zo0k::pages::advise_huge` calls `madvise` with `MADV_HUGEPAGE` on the part of
+a buffer that is aligned to 2 MiB, for buffers of at least 8 MiB. Where the
+system setting is `madvise`, which most distributions ship, a codeword of 2 GiB
+then takes about a thousand page faults instead of half a million, and freeing
+it no longer holds up the stage that runs beside it. The call is a hint. It
+changes no byte of a commitment or a proof, it does nothing where the setting
+is `never` and on other systems, and a failure is ignored. The table given to
+`Protocol::commit` is the caller's allocation: allocate it with
+`zo0k::pages::vec_with_capacity`, as `zo0k bench` does, and it gets huge pages
+too. With glibc, `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` does the same for
+every large allocation of a process. `madvise` is declared by hand and comes
+from the C library that std links: the crate still has no dependencies.
+
 ## Experimental R1CS reduction
 
 The two commands below implement the binary-field specialization of the
@@ -349,7 +363,7 @@ work account for the remaining 24 bits.
 | Hash functions: the `Hasher` trait, BLAKE3, Keccak-256 | `hash`, `blake3`, `keccak` |
 | Instruction-set tiers, cache profiles, the CPU of a protocol | `arch`, `backend` |
 | Proof-of-work and Merkle kernels on the GPU (Metal, OpenCL on NVIDIA) | `gpu` |
-| Threads, JSON, operating-system entropy | `parallel`, `json`, `entropy` |
+| Threads, JSON, operating-system entropy, huge pages | `parallel`, `json`, `entropy`, `pages` |
 
 `lib.rs` composes the stages into `Protocol::commit`, `prove` and `verify`.
 Each of `sumcheck`, `code_switch` and `base_case` holds the prover and the

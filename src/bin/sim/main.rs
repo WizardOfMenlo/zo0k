@@ -14,6 +14,7 @@ mod guard;
 mod hashes;
 mod isa;
 mod json;
+mod pages;
 mod primitives;
 mod prng;
 mod protocol;
@@ -61,6 +62,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("reed_solomon_batch_pow2", algebra::batch_pow2_encodings),
         ("isa_tiers_and_cache_profiles_agree", isa::tiers_and_profiles),
         ("isa_tier_features_are_detected", features::tier_features_are_detected),
+        ("huge_pages_advised", pages::huge_pages_advised),
         ("zero_knowledge_rank_conditions", zk::zero_knowledge_fixed),
         ("parameters_recorded_layout", fixed::recorded_layout),
         ("parameters_invalid_rejected", fixed::invalid_parameters),

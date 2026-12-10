@@ -35,11 +35,17 @@ zero knowledge. The simulator exists to catch exactly that.
    primitive is missing, write it here, verify it against an independent
    reference (published vectors, a differential run against the reference
    implementation in a throwaway harness), and record known answers in
-   `src/bin/sim/vectors.rs`. The GPU backend is the one place that reaches
-   past std: it calls the operating system's own frameworks (Metal on macOS)
-   and the OpenCL library of the NVIDIA driver (Linux on x86-64) through
-   `dlopen`. That is still no crate and nothing linked at build time, and
-   nothing is loaded until a `Gpu` is asked for.
+   `src/bin/sim/vectors.rs`. Two places reach past std, without a crate and
+   with nothing more linked at build time. The GPU backend calls the operating
+   system's own frameworks (Metal on macOS) and the OpenCL library of the
+   NVIDIA driver (Linux on x86-64) through `dlopen`, and nothing is loaded
+   until a `Gpu` is asked for. `pages` declares `madvise` of the C library
+   that std links and asks Linux for huge pages for buffers of at least
+   `HUGE_ADVISE_BYTES_MIN` bytes: a hint that cannot change a proof byte. No
+   run of the protocol can see it, so `src/bin/sim/pages.rs` reads
+   `/proc/self/smaps` to require that the advice lands on the 2 MiB-aligned
+   interior of a buffer, and reads the sources to pin the allocations that
+   ask for it.
 5. **TigerStyle.**
    - Assert preconditions, postconditions and invariants, at least two per
      non-trivial function.
@@ -104,7 +110,7 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
   from the code under test.
 - **The sim uses pub internals.** These are arch, gpu, claim, code_switch,
   mask, witness, sumcheck, base_case, oracle, merkle, transcript, parallel,
-  blake3, keccak and json. If you rename one or narrow its visibility, update the sim.
+  pages, blake3, keccak and json. If you rename one or narrow its visibility, update the sim.
 - **Every ISA tier computes the same thing.** A build runs only the best tier
   the machine has, so a bug in any other tier is invisible to the protocol
   checks. `src/bin/sim/isa.rs` runs every kernel of `zo0k::arch::kernels` on
@@ -202,7 +208,7 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
 | ISA tiers, cache profiles, per-ISA kernels | `arch` |
 | The `Cpu` a protocol runs on | `backend` |
 | The `Gpu` a protocol may offload to (Metal, OpenCL on NVIDIA) | `gpu` |
-| Parallelism, JSON, entropy | `parallel`, `json`, `entropy` |
+| Parallelism, JSON, entropy, huge pages | `parallel`, `json`, `entropy`, `pages` |
 | Protocol composition | `lib.rs` |
 | CLI | `src/bin/zo0k/` |
 | Simulator | `src/bin/sim/` |
