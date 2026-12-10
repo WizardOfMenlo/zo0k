@@ -7,7 +7,7 @@ use zo0k::arch::CacheProfile;
 use zo0k::arch::Isa;
 use zo0k::json::{FromJson, Shape, ToJson, Unknown, Value, object};
 use zo0k::tuning::Analysis;
-use zo0k::{Commitment, Cpu, Gpu, Hasher, Parameters, Proof, Protocol, Rng, RsField, Variant};
+use zo0k::{Commitment, Cpu, Hasher, Parameters, Proof, Protocol, Rng, RsField, Variant};
 
 pub struct Bench {
     source: Source,
@@ -201,9 +201,9 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let parameters = arguments.source.parameters(variant, F::SIZE)?;
     let analysis = Analysis::new(&parameters, variant, F::SIZE)?;
     let cpu = arguments.cpu()?;
-    let gpu = crate::gpu(arguments.gpu)?;
-    let protocol =
-        crate::on_backend(Protocol::<F, H>::with_variant(parameters.clone(), variant)?, cpu, gpu.as_ref());
+    let gpu = crate::GpuStart::new::<H>(arguments.gpu)?;
+    let protocol = Protocol::<F, H>::with_variant(parameters.clone(), variant)?;
+    let protocol = crate::on_backend(protocol, cpu, gpu.device.as_ref());
     if arguments.repeats == 0 {
         return Err("--repeats must be positive".into());
     }
@@ -247,7 +247,7 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
             fs::write(directory.join("prover_seed.txt"), format!("{}\n", prover_seed_text(seed)))?;
         }
     }
-    let report = report(arguments, &protocol, gpu.as_ref(), &analysis, &repeats);
+    let report = report(arguments, &protocol, &gpu, &analysis, &repeats);
     println!("{}", report.sorted().to_string_pretty());
     Ok(())
 }
@@ -255,7 +255,7 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
 fn report<F: RsField, H: Hasher>(
     arguments: &Bench,
     protocol: &Protocol<F, H>,
-    gpu: Option<&Gpu>,
+    gpu: &crate::GpuStart,
     analysis: &Analysis,
     repeats: &Repeats,
 ) -> Value {
@@ -276,8 +276,10 @@ fn report<F: RsField, H: Hasher>(
         ("verifier_threads", verifier_threads.to_json()),
         ("isa", protocol.cpu().isa().name().to_json()),
         ("profile", protocol.cpu().profile().name.to_json()),
-        ("gpu", gpu.map_or("none", Gpu::name).to_json()),
-        ("gpu_dispatches", gpu.map_or(0, Gpu::dispatches).to_json()),
+        ("gpu", gpu.name().to_json()),
+        ("gpu_dispatches", gpu.proof_dispatches().to_json()),
+        ("gpu_detect_seconds", gpu.detect_seconds.to_json()),
+        ("gpu_warm_seconds", gpu.warm_seconds.to_json()),
         ("repeats", arguments.repeats.to_json()),
         ("commit_seconds", median(repeats.commit_seconds.clone()).to_json()),
         ("prove_seconds", median(repeats.prove_seconds.clone()).to_json()),

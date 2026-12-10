@@ -8,6 +8,7 @@ use args::{Command, Invocation, Matches};
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 use zo0k::arch::Isa;
 use zo0k::json::ToJson;
 use zo0k::tuning::{Analysis, optimize_queries};
@@ -177,6 +178,47 @@ fn gpu(wanted: bool) -> Result<Option<Gpu>> {
     let gpu = Gpu::detect().ok_or("--gpu needs a GPU that zo0k supports, and this machine has none")?;
     assert!(gpu.dispatches() == 0);
     Ok(Some(gpu))
+}
+
+struct GpuStart {
+    device: Option<Gpu>,
+    detect_seconds: f64,
+    warm_seconds: f64,
+    warm_dispatches: u64,
+}
+
+impl GpuStart {
+    fn new<H: Hasher>(wanted: bool) -> Result<Self> {
+        let start = Instant::now();
+        let Some(device) = gpu(wanted)? else {
+            assert!(!wanted);
+            return Ok(Self { device: None, detect_seconds: 0.0, warm_seconds: 0.0, warm_dispatches: 0 });
+        };
+        let detect_seconds = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        if let Err(error) = device.warm::<H>() {
+            eprintln!("warning: the gpu does no proof of work for {}: {error}", H::NAME);
+        }
+        let warm_seconds = start.elapsed().as_secs_f64();
+        let warm_dispatches = device.dispatches();
+        assert!(detect_seconds.is_finite() && detect_seconds >= 0.0);
+        assert!(warm_seconds.is_finite() && warm_seconds >= 0.0);
+        Ok(Self { device: Some(device), detect_seconds, warm_seconds, warm_dispatches })
+    }
+
+    fn name(&self) -> &str {
+        self.device.as_ref().map_or("none", Gpu::name)
+    }
+
+    fn proof_dispatches(&self) -> u64 {
+        let Some(device) = &self.device else {
+            assert!(self.warm_dispatches == 0);
+            return 0;
+        };
+        let dispatches = device.dispatches();
+        assert!(dispatches >= self.warm_dispatches);
+        dispatches - self.warm_dispatches
+    }
 }
 
 fn on_backend<F: zo0k::RsField, H: Hasher>(

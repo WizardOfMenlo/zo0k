@@ -394,22 +394,75 @@ pub fn threads_warning() -> Result<(), String> {
     Ok(())
 }
 
+const GPU_START_SECONDS_MAX: f64 = 60.0;
+const PARAMS_WITHOUT_POW: &str = "{\"num_variables\":8,\"stages\":[{\"folding\":4,\"domain_size\":2048,\"queries\":11},\
+     {\"folding\":3,\"domain_size\":2048,\"queries\":10}],\"security_bits\":30,\"pow_bits\":0,\"johnson_slack\":0.02}";
+const R1CS_PARAMS_WITHOUT_POW: &str = "{\"num_variables\":5,\"stages\":[{\"folding\":2,\"domain_size\":1024,\
+     \"queries\":100}],\"security_bits\":24,\"pow_bits\":0,\"johnson_slack\":0.0002}";
+
+fn gpu_start(report: &Json, run: &str, on_gpu: bool) -> Result<(), String> {
+    let detect_seconds = report.number(&["gpu_detect_seconds"])?;
+    let warm_seconds = report.number(&["gpu_warm_seconds"])?;
+    if !on_gpu {
+        return ensure(detect_seconds == 0.0 && warm_seconds == 0.0, || {
+            format!(
+                "{run} without --gpu reports {detect_seconds} s to detect a gpu and {warm_seconds} s to warm it"
+            )
+        });
+    }
+    let detected = detect_seconds > 0.0 && detect_seconds < GPU_START_SECONDS_MAX;
+    let warmed = (0.0..GPU_START_SECONDS_MAX).contains(&warm_seconds);
+    ensure(detected && warmed, || {
+        format!("{run} --gpu reports {detect_seconds} s to detect the gpu and {warm_seconds} s to warm it")
+    })
+}
+
+fn gpu_dispatches_are_of_proofs(r1cs: &[&str]) -> Result<(), String> {
+    let scratch = Scratch::new("gpu-start");
+    fs::create_dir(&scratch.0).map_err(|e| e.to_string())?;
+    let (params, r1cs_params) = (scratch.0.join("params.json"), scratch.0.join("r1cs-params.json"));
+    fs::write(&params, PARAMS_WITHOUT_POW).map_err(|e| e.to_string())?;
+    fs::write(&r1cs_params, R1CS_PARAMS_WITHOUT_POW).map_err(|e| e.to_string())?;
+    let params = params.to_str().ok_or("non-UTF-8 params path")?;
+    let r1cs_params = r1cs_params.to_str().ok_or("non-UTF-8 params path")?;
+    let bench = ["bench", "--params", params, "--repeats", "2", "--gpu"];
+    let r1cs_bench = [r1cs, &["--params", r1cs_params, "--repeats", "2", "--gpu"]].concat();
+    for (run, arguments) in [("bench", &bench[..]), ("r1cs-bench", &r1cs_bench[..])] {
+        let report = document(&succeeds(arguments)?)?;
+        gpu_start(&report, run, true)?;
+        let dispatches = report.number(&["gpu_dispatches"])?;
+        ensure(dispatches == 0.0, || {
+            format!("{run} --gpu reports {dispatches} gpu dispatches for proofs that have no work for a gpu")
+        })?;
+    }
+    let seeded = ["bench", "--paper", "sublinear-16", "--seed", "0x4", "--gpu", "--repeats"];
+    let once = document(&succeeds(&[&seeded[..], &["1"]].concat())?)?.number(&["gpu_dispatches"])?;
+    let twice = document(&succeeds(&[&seeded[..], &["2"]].concat())?)?.number(&["gpu_dispatches"])?;
+    ensure(once > 0.0 && twice == 2.0 * once, || {
+        format!(
+            "bench --gpu reports {once} gpu dispatches for one proof and {twice} for the same proof twice"
+        )
+    })
+}
+
 pub fn gpu_flag() -> Result<(), String> {
     let base = ["bench", "--paper", "sublinear-16", "--repeats", "1"];
     let plain = document(&succeeds(&base)?)?;
     ensure(plain.text(&["gpu"])? == "none", || "bench without --gpu names a gpu".into())?;
     ensure(plain.number(&["gpu_dispatches"])? == 0.0, || "bench without --gpu uses a gpu".into())?;
+    gpu_start(&plain, "bench", false)?;
     fails(&["analyze", "--paper", "sublinear-16", "--gpu"])?;
     fails(&["--gpu", "bench", "--paper", "sublinear-16"])?;
     let data = Path::new(ROOT).join("examples/r1cs");
     let (instance, witness) = (data.join("instance.json"), data.join("witness.json"));
     let instance = instance.to_str().ok_or("non-UTF-8 instance path")?;
     let witness = witness.to_str().ok_or("non-UTF-8 witness path")?;
-    let r1cs =
-        ["r1cs-bench", "--instance", instance, "--witness", witness, "--security", "24", "--repeats", "1"];
-    ensure(document(&succeeds(&r1cs)?)?.text(&["gpu"])? == "none", || {
-        "r1cs-bench without --gpu names a gpu".into()
-    })?;
+    let r1cs_base = ["r1cs-bench", "--instance", instance, "--witness", witness];
+    let r1cs = [&r1cs_base[..], &["--security", "24", "--repeats", "1"]].concat();
+    let plain = document(&succeeds(&r1cs)?)?;
+    ensure(plain.text(&["gpu"])? == "none", || "r1cs-bench without --gpu names a gpu".into())?;
+    ensure(plain.number(&["gpu_dispatches"])? == 0.0, || "r1cs-bench without --gpu uses a gpu".into())?;
+    gpu_start(&plain, "r1cs-bench", false)?;
     let (bench_on_gpu, r1cs_on_gpu) = ([&base[..], &["--gpu"]].concat(), [&r1cs[..], &["--gpu"]].concat());
     let Some(gpu) = crate::gpu::device() else {
         fails(&bench_on_gpu)?;
@@ -419,8 +472,11 @@ pub fn gpu_flag() -> Result<(), String> {
     let report = document(&succeeds(&bench_on_gpu)?)?;
     ensure(report.text(&["gpu"])? == gpu.name(), || "bench --gpu names another gpu".into())?;
     ensure(report.number(&["gpu_dispatches"])? > 0.0, || "bench --gpu does not use the gpu".into())?;
+    gpu_start(&report, "bench", true)?;
     let report = document(&succeeds(&r1cs_on_gpu)?)?;
-    ensure(report.text(&["gpu"])? == gpu.name(), || "r1cs-bench --gpu names another gpu".into())
+    ensure(report.text(&["gpu"])? == gpu.name(), || "r1cs-bench --gpu names another gpu".into())?;
+    gpu_start(&report, "r1cs-bench", true)?;
+    gpu_dispatches_are_of_proofs(&r1cs_base)
 }
 
 pub fn gpu_hidden_device() -> Result<(), String> {
