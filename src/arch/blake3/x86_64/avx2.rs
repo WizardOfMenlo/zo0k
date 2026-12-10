@@ -52,6 +52,11 @@ unsafe fn counter_lanes(first: u32) -> V {
 }
 
 #[inline(always)]
+unsafe fn load_words(words: &[u32; WAYS]) -> V {
+    unsafe { _mm256_loadu_si256(words.as_ptr().cast()) }
+}
+
+#[inline(always)]
 unsafe fn quarter_rows(a: V, b: V, c: V, d: V) -> [V; 4] {
     unsafe {
         let (ab_low, ab_high) = (_mm256_unpacklo_epi32(a, b), _mm256_unpackhi_epi32(a, b));

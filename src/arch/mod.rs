@@ -262,7 +262,7 @@ impl CacheProfile {
         claim_tile_bytes: 8192,
         sumcheck_fused_tile_bytes: 8192,
         fold_rows_tile_bytes: 8192,
-        merkle_leaf_tile_bytes_max: 16384,
+        merkle_leaf_tile_bytes_max: 131072,
     };
 
     pub const PRESETS: [Self; 3] = [Self::APPLE_SILICON, Self::ARM64_GENERIC, Self::X86_64];

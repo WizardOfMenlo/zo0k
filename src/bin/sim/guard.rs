@@ -15,6 +15,8 @@ const REGIONS: usize = 69;
 const ROWS_COUNTS: [usize; 8] = [1, 2, 3, 6, 16, 33, 64, 67];
 const BATCH_INPUT_LENS_BYTES: [usize; 14] = [0, 1, 8, 40, 64, 65, 72, 104, 105, 137, 240, 241, 1025, 1032];
 const LONG_INPUT_LENS_BYTES: [usize; 10] = [63, 64, 65, 136, 137, 1023, 1025, 4097, 8193, 17409];
+const WIDE_BATCH_INPUT_LENS_BYTES: [usize; 7] = [2048, 2056, 4096, 4104, 5121, 8192, 8193];
+const WIDE_BATCH_COUNT_MIN: usize = 4;
 const POSITIONS: usize = 1 << 20;
 const QUERIES_MAX: usize = 3;
 const POW_BITS_SOME: u32 = 3;
@@ -368,6 +370,21 @@ fn long_inputs<H: Hasher>(run: &mut Run, isa: Isa) {
     }
 }
 
+fn wide_batches<H: Hasher>(run: &mut Run, isa: Isa) {
+    let Run { regions, side, calls, .. } = run;
+    let [a, b, ..] = regions;
+    for input_len in WIDE_BATCH_INPUT_LENS_BYTES {
+        let count = REGION_BYTES / input_len;
+        assert!(input_len > LEN_MAX && count >= WIDE_BATCH_COUNT_MIN);
+        let with = format!("with {} {side} on {isa}", H::NAME);
+        announce(calls, format_args!("hash_equal_len_batch of {count} inputs of {input_len} bytes {with}"));
+        let (inputs, out) = (a.slice::<u8>(count * input_len), b.slice::<Digest>(count));
+        kernels::hash_equal_len_batch::<H>(isa, Domain::MerkleLeaf, inputs, input_len, out);
+        black_box(&*out);
+        assert!(inputs.len() <= REGION_BYTES && out.len() == count);
+    }
+}
+
 fn field_kernels(run: &mut Run, isa: Isa, len: usize) {
     let calls_before = run.calls;
     reductions::<Gf2_128>(run, isa, len);
@@ -404,6 +421,8 @@ fn on_tier(run: &mut Run, isa: Isa) {
     }
     long_inputs::<Blake3>(run, isa);
     long_inputs::<Keccak256>(run, isa);
+    wide_batches::<Blake3>(run, isa);
+    wide_batches::<Keccak256>(run, isa);
     assert!(run.calls > LEN_MAX);
 }
 

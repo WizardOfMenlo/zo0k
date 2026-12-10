@@ -3,6 +3,7 @@ mod avx512;
 mod sse41;
 
 use super::portable::{self, CHUNK_LEN};
+use super::wide::HASH_BATCH_CHUNKS_MAX;
 use crate::arch::Isa;
 use crate::hash::Digest;
 
@@ -66,13 +67,33 @@ pub(crate) fn hash_batch(
 ) -> usize {
     assert!(isa.is_supported());
     assert!(inputs.len() == input_len * out.len());
-    if input_len == 0 || input_len > CHUNK_LEN {
+    if input_len == 0 || input_len > HASH_BATCH_CHUNKS_MAX * CHUNK_LEN {
         return 0;
     }
     let mut done = 0;
     for &width in widths(isa) {
         let rest = &inputs[done * input_len..];
         done += dispatch_width!(width, hash_batch, key, rest, input_len, &mut out[done..]);
+    }
+    assert!(done <= out.len());
+    done
+}
+
+pub(crate) fn compress_chunks(
+    isa: Isa,
+    key: &[u32; 8],
+    chunks: &[u8],
+    start_counter: u64,
+    flags: u32,
+    out: &mut [[u32; 8]],
+) -> usize {
+    assert!(isa.is_supported());
+    assert!(chunks.len() == out.len() * CHUNK_LEN);
+    let mut done = 0;
+    for &width in widths(isa) {
+        let rest = &chunks[done * CHUNK_LEN..];
+        let counter = start_counter.wrapping_add(done as u64);
+        done += dispatch_width!(width, compress_chunks, key, rest, counter, flags, &mut out[done..]);
     }
     assert!(done <= out.len());
     done
@@ -91,7 +112,7 @@ fn find_pow_nonce_in_span(
     let mut done = 0;
     for &width in widths(isa) {
         let groups = (count - done) / width.ways();
-        let first = start + done as u64;
+        let first = start.wrapping_add(done as u64);
         if let Some(nonce) = dispatch_width!(width, find_pow_nonce, key, seed, bits, first, groups) {
             return Some(nonce);
         }

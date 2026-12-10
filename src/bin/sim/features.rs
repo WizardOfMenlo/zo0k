@@ -15,6 +15,10 @@ const BLAKE3_WIDE: &str = "blake3/wide.rs";
 const WIDTHS: &str = "const fn widths(isa: Isa) -> &'static [Width] {";
 const WIDTH_DISPATCH: &str = "macro_rules! dispatch_width {";
 const WIDTH: &str = "Width::";
+const BLAKE3_MOD: &str = "blake3/mod.rs";
+const WIDTH_MODULES_DIR: &str = "blake3/x86_64/";
+const WIDTH_MODULE_WAYS: &str = "::WAYS";
+const WIDTH_MODULE_KERNEL: &str = "::$fn_name";
 const KECCAK_DISPATCH: &str = "keccak/x86_64.rs";
 const KECCAK_WIDE: &str = "keccak/wide.rs";
 const KECCAK_INSTANCES: [(&str, &str); 2] = [("runs_eight_ways", "avx512"), ("runs_four_ways", "avx2")];
@@ -831,6 +835,91 @@ fn keccak_dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> R
     Ok(())
 }
 
+fn word_starts(text: &str, word: &str) -> Vec<usize> {
+    assert!(!word.is_empty() && word.chars().all(is_word));
+    let starts: Vec<usize> = text
+        .match_indices(word)
+        .map(|(at, _)| at)
+        .filter(|&at| !text[..at].ends_with(is_word) && !text[at + word.len()..].starts_with(is_word))
+        .collect();
+    assert!(starts.len() <= text.matches(word).count());
+    starts
+}
+
+fn stray_width_uses(text: &str, module: &str) -> Result<Vec<usize>, String> {
+    let dispatch_start = text.find(WIDTH_DISPATCH).ok_or("the scan lost dispatch_width!")?;
+    let dispatch_len =
+        text[dispatch_start..].find("\n}\n").ok_or("the scan lost the end of dispatch_width!")?;
+    let dispatch = dispatch_start..dispatch_start + dispatch_len;
+    let mut stray_lines = Vec::new();
+    for at in word_starts(text, module) {
+        let (before, after) = (text[..at].trim_end(), &text[at + module.len()..]);
+        let declared =
+            after.starts_with(';') && before.strip_suffix("mod").is_some_and(|head| !head.ends_with(is_word));
+        let ways = after.strip_prefix(WIDTH_MODULE_WAYS).is_some_and(|rest| !rest.starts_with(is_word));
+        let dispatched = dispatch.contains(&at) && after.starts_with(WIDTH_MODULE_KERNEL);
+        if !(declared || ways || dispatched) {
+            stray_lines.push(text[..at].matches('\n').count() + 1);
+        }
+    }
+    assert!(stray_lines.len() <= text.matches(module).count());
+    assert!(stray_lines.is_sorted());
+    Ok(stray_lines)
+}
+
+fn width_scan_reads_examples() -> Result<(), String> {
+    let dispatch = " ($w:expr, $fn_name:ident) => { match $w { Width::A => unsafe { a::$fn_name() }, \
+                    Width::B => unsafe { b::$fn_name() } } };";
+    let kept =
+        format!("mod a;\nmod b;\nconst N: usize = a::WAYS + b::WAYS;\n{WIDTH_DISPATCH}{dispatch}\n}}\n");
+    let strays = |tail: &str, module: &str| stray_width_uses(&format!("{kept}{tail}"), module);
+    ensure(strays("", "a") == Ok(vec![]) && strays("fn ab() {}\n", "b") == Ok(vec![]), || {
+        "the scan rejects a width module that is only dispatched".into()
+    })?;
+    let direct = "fn f() { unsafe { a::hash_parents() } }\n";
+    ensure(strays(direct, "a") == Ok(vec![6]) && strays(direct, "b") == Ok(vec![]), || {
+        "the scan misses a kernel of a width module that is called beside dispatch_width!".into()
+    })?;
+    let hidden =
+        ["use b as c;\n", "use b::*;\n", "fn f() { b::$fn_name() }\n", "const M: usize = b::WAYS_MAX;\n"];
+    ensure(hidden.iter().all(|tail| strays(tail, "b") == Ok(vec![6])), || {
+        "the scan misses a width module that is renamed, imported or named outside dispatch_width!".into()
+    })?;
+    ensure(stray_width_uses("mod a;\n", "a").is_err(), || {
+        "the scan reads a file without dispatch_width!".into()
+    })
+}
+
+fn blake3_widths_stay_behind_dispatch(sources: &[Source]) -> Result<(), String> {
+    width_scan_reads_examples()?;
+    let modules: Vec<&str> = sources
+        .iter()
+        .filter_map(|(name, _)| name.strip_prefix(WIDTH_MODULES_DIR)?.strip_suffix(".rs"))
+        .collect();
+    ensure(!modules.is_empty(), || format!("the width modules of {WIDTH_MODULES_DIR} moved"))?;
+    assert!(modules.iter().all(|module| !module.is_empty()));
+    let dispatch = source(sources, BLAKE3_DISPATCH)?;
+    for module in &modules {
+        ensure(module.chars().all(is_word), || format!("{WIDTH_MODULES_DIR}{module}.rs is no width module"))?;
+        let stray_lines = stray_width_uses(dispatch, module)?;
+        ensure(stray_lines.is_empty(), || {
+            format!(
+                "{BLAKE3_DISPATCH} names the width module {module} beside dispatch_width! and {module}{WIDTH_MODULE_WAYS} \
+                 on lines {stray_lines:?}: no tier is checked for the features of that use"
+            )
+        })?;
+        for file_name in [BLAKE3_MOD, BLAKE3_WIDE] {
+            let named = word_starts(source(sources, file_name)?, module).len();
+            ensure(named == 0, || {
+                format!(
+                    "{file_name} names the width module {module}: only {BLAKE3_DISPATCH} dispatches to it"
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn hash_lanes_match(isa: Isa, features: &[&str]) -> Result<(), String> {
     let wanted = if features.contains(&WIDE_HASH_FEATURE) { WIDE_HASH_LANES } else { NARROW_HASH_LANES };
     assert!(wanted.is_power_of_two() && wanted <= Isa::HASH_LANES_MAX);
@@ -865,6 +954,7 @@ pub fn tier_features_are_detected() -> Result<(), String> {
     keccak_scans_read_examples()?;
     table_is_nested()?;
     let sources = arch_sources()?;
+    blake3_widths_stay_behind_dispatch(&sources)?;
     for (isa, features) in TIER_FEATURES {
         detection_matches(isa, features, &sources)?;
         dispatch_matches(isa, features, &sources)?;

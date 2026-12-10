@@ -24,6 +24,23 @@ pub fn supports_multi_chunk(isa: Isa) -> bool {
     {
         matches!(isa, Isa::Neon | Isa::NeonAes | Isa::NeonAesSha3)
     }
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!(isa, Isa::SsePclmul | Isa::Avx2Pclmul | Isa::Avx2Vpclmul | Isa::Avx512Vpclmul)
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_endian = "little"), target_arch = "x86_64")))]
+    {
+        let _ = isa;
+        false
+    }
+}
+
+#[inline(always)]
+pub fn supports_xof_blocks(isa: Isa) -> bool {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        matches!(isa, Isa::Neon | Isa::NeonAes | Isa::NeonAesSha3)
+    }
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         let _ = isa;
@@ -46,6 +63,12 @@ pub fn compress_8_chunks(
         unsafe { aarch64::compress_8_chunks(key, chunks, start_counter, flags, out) };
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if isa != Isa::Portable {
+        let done = x86_64::compress_chunks(isa, key, chunks, start_counter, flags, out);
+        assert!(done == out.len());
+        return;
+    }
     portable::compress_8_chunks(key, chunks, start_counter, flags, out);
 }
 
@@ -62,6 +85,12 @@ pub fn compress_4_chunks(
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if matches!(isa, Isa::Neon | Isa::NeonAes | Isa::NeonAesSha3) {
         unsafe { aarch64::compress_4_chunks(key, chunks, start_counter, flags, out) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if isa != Isa::Portable {
+        let done = x86_64::compress_chunks(isa, key, chunks, start_counter, flags, out);
+        assert!(done == out.len());
         return;
     }
     portable::compress_4_chunks(key, chunks, start_counter, flags, out);

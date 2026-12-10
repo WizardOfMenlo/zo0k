@@ -326,7 +326,7 @@ impl OutputReader {
         assert!(self.buffer_position == self.buffer_len);
         assert!(self.block_counter < u64::MAX);
         let isa = Isa::detect();
-        if kernel::supports_multi_chunk(isa) && self.block_counter <= u64::MAX - 8 {
+        if kernel::supports_xof_blocks(isa) && self.block_counter <= u64::MAX - 8 {
             kernel::root_blocks_8x(
                 isa,
                 &self.output.input_chaining_value,
