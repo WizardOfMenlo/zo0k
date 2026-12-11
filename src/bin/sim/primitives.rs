@@ -11,6 +11,8 @@ use zo0k::{Blake3, Cpu, Digest, Error, Field, Gf2_128, Gf2_256, Hasher, Keccak25
 
 pub const DOMAINS: [Domain; 5] =
     [Domain::MerkleLeaf, Domain::MerkleNode, Domain::Transcript, Domain::Challenge, Domain::ProofOfWork];
+const LEAF_TILE_ROWS_MAX: usize = (1 << 12) + 1;
+const LEAF_TILE_FOLDING_MAX: usize = 20;
 
 pub fn hashing<H: Hasher>(prng: &mut Prng) -> Result<(), String> {
     let len = prng.range(0, 700);
@@ -675,6 +677,39 @@ pub fn leaf_tile_presets(prng: &mut Prng) -> Result<(), String> {
         let leaf_len_bytes = prng.range(8, cap);
         leaf_tile_fits(&profile, leaf_len_bytes).map_err(|e| format!("{}: {e}", profile.name))?;
     }
+    Ok(())
+}
+
+fn leaf_tile_visits(rows_count: usize, seen: &mut Vec<bool>) -> Result<(), String> {
+    assert!(rows_count >= 1);
+    seen.clear();
+    seen.resize(rows_count, false);
+    let mut before = [0usize; 2];
+    for visit in 0..rows_count {
+        let row = merkle::leaf_tile_row(rows_count, visit);
+        ensure(row < rows_count && !seen[row], || {
+            format!("visit {visit} of a tile of {rows_count} rows reads row {row} again or out of range")
+        })?;
+        seen[row] = true;
+        ensure(visit < 2 || row + before[0] != 2 * before[1], || {
+            format!("the three visits up to {visit} of a tile of {rows_count} rows are one stride apart")
+        })?;
+        before = [before[1], row];
+    }
+    assert!(seen.len() == rows_count && seen.iter().all(|&read| read));
+    Ok(())
+}
+
+pub fn leaf_tile_rows() -> Result<(), String> {
+    let mut seen = Vec::with_capacity((1 << LEAF_TILE_FOLDING_MAX) + 1);
+    for rows_count in 1..=LEAF_TILE_ROWS_MAX {
+        leaf_tile_visits(rows_count, &mut seen)?;
+    }
+    for folding in LEAF_TILE_ROWS_MAX.ilog2() as usize + 1..=LEAF_TILE_FOLDING_MAX {
+        leaf_tile_visits(1 << folding, &mut seen)?;
+        leaf_tile_visits((1 << folding) + 1, &mut seen)?;
+    }
+    assert!(seen.len() == (1 << LEAF_TILE_FOLDING_MAX) + 1);
     Ok(())
 }
 

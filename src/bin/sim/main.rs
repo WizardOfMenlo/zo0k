@@ -64,6 +64,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("transcript_malformed_proofs", primitives::malformed_transcripts),
         ("transcript_uniform_positions", primitives::uniform_positions),
         ("merkle_every_shape_and_subset", primitives::fixed_openings),
+        ("merkle_leaf_tile_reads_every_row_once", primitives::leaf_tile_rows),
         ("oracle_wide_openings", primitives::wide_oracle),
         ("polynomial_large_tables", algebra::large_polynomials),
         ("reed_solomon_cantor_basis", algebra::cantor_basis),

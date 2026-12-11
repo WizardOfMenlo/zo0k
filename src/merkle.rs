@@ -54,6 +54,14 @@ pub fn leaf_digest<H: Hasher, F: Field>(position: usize, column: impl IntoIterat
     hasher.finalize()
 }
 
+#[inline(always)]
+pub fn leaf_tile_row(rows_count: usize, visit: usize) -> usize {
+    assert!(visit < rows_count);
+    let row = if visit.is_multiple_of(2) { visit / 2 } else { rows_count - 1 - visit / 2 };
+    assert!(row < rows_count);
+    row
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hash_rows_scratch_with<F: Field>(
     rows: &[Vec<F>],
@@ -81,7 +89,9 @@ pub(crate) fn hash_rows_scratch_with<F: Field>(
             let off = lane * leaf_len_bytes;
             scratch[off..off + 8].copy_from_slice(&((base + lane) as u64).to_le_bytes());
         }
-        for (row_index, row) in rows.iter().enumerate() {
+        for visit in 0..rows.len() {
+            let row_index = leaf_tile_row(rows.len(), visit);
+            let row = &rows[row_index];
             let col_off = 8 + row_index * F::BYTES;
             let slice = &row[base..base + batch];
             for (lane, &element) in slice.iter().enumerate() {
