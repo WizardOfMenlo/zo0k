@@ -199,6 +199,12 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
   node 24.4 or newer on `PATH` or named in `ZO0K_NODE`. `./check.sh` runs the
   same steps where the wasm targets and node are installed, and its last line
   names the steps it skipped.
+  Each of the three `sim.wasm` runs takes the one-offs, the corpus and 200
+  fresh seeds (`WASM_FRESH_SEEDS`, and `OVERFLOW_FRESH_SEEDS` for the build
+  with overflow checks), and the driver fails a run whose verdict names
+  another count. On an M4 Max a run takes about 34 s in node and the three
+  run side by side: `./check.sh wasm` takes about 4 minutes from an empty
+  `target` directory and about 35 s with the builds in place.
 - **The wasm kernels use no pointers.** Linear memory has no guard pages, so
   the guard-page check cannot run there. A check that cannot run on wasm is
   named `cli_*` or calls `report::skip`, and a new skip name goes into the

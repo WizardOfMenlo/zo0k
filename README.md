@@ -345,6 +345,194 @@ As for the rows of the paper's tables, the bound on the soundness error of the
 interactive protocol is about `2^-76` for these schedules, and the proofs of
 work account for the remaining 24 bits.
 
+## WebAssembly
+
+zo0k builds for WASI. The command line and the simulator run in node, on one
+thread or on up to 64, and the single-thread build also runs in wasmtime. A
+proof made there is byte for byte the proof that the native prover makes from
+the same seed: the gate compares 24 proofs and statements with the native
+ones.
+
+```sh
+rustup target add wasm32-wasip1 wasm32-wasip1-threads wasm32-unknown-unknown
+cargo build --release --bins --target wasm32-wasip1
+cargo build --release --bins --target wasm32-wasip1-threads
+node wasm/run.mjs target/wasm32-wasip1/release/zo0k.wasm bench --num-variables 18
+node wasm/run.mjs target/wasm32-wasip1-threads/release/zo0k.wasm --threads 8 bench --num-variables 18
+mkdir out
+node wasm/run.mjs --dir out::/out target/wasm32-wasip1/release/zo0k.wasm bench --num-variables 18 --out /out/proof
+wasmtime run --dir out::/out target/wasm32-wasip1/release/zo0k.wasm verify /out/proof
+target/release/zo0k verify out/proof                   # the native verifier reads the same files
+./check.sh wasm                                        # the WebAssembly gate
+```
+
+| Target | Built | Threads | In the gate |
+|---|---|---|---|
+| `wasm32-wasip1` | `zo0k.wasm`, `sim.wasm` | 1 | run in node |
+| `wasm32-wasip1-threads` | the same, on a shared memory | 1 to 64 | run in node, on real threads |
+| `wasm32-unknown-unknown` | the library | 1 | type-checked, not run |
+
+`wasm/run.mjs` is a WASI host for node 24.4 or newer that uses only what node
+ships. `--dir HOST::GUEST` gives the module a directory of the host under the
+name `GUEST`, `--env NAME=VALUE` gives it a variable, and for the threads
+build the script starts one `Worker` for each thread that the module asks
+for. wasmtime runs the single-thread build as it is. wasmtime 51 no longer
+supports WASI threads, so the threads build was run in node only. On
+`wasm32-unknown-unknown` there is no source of entropy: `Rng::from_entropy`
+panics there, and the caller makes the prover's randomness with
+`Rng::from_seed` from 32 random bytes of its host.
+
+The flags of these builds are in `.cargo/config.toml`, so a build in this
+repository needs none on the command line. A `RUSTFLAGS` variable replaces
+them and has to be unset, as `./check.sh` does, and a crate that depends on
+this one has to pass them itself:
+
+- `-C target-feature=+simd128` on wasm32. The modules need an engine with
+  128-bit SIMD. A build with `RUSTFLAGS="-C target-feature=-simd128"` has the
+  `portable` tier only; the gate type-checks it and does not run it.
+- `-C no-vectorize-slp` on wasm32. A release `zo0k.wasm` then has no
+  `i64x2.mul` instruction, and 24 without the flag. In node on the M4 Max
+  and on the EPYC 9965 the two builds take the same time for `2^18` entries of
+  `GF(2^256)`, within 0.3%, on both tiers.
+- `-C link-arg=-zstack-size=8388608` on WASI: a main stack of 8 MiB. Every
+  worker thread has a stack of 8 MiB of its own inside the linear memory.
+- `-C link-arg=--max-memory=4294967296` on `wasm32-wasip1-threads`: a shared
+  memory states its maximum, and this one is the 4 GiB of wasm32.
+
+Built with rustc 1.100.0, the release `zo0k.wasm` for `wasm32-wasip1` is
+2.53 MB, and 0.70 MB after `gzip -9`.
+
+WebAssembly has no carry-less multiplication, and two tiers run there:
+
+- `portable` multiplies field elements with integer multiplications, in
+  constant time and without tables, and hashes with scalar code.
+- `wasm32-simd128`, the default, multiplies with the extended multiplications
+  of 128-bit SIMD, hashes four BLAKE3 inputs at a time (Merkle nodes, leaves
+  of at most 1024 bytes, proofs of work) and three Keccak-256 states at a time
+  (two in SIMD registers and one in scalar code).
+
+`--isa portable`, or `Protocol::with_cpu`, selects the first: it is the
+fallback for an engine or a CPU on which the SIMD tier loses. It lost on none
+of the four CPUs below.
+
+### Times on one thread
+
+Tables of `2^18` entries with the standard parameters, on one thread:
+`bench --num-variables 18 --seed S`, commit / prove. Each number is the median
+of five processes, and a process reports the median of five proofs. The seed
+is fixed because the proving time over `GF(2^128)` depends on the proofs of
+work: `S` is 5 with BLAKE3 and 32 with Keccak-256, the seeds whose proving
+time on the M4 Max in node is nearest the mean of the seeds 1 to 32, and 1
+over `GF(2^256)`. The machines are an Apple M4 Max (macOS, node 26.14.0) and
+three Linux containers on shared hosts that ran other jobs at the time (node
+26.15.0): an AMD EPYC 9965 (Zen 5c), an EPYC 9575F (Zen 5) and an EPYC 7452
+(Zen 2). wasmtime is 51.0.1 everywhere.
+
+| Field, hash | Engine | M4 Max | Gain | EPYC 9965 | Gain |
+|---|---|---|---|---|---|
+| `GF(2^256)`, BLAKE3 | node | 0.466 s / 0.094 s | 7.1x / 7.2x | 0.986 s / 0.205 s | 6.7x / 6.5x |
+|  | wasmtime | 0.498 s / 0.099 s | 6.4x / 7.0x | 0.788 s / 0.159 s | 9.6x / 12.1x |
+| `GF(2^128)`, BLAKE3 | node | 0.238 s / 0.140 s | 7.0x / 4.3x | 0.506 s / 0.230 s | 6.4x / 4.9x |
+|  | wasmtime | 0.254 s / 0.141 s | 6.2x / 4.5x | 0.402 s / 0.200 s | 9.0x / 6.2x |
+| `GF(2^256)`, Keccak-256 | node | 0.514 s / 0.099 s | 6.5x / 6.9x | 1.11 s / 0.214 s | 6.1x / 6.4x |
+|  | wasmtime | 0.576 s / 0.107 s | 5.7x / 6.5x | 0.939 s / 0.172 s | 8.2x / 11.2x |
+| `GF(2^128)`, Keccak-256 | node | 0.277 s / 0.498 s | 6.2x / 2.1x | 0.600 s / 1.02 s | 5.5x / 2.1x |
+|  | wasmtime | 0.312 s / 0.631 s | 5.3x / 2.1x | 0.515 s / 1.17 s | 7.3x / 2.0x |
+
+The gains are over the first build of this code that ran on wasm32, with a
+bit-serial carry-less multiplication and scalar hashes, run alternately with
+the current build. That module is not in the repository: the gain columns are
+not gated, not reproducible from the repository. Verifying takes 1.5 ms over
+`GF(2^256)` and 0.9 ms over `GF(2^128)` with BLAKE3 on the M4 Max in node,
+and 2.8 ms and 1.6 ms on the EPYC 9965.
+
+The same `GF(2^256)` row with BLAKE3 in node on each CPU, with the slowdown of
+`--isa portable` (commit / prove) and one thread of the native build:
+
+| CPU | Commit / prove | Gain | `--isa portable` is slower by | Native, default tier |
+|---|---|---|---|---|
+| Apple M4 Max | 0.466 s / 0.094 s | 7.1x / 7.2x | 1.37x / 1.34x | 0.050 s / 0.0091 s |
+| EPYC 9965 (Zen 5c) | 0.986 s / 0.205 s | 6.7x / 6.5x | 1.15x / 1.13x | 0.059 s / 0.018 s |
+| EPYC 9575F (Zen 5) | 0.754 s / 0.156 s | 6.8x / 6.6x | 1.15x / 1.13x | 0.053 s / 0.016 s |
+| EPYC 7452 (Zen 2) | 1.53 s / 0.312 s | 6.6x / 6.5x | 1.35x / 1.33x | not measured |
+
+Over `GF(2^128)` with BLAKE3 the portable tier commits 1.1 to 1.4 times
+slower and proves 2.5 to 3.4 times slower on these CPUs, because its proofs
+of work hash one nonce at a time. One thread of WebAssembly commits 9 to 17
+times slower than one thread of the native default tier.
+
+Proofs of work on one thread, in nanoseconds per nonce. These numbers come
+from a harness that calls `zo0k::arch::kernels` and is not in the repository:
+not gated, not reproducible from the repository.
+
+| CPU | Engine | BLAKE3, `portable` | BLAKE3, `wasm32-simd128` | Keccak-256, `portable` | Keccak-256, `wasm32-simd128` |
+|---|---|---|---|---|---|
+| Apple M4 Max | node | 58.9 | 19.7 (3.0x) | 148.2 | 91.6 (1.62x) |
+|  | wasmtime | 67.7 | 19.7 (3.4x) | 206.8 | 117.4 (1.76x) |
+| EPYC 9965 (Zen 5c) | node | 103.4 | 28.0 (3.7x) | 299.3 | 187.6 (1.60x) |
+|  | wasmtime | 116.8 | 26.5 (4.4x) | 328.3 | 216.5 (1.52x) |
+| EPYC 9575F (Zen 5) | node | 78.6 | 21.4 (3.7x) | 234.0 | 145.7 (1.61x) |
+|  | wasmtime | 89.1 | 20.0 (4.5x) | 261.4 | 171.2 (1.53x) |
+| EPYC 7452 (Zen 2) | node | 163.8 | 30.0 (5.5x) | 460.1 | 354.1 (1.30x) |
+|  | wasmtime | 203.0 | 29.8 (6.8x) | 575.6 | 433.0 (1.33x) |
+
+### Threads
+
+`--threads` defaults to 1 on WebAssembly, because WASI does not tell a module
+how many CPUs there are. The threads build starts at most 64 threads. Above
+that, and for any `--threads` above 1 on the single-thread build, zo0k prints
+`warning: --threads N is above the K threads this target can start: running
+with K`. The workers start when the first parallel region runs, so the first
+commitment of a process is slower than the ones after it. In node, for `2^18`
+entries of `GF(2^256)` with BLAKE3, steady is the median of five proofs in a
+process and first is the first commitment of a new process (medians of five
+processes each):
+
+| Threads | M4 Max, commit: steady / first | M4 Max, prove | EPYC 9965, commit: steady / first | EPYC 9965, prove |
+|---|---|---|---|---|
+| 1 | 0.460 s / 0.469 s | 0.093 s | 0.982 s / 1.01 s | 0.200 s |
+| 4 | 0.118 s / 0.129 s | 0.029 s | 0.255 s / 0.278 s | 0.065 s |
+| 8 | 0.060 s / 0.073 s | 0.023 s | 0.129 s / 0.181 s | 0.051 s |
+
+Eight threads commit 7.7 times faster than one on the M4 Max and 7.6 times
+faster on the EPYC 9965 (6.8 times at `2^20` entries there, 4.45 s against
+0.650 s). With eight threads the first commitment of a process takes 1.22
+times the steady one on the M4 Max and 1.40 times on the EPYC 9965, and a
+whole `bench --repeats 1` process takes 0.630 s, 0.234 s and 0.175 s with 1,
+4 and 8 threads on the M4 Max.
+
+### Memory and limits
+
+A 32-bit target takes at most 31 variables, and a wasm32 memory holds at most
+4 GiB. The linear memory of the prover grows to about 10.1 times the size of
+the table plus 9 MiB, and it never shrinks: 90 MiB for `2^18` entries of
+`GF(2^256)`, 1.27 GiB for `2^22`, 2.53 GiB for `2^23`, and 2.54 GiB for
+`2^24` entries of `GF(2^128)` (read when `bench --repeats 1` exits, in node
+on the M4 Max with one thread). Those two are the largest standard tables
+that fit. zo0k refuses parameters whose prover needs more than the target can
+address, with `invalid parameters: the prover needs more memory than this
+target can address`: for the standard parameters from `2^24` entries over
+`GF(2^256)` and from `2^25` over `GF(2^128)`. On the M4 Max in node, `2^23`
+entries of `GF(2^256)` take 20.6 s to commit and 2.3 s to prove on one
+thread, and 2.6 s and 0.41 s on eight (one run each).
+
+### Not measured, not shipped
+
+Nothing here was measured on Intel CPUs, on ARM64 CPUs other than the M4 Max,
+in a browser, or on the engines SpiderMonkey and JavaScriptCore, and the
+repository has no host for a browser.
+
+Three changes were measured on the M4 Max in node and left out. A cache
+profile for wasm: the three presets commit within 0.5% of each other at
+`2^18` and `2^20` entries and with 1 and 8 threads, so wasm runs the `x86_64`
+profile. Choosing the tier when the module is compiled: within 0.4%. Starting
+the workers when `--threads` is read: it takes 3.5% off a whole
+`bench --repeats 1` process with 8 threads and 7.8% off its first commitment,
+and changes nothing after that. Kernels that index tables with field elements
+were not built, because the indices would be bytes of the witness. The builds
+use no `wasm-opt`, no relaxed SIMD, no wide arithmetic, no 64-bit memory and
+no WASI 0.2.
+
 ## Structure
 
 | Paper | Module |
