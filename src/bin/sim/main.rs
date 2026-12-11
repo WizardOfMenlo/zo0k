@@ -43,7 +43,7 @@ const WASM_FRESH_SEEDS: usize = 200;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
-const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --wasm [--fresh N] | sim --growth | sim --trap main|worker";
+const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --gpu-lost | sim --wasm [--fresh N] | sim --growth | sim --trap main|worker";
 const TRAP_MESSAGE: &str = "sim --trap asks for this panic";
 const UNKNOWN_ISA: &str = "x86_64-avx99";
 const FORCED_CHILD_SEED: u64 = 0xa;
@@ -118,6 +118,8 @@ fn one_off_checks() -> Vec<OneOff> {
         ("gpu_transcripts_match_cpu", gpu::transcripts),
         ("gpu_proofs_match_cpu", gpu::protocols),
         ("gpu_limits_are_sane", gpu::limits_are_sane),
+        ("gpu_self_test_crosses_the_low_word", gpu::self_test_windows),
+        ("gpu_device_loss_is_final", gpu_faults::device_loss_is_final),
         ("gpu_merkle_chunks_match_cpu", gpu::merkle_chunks),
         ("gpu_kernel_text_is_portable", gpu_text::kernel_text_is_portable),
         ("gpu_opencl_text_builds", gpu_text::opencl_text_builds),
@@ -156,6 +158,7 @@ enum Mode {
     Seed(u64),
     Hunt { seconds: u64 },
     GpuText(Kernel, Dialect),
+    GpuLost,
     Guard(guard::Stage),
     Wasm { fresh: usize },
     Growth,
@@ -189,6 +192,7 @@ fn parse_mode(words: &[&str]) -> Result<Mode, String> {
         ["--gpu-text", kernel, dialect] => {
             gpu_text::parse_text(kernel, dialect).map(|(kernel, dialect)| Mode::GpuText(kernel, dialect))
         }
+        ["--gpu-lost"] => Ok(Mode::GpuLost),
         ["--guard", stage] => guard::Stage::from_name(stage).map(Mode::Guard),
         ["--wasm"] => Ok(Mode::Wasm { fresh: WASM_FRESH_SEEDS }),
         ["--wasm", "--fresh", count] => Ok(Mode::Wasm { fresh: number(count)? as usize }),
@@ -389,7 +393,8 @@ fn corpus_tokens() -> Result<(), String> {
 fn argument_forms() -> Result<(), String> {
     const { assert!(GATE_FRESH_SEEDS != 50 && HUNT_SECONDS_DEFAULT != 20 && WASM_FRESH_SEEDS != 50) };
     let portable = Some(Isa::Portable);
-    let accepted: [(&[&str], Mode, Option<Isa>); 11] = [
+    let accepted: [(&[&str], Mode, Option<Isa>); 12] = [
+        (&["--gpu-lost"], Mode::GpuLost, None),
         (&["--wasm"], Mode::Wasm { fresh: WASM_FRESH_SEEDS }, None),
         (&["--growth"], Mode::Growth, None),
         (&["--trap", "main"], Mode::Trap(TrapSite::Main), None),
@@ -402,7 +407,8 @@ fn argument_forms() -> Result<(), String> {
         (&["--hunt", "--isa", "portable"], Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }, portable),
         (&["--hunt", "--seconds", "20", "--isa", "portable"], Mode::Hunt { seconds: 20 }, portable),
     ];
-    let rejected: [&[&str]; 13] = [
+    let rejected: [&[&str]; 14] = [
+        &["--gpu-lost", "50"],
         &["--wasm", "50"],
         &["--isa", "portable", "--wasm"],
         &["--growth", "50"],
@@ -697,6 +703,7 @@ fn main() -> ExitCode {
         Mode::Seed(seed) => run_single(seed, forced),
         Mode::Hunt { seconds } => run_hunt(seconds, forced),
         Mode::GpuText(kernel, dialect) => gpu_text::print_text(kernel, dialect),
+        Mode::GpuLost => return gpu_faults::lost_device_child(),
         Mode::Guard(stage) => return guard::run_child(stage),
         Mode::Wasm { fresh } => run_wasm(fresh),
         Mode::Growth => growth::run(),

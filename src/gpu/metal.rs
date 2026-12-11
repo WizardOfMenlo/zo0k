@@ -486,6 +486,10 @@ impl Device {
         assert!(!params.is_empty() && params.len() <= PARAMS_BYTES_MAX);
         assert!((1..=THREADS_MAX).contains(&threads));
         self.meter.alive()?;
+        if self.meter.loses() {
+            self.meter.retire();
+            return Err(Error::Device("an injected fault loses the metal device".into()));
+        }
         let runtime = self.runtime;
         let pipeline = self.pipeline(kernel)?;
         let group_threads = threads.min(pipeline.group_threads);

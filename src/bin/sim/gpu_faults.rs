@@ -3,8 +3,9 @@ use crate::fixed_protocol::parameters;
 use crate::gpu::{merkle_bytes_min, pow_bits_min, work};
 use crate::prng::Prng;
 use crate::protocol::{prove, verify};
-use crate::report::ensure;
-use zo0k::gpu::Fault;
+use crate::report::{ensure, guarded, run_self};
+use std::process::ExitCode;
+use zo0k::gpu::{Fault, Kernel};
 use zo0k::parameters::Variant;
 use zo0k::{Blake3, Error, Field, Gf2_128, Gf2_256, Gpu, Hasher, Keccak256, Protocol, RsField};
 
@@ -17,6 +18,11 @@ const SMALL_NONCES: u64 = 1 << 12;
 const POISON_NAME: &str = "zo0k_undeclared";
 const QUICK_STATEMENTS: [usize; 2] = [2151, 2530];
 const PROOF_WORK_ROUNDS: u64 = 3;
+const FAIL_CAUSE: &str = "an injected fault fails the gpu dispatch";
+const WINDOW_CAUSE: &str = "the gpu reports a nonce outside its window";
+const LOSE_AFTER: u64 = 1;
+const LOST_CHILD: &str = "--gpu-lost";
+const LOST_DONE: &str = "gpu-lost: done on ";
 
 fn bits_min<H: Hasher>(gpu: &Gpu, tag: &str) -> Result<u32, String> {
     pow_bits_min::<H>(gpu).ok_or_else(|| format!("{tag}: a new gpu has no {} proof-of-work minimum", H::NAME))
@@ -124,12 +130,36 @@ fn fail_falls_back(after: u64) -> Result<(), String> {
     retired_gpu_refuses(&gpu, &tag)
 }
 
+fn self_test_failure_names_its_cause<H: Hasher>(fault: Fault, cause: &str) -> Result<(), String> {
+    let tag = format!("{fault:?} in the {} self-test", H::NAME);
+    assert!(!cause.is_empty() && cause != "self-test");
+    let Some(gpu) = Gpu::detect() else {
+        return Ok(());
+    };
+    let bits = bits_min::<H>(&gpu, &tag)?;
+    gpu.inject(fault);
+    for round in 0..2 {
+        let found = gpu.find_pow_nonce::<H>(&[0x77; 32], SMALL_BITS, 0, SMALL_NONCES);
+        let named = matches!(&found, Err(Error::Device(reason)) if reason.contains("self-test") && reason.contains(cause));
+        ensure(named, || format!("{tag}: search {round} gives {found:?}, which does not name {cause:?}"))?;
+    }
+    let dispatches = gpu.dispatches();
+    let dispatched = u64::from(matches!(fault, Fault::LieWindow { .. }));
+    ensure(dispatches == dispatched && gpu.is_retired(), || {
+        format!("{tag}: {dispatches} dispatches, retired {}", gpu.is_retired())
+    })?;
+    transcript_agrees::<H>(&gpu, &tag, 0, bits)?;
+    retired_gpu_refuses(&gpu, &tag)
+}
+
 pub fn faults_fall_back_to_cpu() -> Result<(), String> {
     const { assert!(FAIL_AFTER[0] == 0 && FAIL_AFTER[2] <= PROOF_WORK_ROUNDS) };
     for after in FAIL_AFTER {
         fail_falls_back(after)?;
     }
-    Ok(())
+    let fail = Fault::Fail { from_dispatch: 0 };
+    self_test_failure_names_its_cause::<Blake3>(fail, FAIL_CAUSE)?;
+    self_test_failure_names_its_cause::<Keccak256>(fail, FAIL_CAUSE)
 }
 
 fn unproven_kernel_is_refused<H: Hasher>(gpu: &Gpu, tag: &str, stage: u64) -> Result<(), String> {
@@ -177,12 +207,126 @@ fn lie_after_self_test<H: Hasher>(index: usize) -> Result<(), String> {
     retired_gpu_refuses(&gpu, &tag)
 }
 
+fn window_lie_falls_back<H: Hasher>(index: usize) -> Result<(), String> {
+    let tag = format!("a nonce outside the window of a {} transcript", H::NAME);
+    let Some(gpu) = warmed(&tag)? else {
+        return Ok(());
+    };
+    let bits = bits_min::<H>(&gpu, &tag)?.max(LIE_BITS_MIN);
+    let before = gpu.dispatches();
+    gpu.inject(Fault::LieWindow { from_dispatch: before });
+    transcript_agrees::<H>(&gpu, &tag, index, bits)?;
+    let dispatches = gpu.dispatches() - before;
+    ensure(dispatches == 1 && gpu.is_retired(), || {
+        format!("{tag}: {dispatches} dispatches, retired {}", gpu.is_retired())
+    })?;
+    retired_gpu_refuses(&gpu, &tag)
+}
+
+fn window_lie_is_refused<H: Hasher>() -> Result<(), String> {
+    let tag = format!("a nonce outside the window of a {} search", H::NAME);
+    let Some(gpu) = warmed(&tag)? else {
+        return Ok(());
+    };
+    let before = gpu.dispatches();
+    gpu.inject(Fault::LieWindow { from_dispatch: before });
+    let found = gpu.find_pow_nonce::<H>(&[0x66; 32], SMALL_BITS, 0, SMALL_NONCES);
+    let refused = matches!(&found, Err(Error::Device(reason)) if reason == WINDOW_CAUSE);
+    ensure(refused, || format!("{tag}: the search gives {found:?}"))?;
+    let dispatches = gpu.dispatches() - before;
+    ensure(dispatches == 1 && gpu.is_retired(), || {
+        format!("{tag}: {dispatches} dispatches, retired {}", gpu.is_retired())
+    })?;
+    retired_gpu_refuses(&gpu, &tag)
+}
+
 pub fn lies_are_caught() -> Result<(), String> {
     for stage in 0..SELF_TEST_DISPATCHES {
         lie_in_self_test(stage)?;
     }
     lie_after_self_test::<Blake3>(1)?;
-    lie_after_self_test::<Keccak256>(0)
+    lie_after_self_test::<Keccak256>(0)?;
+    window_lie_falls_back::<Blake3>(0)?;
+    window_lie_falls_back::<Keccak256>(1)?;
+    window_lie_is_refused::<Blake3>()?;
+    window_lie_is_refused::<Keccak256>()?;
+    let lie = Fault::LieWindow { from_dispatch: 0 };
+    self_test_failure_names_its_cause::<Blake3>(lie, WINDOW_CAUSE)?;
+    self_test_failure_names_its_cause::<Keccak256>(lie, WINDOW_CAUSE)
+}
+
+fn lost_device_is_final(other: &Gpu, bits: u32, tag: &str) -> Result<(), String> {
+    assert!(bits >= 1 && !tag.is_empty());
+    let again = Gpu::detect();
+    if other.backend() != "opencl" {
+        ensure(again.is_some() && !other.is_retired(), || {
+            format!("{tag}: the loss of one {} device retires another", other.backend())
+        })?;
+        let before = other.dispatches();
+        transcript_agrees::<Blake3>(other, tag, 1, bits)?;
+        let dispatches = other.dispatches() - before;
+        return ensure(dispatches > 0, || format!("{tag}: {dispatches} dispatches on another device"));
+    }
+    ensure(again.is_none(), || format!("{tag}: the lost opencl device is detected again"))?;
+    for kernel in Kernel::ALL {
+        let built = crate::gpu_text::opencl_build(kernel);
+        ensure(built.is_none(), || format!("{tag}: a lost opencl device builds {kernel:?}: {built:?}"))?;
+    }
+    transcript_agrees::<Blake3>(other, tag, 1, bits)?;
+    retired_gpu_refuses(other, tag)
+}
+
+fn lost_device_stage() -> Result<String, String> {
+    let tag = "a lost device";
+    let (Some(gpu), Some(other)) = (warmed(tag)?, warmed(tag)?) else {
+        return Err("this process detects no gpu".into());
+    };
+    let (blake3_bits, keccak_bits) = (bits_min::<Blake3>(&gpu, tag)?, bits_min::<Keccak256>(&gpu, tag)?);
+    let before = gpu.dispatches();
+    gpu.inject(Fault::Lose { from_dispatch: before + LOSE_AFTER });
+    transcript_agrees::<Blake3>(&gpu, tag, 0, blake3_bits)?;
+    proof_agrees::<Gf2_128, Keccak256>(&gpu, tag, keccak_bits)?;
+    let dispatches = gpu.dispatches() - before;
+    ensure(dispatches == LOSE_AFTER && gpu.is_retired(), || {
+        format!("{tag}: {dispatches} dispatches after a proof, retired {}", gpu.is_retired())
+    })?;
+    transcript_agrees::<Keccak256>(&gpu, tag, 1, HIGH_BITS.max(keccak_bits))?;
+    retired_gpu_refuses(&gpu, tag)?;
+    lost_device_is_final(&other, blake3_bits, tag)?;
+    Ok(format!("{} [{}]", gpu.name(), gpu.backend()))
+}
+
+pub fn lost_device_child() -> ExitCode {
+    assert!(LOST_DONE.ends_with(' ') && LOST_CHILD.starts_with("--"));
+    match guarded(lost_device_stage) {
+        Ok(device) => {
+            println!("{LOST_DONE}{device}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("gpu-lost: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+pub fn device_loss_is_final() -> Result<(), String> {
+    let Some(gpu) = crate::gpu::device() else {
+        return Ok(());
+    };
+    let output = run_self(&[LOST_CHILD])?;
+    let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let complaint = String::from_utf8_lossy(&output.stderr).trim().replace('\n', " ");
+    let done = format!("{LOST_DONE}{} [{}]", gpu.name(), gpu.backend());
+    ensure(output.status.success() && printed == done, || {
+        format!(
+            "a process that loses its gpu ends with {} after printing {printed:?}: {complaint}",
+            output.status
+        )
+    })?;
+    ensure(!gpu.is_retired() && Gpu::detect().is_some(), || {
+        "the loss of the gpu in another process retires the gpu of this one".into()
+    })
 }
 
 fn build_fails<H: Hasher>(gpu: &Gpu, tag: &str) -> Result<(), String> {

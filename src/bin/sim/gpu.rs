@@ -10,7 +10,8 @@ use zo0k::arch::{Isa, kernels};
 use zo0k::gpu::limits::{self, Class};
 use zo0k::gpu::{
     MERKLE_ROWS_MAX, MERKLE_SKIP_MAX, POW_DISPATCH_NONCES_MAX, POW_DISPATCH_NONCES_MIN,
-    POW_THREAD_NONCES_FROM, STAGING_BYTES_MIN, merkle_chunk_blocks, pow_dispatch_nonces,
+    POW_THREAD_NONCES_FROM, SELF_TEST_BITS, SELF_TEST_SCAN_MAX, SELF_TEST_SEED, SELF_TEST_WINDOWS,
+    STAGING_BYTES_MIN, merkle_chunk_blocks, pow_dispatch_nonces, self_test_answer,
 };
 use zo0k::hash::Digest;
 use zo0k::parallel::{self, THREADS_MAX};
@@ -58,6 +59,14 @@ const LIMIT_THREADS: [usize; 7] = [1, 4, 8, 13, 32, 64, THREADS_MAX];
 const CHUNKS_MIN: usize = 4;
 const CHUNK_SHAPES: [(usize, usize, usize); 2] = [(40, 3, 0), (16, 5, 3)];
 const CHUNK_ANSWERS: [(usize, usize); 2] = [(1643, 410), (1027, 256)];
+const SELF_TEST_ANSWERS: [[u64; 2]; limits::HASHES] = [[76, 4_294_967_330], [486, 4_294_967_975]];
+const SELF_TEST_LOW_WORD_START: u64 = LOW_WORD_NONCES - (1 << 19);
+const SELF_TEST_LOW_WORD_ANSWERS: [u64; limits::HASHES] = [4_294_443_125, 4_294_443_025];
+const LIMITS_RECORDED: [(Class, limits::Limits); 2] = [
+    (Class::Unified, limits::Limits { pow_bits_min: [Some(22); 2], merkle_bytes_min: [Some(8 << 20); 2] }),
+    (Class::Discrete, limits::Limits { pow_bits_min: [Some(16); 2], merkle_bytes_min: [None; 2] }),
+];
+const BACKEND_CLASSES: [(&str, Class); 2] = [("metal", Class::Unified), ("opencl", Class::Discrete)];
 
 static DEVICE: OnceLock<Option<Gpu>> = OnceLock::new();
 
@@ -725,6 +734,44 @@ fn limit_accessors_agree(gpu: &Gpu, isa: Isa, threads: usize, tag: &str) -> Resu
     })
 }
 
+fn limits_recorded(class: Class) -> Result<limits::Limits, String> {
+    assert!(Class::ALL.contains(&class));
+    let rows: Vec<limits::Limits> =
+        LIMITS_RECORDED.iter().filter(|(recorded, _)| *recorded == class).map(|&(_, row)| row).collect();
+    assert!(rows.len() <= LIMITS_RECORDED.len());
+    match rows[..] {
+        [row] => Ok(row),
+        _ => Err(format!("{} recorded rows of limits for a {class:?} gpu", rows.len())),
+    }
+}
+
+fn limits_are_recorded(class: Class, found: limits::Limits, tag: &str) -> Result<(), String> {
+    let recorded = limits_recorded(class)?;
+    ensure(found == recorded, || {
+        format!("{tag}: the limits are {found:?}, and the recorded ones {recorded:?}")
+    })
+}
+
+fn device_limits_are_recorded(gpu: &Gpu) -> Result<(), String> {
+    let (name, backend, class) = (gpu.name(), gpu.backend(), gpu.class());
+    let classes: Vec<Class> =
+        BACKEND_CLASSES.iter().filter(|(known, _)| *known == backend).map(|&(_, class)| class).collect();
+    ensure(classes == [class], || {
+        format!("{name}: a {class:?} gpu on the {backend} backend, whose recorded classes are {classes:?}")
+    })?;
+    let recorded = limits_recorded(class)?;
+    let bits = [pow_bits_min::<Blake3>(gpu), pow_bits_min::<Keccak256>(gpu)];
+    let bytes = [merkle_bytes_min::<Blake3>(gpu), merkle_bytes_min::<Keccak256>(gpu)];
+    let bytes_wanted = recorded.merkle_bytes_min.map(|entry| entry.filter(|_| gpu.supports_merkle()));
+    ensure(!gpu.is_retired() && bits == recorded.pow_bits_min && bytes == bytes_wanted, || {
+        format!(
+            "{name} [{backend}]: minimums of {bits:?} bits and {bytes:?} bytes, retired {}, and the recorded ones are {:?} and {bytes_wanted:?}",
+            gpu.is_retired(),
+            recorded.pow_bits_min
+        )
+    })
+}
+
 pub fn limits_are_sane() -> Result<(), String> {
     ensure((1..=64).contains(&limits::POW_BITS_FLOOR) && limits::MERKLE_BYTES_FLOOR > 0, || {
         format!("floors of {} bits and {} bytes", limits::POW_BITS_FLOOR, limits::MERKLE_BYTES_FLOOR)
@@ -735,6 +782,7 @@ pub fn limits_are_sane() -> Result<(), String> {
                 let tag = format!("{class:?} gpu, {}, {threads} threads", isa.name());
                 limit_floors_hold(limits::of(class, isa, threads), &tag)?;
                 limits_are_present(class, limits::of(class, isa, threads), &tag)?;
+                limits_are_recorded(class, limits::of(class, isa, threads), &tag)?;
             }
             if let Some(gpu) = device() {
                 let tag = format!("{}, {}, {threads} threads", gpu.name(), isa.name());
@@ -742,7 +790,55 @@ pub fn limits_are_sane() -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    match device() {
+        Some(gpu) => device_limits_are_recorded(gpu),
+        None => Ok(()),
+    }
+}
+
+fn self_test_answers_hold<H: Hasher>(hash: usize) -> Result<(), String> {
+    assert!(hash < limits::HASHES && SELF_TEST_SCAN_MAX >= 1);
+    let (seed, bits, scan) = (&SELF_TEST_SEED, SELF_TEST_BITS, SELF_TEST_SCAN_MAX as usize);
+    for (index, (start, span, answer_from)) in SELF_TEST_WINDOWS.into_iter().enumerate() {
+        let recorded = SELF_TEST_ANSWERS[hash][index];
+        let portable = kernels::find_pow_nonce::<H>(Isa::Portable, seed, bits, start, scan);
+        let demanded = self_test_answer::<H>(start, answer_from);
+        ensure(portable == Some(recorded) && demanded == Some(recorded), || {
+            format!(
+                "{}: the self-test demands {demanded:?} in its window from {start:#x}, the portable tier finds {portable:?}, and the recorded answer is {recorded}",
+                H::NAME
+            )
+        })?;
+        ensure(recorded >= answer_from && recorded >= start && recorded - start < span, || {
+            format!("{}: the recorded answer {recorded} is not one of the window from {start:#x}", H::NAME)
+        })?;
+        if let Some(gpu) = device() {
+            let found = search::<H>(gpu, seed, bits, start, span)?;
+            ensure(found == Some(recorded), || {
+                format!("{}: the gpu finds {found:?} in the self-test window from {start:#x}", H::NAME)
+            })?;
+        }
+    }
+    let below = SELF_TEST_LOW_WORD_ANSWERS[hash];
+    let portable = kernels::find_pow_nonce::<H>(Isa::Portable, seed, bits, SELF_TEST_LOW_WORD_START, scan);
+    let refused = self_test_answer::<H>(SELF_TEST_LOW_WORD_START, LOW_WORD_NONCES);
+    let taken = self_test_answer::<H>(SELF_TEST_LOW_WORD_START, 0);
+    ensure(portable == Some(below) && below < LOW_WORD_NONCES && taken == Some(below), || {
+        format!("{}: {portable:?} and {taken:?} below the high word, recorded {below}", H::NAME)
+    })?;
+    ensure(refused.is_none(), || {
+        format!("{}: the self-test takes the answer {refused:?}, whose high word is zero", H::NAME)
+    })
+}
+
+pub fn self_test_windows() -> Result<(), String> {
+    const {
+        let [(_, _, low_from), (start, span, answer_from)] = SELF_TEST_WINDOWS;
+        assert!(low_from == 0 && answer_from == LOW_WORD_NONCES);
+        assert!(start < LOW_WORD_NONCES && start + span > LOW_WORD_NONCES);
+    };
+    self_test_answers_hold::<Blake3>(limits::BLAKE3)?;
+    self_test_answers_hold::<Keccak256>(limits::KECCAK256)
 }
 
 pub fn merkle() -> Result<(), String> {

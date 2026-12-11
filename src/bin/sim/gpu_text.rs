@@ -20,6 +20,12 @@ const SPELLINGS: [(&str, bool); 12] = [
     ("uint4", true),
     ("ROW", false),
 ];
+const OPENCL_PROVEN_ON: &str = "NVIDIA GeForce RTX 4090";
+const OPENCL_PROVEN: [(Kernel, usize, &str); 2] = [
+    (Kernel::PowBlake3, 4656, "53aa87c245320d344cd8c37a22c39baf52f09602c651f827e020e69fe698d48f"),
+    (Kernel::PowKeccak256, 8623, "42e3eecb65ff5ca43a987855d85bdcad5d483489a45dba57ac1e9662def654c0"),
+];
+const POW_ENTRY_SUFFIX: &str = "_pow";
 const TOKENS_SAMPLE: &str = "thread_nonces threadgroup thread uint2 v = uint2 (1u, 0x2fu); p.uint4(0u)";
 const TOKENS_EXPECTED: [(&str, bool); 8] = [
     ("thread_nonces", false),
@@ -141,13 +147,13 @@ pub fn kernel_text_is_portable() -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
-fn opencl_build(kernel: Kernel) -> Option<Result<(), String>> {
+pub fn opencl_build(kernel: Kernel) -> Option<Result<(), String>> {
     assert!(Kernel::ALL.contains(&kernel));
     zo0k::gpu::opencl::build_only(kernel)
 }
 
 #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))))]
-fn opencl_build(kernel: Kernel) -> Option<Result<(), String>> {
+pub fn opencl_build(kernel: Kernel) -> Option<Result<(), String>> {
     assert!(Kernel::ALL.contains(&kernel));
     None
 }
@@ -172,6 +178,26 @@ pub fn opencl_text_builds() -> Result<(), String> {
 }
 
 pub fn opencl_text_is_proven() -> Result<(), String> {
+    assert!(!OPENCL_PROVEN_ON.is_empty() && OPENCL_PROVEN.len() <= Kernel::ALL.len());
+    for kernel in Kernel::ALL {
+        let name = shaders::function(kernel);
+        let stamps = OPENCL_PROVEN.iter().filter(|(proven, _, _)| *proven == kernel).count();
+        let wanted = usize::from(name.ends_with(POW_ENTRY_SUFFIX));
+        ensure(stamps == wanted, || format!("{name}: {stamps} stamps of its opencl text, not {wanted}"))?;
+    }
+    for (kernel, len_bytes, recorded) in OPENCL_PROVEN {
+        let name = shaders::function(kernel);
+        let source = shaders::source(kernel, Dialect::OpenCl);
+        let digest: String =
+            zo0k::keccak::keccak256(source.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(digest.len() == 64 && recorded.len() == 64);
+        ensure(source.len() == len_bytes && digest == recorded, || {
+            format!(
+                "{name}: the opencl text has {} bytes and the keccak-256 digest {digest}, and the simulator last passed on an {OPENCL_PROVEN_ON} with a text of {len_bytes} bytes and the digest {recorded}: pass the simulator on a machine with an NVIDIA gpu with this as its only failure, then record the new text in OPENCL_PROVEN",
+                source.len()
+            )
+        })?;
+    }
     Ok(())
 }
 

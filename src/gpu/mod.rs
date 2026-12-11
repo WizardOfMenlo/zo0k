@@ -1,5 +1,5 @@
-use crate::arch::Isa;
 use crate::arch::blake3::portable::{CHUNK_END, CHUNK_START, IV, KEYED_HASH, ROOT};
+use crate::arch::{Isa, kernels};
 use crate::error::{Error, Result};
 use crate::field::{Field, Gf2_128, Gf2_256};
 use crate::hash::{Blake3, Digest, Domain, Hasher, Keccak256};
@@ -39,11 +39,13 @@ pub const STAGING_BYTES_MIN: usize = 4 << 20;
 pub const STAGING_BYTES_MAX: usize = 32 << 20;
 const FAULT_NEVER: u64 = u64::MAX;
 const METER_UPDATES_MAX: usize = 1 << 16;
-const SELF_TEST_SEED: Digest = [0x5a; 32];
-const SELF_TEST_BITS: u32 = 8;
-const SELF_TEST_WINDOWS: [(u64, u64); 2] = [(0, 1 << 16), ((1 << 32) - (1 << 19), 1 << 20)];
+pub const SELF_TEST_SEED: Digest = [0x5a; 32];
+pub const SELF_TEST_BITS: u32 = 8;
+pub const SELF_TEST_HIGH_WORD_FROM: u64 = 1 << 32;
+pub const SELF_TEST_WINDOWS: [(u64, u64, u64); 2] =
+    [(0, 1 << 16, 0), (SELF_TEST_HIGH_WORD_FROM - 4, 1 << 20, SELF_TEST_HIGH_WORD_FROM)];
 const SELF_TEST_NONCES_MIN: u64 = 1 << 16;
-const SELF_TEST_SCAN_MAX: u64 = 1 << 12;
+pub const SELF_TEST_SCAN_MAX: u64 = 1 << 12;
 const SELF_TEST_DEEP: [(u8, u64, u32); limits::HASHES] = [(0, 2_013_919_052, 33), (32, 2_449_924_364, 32)];
 const SELF_TEST_DEEP_BEFORE: u64 = 5;
 const SELF_TEST_DEEP_NONCES: u64 = 8;
@@ -304,26 +306,35 @@ pub fn merkle_chunk_blocks(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     Fail { from_dispatch: u64 },
+    Lose { from_dispatch: u64 },
     LieNonce { from_dispatch: u64 },
+    LieWindow { from_dispatch: u64 },
     Build,
 }
 
 pub(crate) struct Meter {
     dispatches: AtomicU64,
     fail_from: AtomicU64,
+    lose_from: AtomicU64,
     lie_nonce_from: AtomicU64,
+    lie_window_from: AtomicU64,
     poison_build: AtomicBool,
     retired: AtomicBool,
-    pow_proven: [OnceLock<bool>; limits::HASHES],
+    pow_proven: [OnceLock<std::result::Result<(), String>>; limits::HASHES],
 }
 
 impl Meter {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
     pub(crate) fn new() -> Self {
         let meter = Self {
             dispatches: AtomicU64::new(0),
             fail_from: AtomicU64::new(FAULT_NEVER),
+            lose_from: AtomicU64::new(FAULT_NEVER),
             lie_nonce_from: AtomicU64::new(FAULT_NEVER),
+            lie_window_from: AtomicU64::new(FAULT_NEVER),
             poison_build: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             pow_proven: [const { OnceLock::new() }; limits::HASHES],
@@ -340,7 +351,10 @@ impl Meter {
         self.retired.load(Ordering::Relaxed)
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
     pub(crate) fn alive(&self) -> Result<()> {
         if self.is_retired() {
             return Err(Error::Device("the gpu is retired".into()));
@@ -348,7 +362,10 @@ impl Meter {
         Ok(())
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
     pub(crate) fn complete(&self) -> Result<()> {
         let fail_from = self.fail_from.load(Ordering::Relaxed);
         let mut index = self.dispatches.load(Ordering::Relaxed);
@@ -374,14 +391,40 @@ impl Meter {
         self.retired.store(true, Ordering::Relaxed);
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
     pub(crate) fn poisoned(&self) -> bool {
         self.poison_build.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(
+        not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn loses(&self) -> bool {
+        self.dispatches() >= self.lose_from.load(Ordering::Relaxed)
     }
 
     fn nonce_lies(&self) -> bool {
         self.dispatches() > self.lie_nonce_from.load(Ordering::Relaxed)
     }
+
+    fn window_lies(&self) -> bool {
+        self.dispatches() > self.lie_window_from.load(Ordering::Relaxed)
+    }
+}
+
+pub fn self_test_answer<H: Hasher>(start: u64, answer_from: u64) -> Option<u64> {
+    if start > u64::MAX - SELF_TEST_SCAN_MAX {
+        return None;
+    }
+    let scan = SELF_TEST_SCAN_MAX as usize;
+    let found = kernels::find_pow_nonce::<H>(Isa::Portable, &SELF_TEST_SEED, SELF_TEST_BITS, start, scan)?;
+    assert!(found >= start && found - start < SELF_TEST_SCAN_MAX);
+    assert!(kernels::pow_bits::<H>(Isa::Portable, &SELF_TEST_SEED, found) >= SELF_TEST_BITS);
+    (found >= answer_from).then_some(found)
 }
 
 #[derive(Clone)]
@@ -428,7 +471,11 @@ impl Gpu {
         let meter = self.device.meter();
         match fault {
             Fault::Fail { from_dispatch } => meter.fail_from.store(from_dispatch, Ordering::Relaxed),
+            Fault::Lose { from_dispatch } => meter.lose_from.store(from_dispatch, Ordering::Relaxed),
             Fault::LieNonce { from_dispatch } => meter.lie_nonce_from.store(from_dispatch, Ordering::Relaxed),
+            Fault::LieWindow { from_dispatch } => {
+                meter.lie_window_from.store(from_dispatch, Ordering::Relaxed);
+            }
             Fault::Build => meter.poison_build.store(true, Ordering::Relaxed),
         }
     }
@@ -483,51 +530,68 @@ impl Gpu {
                 self.device.prepare(Kernel::MerkleBlake3Single)?;
             }
         }
-        assert!(self.pow_proven::<H>(kernel));
+        assert!(self.pow_proven::<H>(kernel).is_ok());
         Ok(())
     }
 
     fn pow_ready<H: Hasher>(&self, kernel: Kernel) -> Result<()> {
         assert!(Kernel::pow_of::<H>() == Some(kernel));
         self.device.prepare(kernel)?;
-        if !self.pow_proven::<H>(kernel) {
-            return Err(Error::Device(SELF_TEST_FAILS.into()));
-        }
-        Ok(())
+        self.pow_proven::<H>(kernel).map_err(Error::Device)
     }
 
-    fn pow_proven<H: Hasher>(&self, kernel: Kernel) -> bool {
+    fn pow_proven<H: Hasher>(&self, kernel: Kernel) -> std::result::Result<(), String> {
         let slot = kernel.slot();
         assert!(slot < limits::HASHES && Kernel::pow_of::<H>() == Some(kernel));
-        *self.device.meter().pow_proven[slot].get_or_init(|| self.pow_self_test::<H>(kernel))
+        self.device.meter().pow_proven[slot].get_or_init(|| self.pow_self_test::<H>(kernel)).clone()
     }
 
-    fn pow_self_test<H: Hasher>(&self, kernel: Kernel) -> bool {
+    fn pow_self_test<H: Hasher>(&self, kernel: Kernel) -> std::result::Result<(), String> {
         const {
-            let [(low_start, low_span), (high_start, high_span)] = SELF_TEST_WINDOWS;
+            let [(low_start, low_span, low_from), (high_start, high_span, high_from)] = SELF_TEST_WINDOWS;
             assert!(low_span >= SELF_TEST_NONCES_MIN && low_span < POW_THREAD_NONCES_FROM);
             assert!(high_span >= POW_THREAD_NONCES_FROM && high_span <= POW_DISPATCH_NONCES_MAX);
             assert!(low_start < 1 << 32 && high_start < 1 << 32 && high_start + high_span > 1 << 32);
+            assert!(low_from <= low_start && high_from == SELF_TEST_HIGH_WORD_FROM && high_from == 1 << 32);
+            assert!(high_start + SELF_TEST_SCAN_MAX > high_from && SELF_TEST_SCAN_MAX <= high_span);
             assert!(SELF_TEST_SCAN_MAX <= low_span && SELF_TEST_DEEP_BEFORE < SELF_TEST_DEEP_NONCES);
         };
         assert!(Kernel::pow_of::<H>() == Some(kernel) && kernel.slot() < SELF_TEST_DEEP.len());
-        for (start, span) in SELF_TEST_WINDOWS {
-            let mut scan = start..start + SELF_TEST_SCAN_MAX;
-            let Some(expected) = scan.find(|&nonce| H::pow_bits(&SELF_TEST_SEED, nonce) >= SELF_TEST_BITS)
-            else {
-                return false;
+        for (start, span, answer_from) in SELF_TEST_WINDOWS {
+            let Some(expected) = self_test_answer::<H>(start, answer_from) else {
+                return Err(format!(
+                    "{SELF_TEST_FAILS}: the cpu has no answer from {answer_from:#x} in the window from {start:#x}"
+                ));
             };
-            let found = self.search_window(kernel, &SELF_TEST_SEED, SELF_TEST_BITS, start, span);
-            if !matches!(found, Ok(Some(nonce)) if nonce == expected) {
-                return false;
-            }
+            self.self_test_window(kernel, &SELF_TEST_SEED, SELF_TEST_BITS, (start, span), expected)?;
         }
         let (seed_start, nonce, bits) = SELF_TEST_DEEP[kernel.slot()];
         let seed: Digest = std::array::from_fn(|index| seed_start + index as u8);
         assert!(nonce >= SELF_TEST_DEEP_BEFORE && (1..=64).contains(&bits));
-        let start = nonce - SELF_TEST_DEEP_BEFORE;
-        let found = self.search_window(kernel, &seed, bits, start, SELF_TEST_DEEP_NONCES);
-        H::pow_bits(&seed, nonce) >= bits && matches!(found, Ok(Some(deep)) if deep == nonce)
+        if kernels::pow_bits::<H>(Isa::Portable, &seed, nonce) < bits {
+            return Err(format!("{SELF_TEST_FAILS}: the cpu rejects the nonce {nonce} at {bits} bits"));
+        }
+        let window = (nonce - SELF_TEST_DEEP_BEFORE, SELF_TEST_DEEP_NONCES);
+        self.self_test_window(kernel, &seed, bits, window, nonce)
+    }
+
+    fn self_test_window(
+        &self,
+        kernel: Kernel,
+        seed: &Digest,
+        bits: u32,
+        (start, span): (u64, u64),
+        expected: u64,
+    ) -> std::result::Result<(), String> {
+        assert!((1..=64).contains(&bits));
+        assert!(expected >= start && expected - start < span);
+        match self.search_window(kernel, seed, bits, start, span) {
+            Ok(Some(nonce)) if nonce == expected => Ok(()),
+            Ok(found) => Err(format!(
+                "{SELF_TEST_FAILS}: it finds {found:?} in the {span} nonces from {start:#x}, the cpu {expected}"
+            )),
+            Err(error) => Err(format!("{SELF_TEST_FAILS}: {error}")),
+        }
     }
 
     fn search_window(
@@ -543,11 +607,15 @@ impl Gpu {
         let thread_nonces = if span >= POW_THREAD_NONCES_FROM { POW_THREAD_NONCES } else { 1 };
         let params = PowParams::new(kernel, seed, bits, start, span as u32, thread_nonces);
         let threads = span.div_ceil(thread_nonces as u64) as usize;
-        let Some(found) = self.device.search(kernel, params.bytes(), threads)? else {
+        let found = self.device.search(kernel, params.bytes(), threads)?;
+        let found = if self.device.meter().window_lies() { Some(span as u32) } else { found };
+        let Some(found) = found else {
             return Ok(None);
         };
         let mut offset = found as u64;
         if offset >= span {
+            self.retire();
+            assert!(self.is_retired());
             return Err(Error::Device("the gpu reports a nonce outside its window".into()));
         }
         if span > 1 && self.device.meter().nonce_lies() {

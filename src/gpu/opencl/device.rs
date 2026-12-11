@@ -28,6 +28,7 @@ const BEST_INDEX: u32 = 1;
 const BEST_BYTES: usize = 4;
 const PROGRAMS: usize = 5;
 const MERKLE_PARAMS_BYTES: usize = 96;
+const OUT_OF_RESOURCES: i32 = -5;
 
 static NOT_FOUND: u32 = u32::MAX;
 static RUNTIME: OnceLock<Option<Runtime>> = OnceLock::new();
@@ -165,7 +166,13 @@ impl Runtime {
         }
     }
 
-    fn launch(&self, program: &Program, params: &[u8], global: usize, local: usize) -> Result<u32> {
+    fn launch(
+        &self,
+        program: &Program,
+        params: &[u8],
+        (global, local): (usize, usize),
+        lost: bool,
+    ) -> Result<u32> {
         assert!(!params.is_empty() && params.len() <= PARAMS_BYTES_MAX);
         assert!(local >= 1 && global >= local && global.is_multiple_of(local));
         let api = &self.session.api;
@@ -191,7 +198,7 @@ impl Runtime {
         let best = (&raw const self.best).cast::<c_void>();
         let status = unsafe { (api.set_kernel_arg)(program.kernel, BEST_INDEX, size_of::<Handle>(), best) };
         self.done("clSetKernelArg", status)?;
-        let status = unsafe {
+        let enqueue = || unsafe {
             (api.enqueue_nd_range_kernel)(
                 self.queue,
                 program.kernel,
@@ -204,6 +211,7 @@ impl Runtime {
                 ptr::null_mut(),
             )
         };
+        let status = if lost { OUT_OF_RESOURCES } else { enqueue() };
         self.done("clEnqueueNDRangeKernel", status)?;
         let mut found = NOT_FOUND;
         let status = unsafe {
@@ -260,7 +268,6 @@ impl Device {
         false
     }
 
-    #[allow(dead_code)]
     pub(in crate::gpu) fn prepare(&self, kernel: Kernel) -> Result<()> {
         self.program(kernel).map(|_| ())
     }
@@ -299,7 +306,7 @@ impl Device {
         let local = threads.min(program.group_threads);
         let global = threads.div_ceil(local) * local;
         let _dispatch = runtime.dispatch.lock().unwrap_or_else(PoisonError::into_inner);
-        let found = runtime.launch(program, params, global, local)?;
+        let found = runtime.launch(program, params, (global, local), self.meter.loses())?;
         self.meter.complete()?;
         Ok((found != NOT_FOUND).then_some(found))
     }
