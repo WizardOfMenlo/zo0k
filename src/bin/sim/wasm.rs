@@ -35,6 +35,20 @@ const FIELDS: [&str; 2] = ["gf2_128", "gf2_256"];
 const HASHES: [&str; 2] = ["blake3", "keccak256"];
 const GROWTH_RUNS: usize = 32;
 const GROWTH_VERDICT: &str = "sim PASS: growth, ";
+const EXIT_TRAP: i32 = 134;
+const TRAP_MARKS: [&str; 2] = ["panicked", "run.mjs:"];
+const TRAP_REPORT: &str = ": RuntimeError: ";
+const INVALID_PROOF: &str = "error: invalid proof";
+const TOO_SHORT: &str = "error: invalid proof: the proof is too short";
+const UNKNOWN_KEY: &str = "error: unknown field `extra`";
+const EMPTY_DOCUMENT: &str = "error: EOF while parsing";
+const BOGUS_ISA: &str = "error: invalid value 'bogus'";
+const LATER_STAGE_FILE: &str = "later-stage.json";
+const LATER_STAGE_PARAMETERS: &str = "{\"num_variables\":12,\"stages\":[{\"folding\":2,\"domain_size\":4096,\"queries\":3},{\"folding\":10,\"domain_size\":131072,\"queries\":3}],\"security_bits\":1,\"pow_bits\":0,\"johnson_slack\":0.02}";
+const WIDE_OPENING_FOLDING: u64 = 24;
+const WIDE_OPENING_PATH_DIGESTS: u64 = 12;
+const WIDE_OPENING_PROOF_BYTES: u64 = 536_873_056;
+const WIDE_OPENING_ERROR: &str = "error: invalid proof: an opening does not match its commitment";
 
 #[derive(Clone, Copy)]
 struct Target {
@@ -70,8 +84,10 @@ const SIM_CHECKS: [Check; 3] = [
     ("wasm_sim_wasip1_threads", sim_wasip1_threads),
     ("wasm_sim_overflow_checks", sim_overflow_checks),
 ];
-const CLI_CHECKS: [Check; 8] = [
+const CLI_CHECKS: [Check; 10] = [
+    ("wasm_runner_reports_traps", runner_reports_traps),
     ("wasm_cli_round_trip", cli_round_trip),
+    ("wasm_cli_wide_opening", cli_wide_opening),
     ("wasm_cli_proofs_match_native", cli_proofs_match_native),
     ("wasm_cli_threads", cli_threads),
     ("wasm_threads_follow_memory_growth", threads_follow_memory_growth),
@@ -158,6 +174,17 @@ fn exits(output: Output, code: i32, shown: &str) -> Result<Output, String> {
         format!("{shown} exits with {:?}, not with {code}: {stderr}", output.status.code())
     })?;
     Ok(output)
+}
+
+fn refuses(output: &Output, text: &str, shown: &str) -> Result<(), String> {
+    assert!(!text.is_empty() && !shown.is_empty());
+    assert!(TRAP_MARKS.iter().all(|mark| !text.contains(mark)));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let trapped = TRAP_MARKS.iter().any(|mark| stderr.contains(mark));
+    ensure(stderr.contains(text) && !trapped, || {
+        let lines: Vec<&str> = stderr.lines().take(STDERR_LINES_SHOWN).collect();
+        format!("{shown} must print {text:?} and must not trap: it prints {:?}", lines.join(" "))
+    })
 }
 
 impl Driver {
@@ -401,18 +428,26 @@ fn round_trip(driver: &Driver, target: &Target, scratch: &Scratch) -> Result<(),
     ensure(proof.len() > FLIPPED_BYTE, || "the saved proof is short".into())?;
     let mut flipped = proof.clone();
     flipped[FLIPPED_BYTE] ^= 1;
-    for (name, altered) in
-        [("a flipped byte", &flipped[..]), ("a truncated proof", &proof[..proof.len() - 1])]
-    {
+    let refused = |name: &str, text: &str| {
+        let output = driver.cli(target, scratch, &verify, 1).map_err(|e| format!("{name}: {e}"))?;
+        refuses(&output, text, &format!("{} zo0k.wasm verify of {name}", target.triple))
+    };
+    for (name, altered, text) in [
+        ("a flipped byte", &flipped[..], INVALID_PROOF),
+        ("a truncated proof", &proof[..proof.len() - 1], TOO_SHORT),
+    ] {
         write(&proof_file, altered)?;
-        driver.cli(target, scratch, &verify, 1).map_err(|e| format!("{name}: {e}"))?;
+        refused(name, text)?;
     }
     write(&proof_file, &proof)?;
     let statement_file = given_host.join("statement.json");
     let statement = fs::read_to_string(&statement_file).map_err(|e| e.to_string())?;
-    for altered in [statement.replacen('{', "{\"extra\": 1,", 1), String::new()] {
+    for (name, altered, text) in [
+        ("a statement with an unknown key", statement.replacen('{', "{\"extra\": 1,", 1), UNKNOWN_KEY),
+        ("an empty statement", String::new(), EMPTY_DOCUMENT),
+    ] {
         write(&statement_file, altered.as_bytes())?;
-        driver.cli(target, scratch, &verify, 1).map_err(|e| format!("a malformed statement: {e}"))?;
+        refused(name, text)?;
     }
     write(&statement_file, statement.as_bytes())?;
     driver.cli(target, scratch, &verify, 0)?;
@@ -425,6 +460,92 @@ fn cli_round_trip(driver: &Driver) -> Result<String, String> {
         round_trip(driver, target, &scratch)?;
     }
     Ok(format!("{} targets prove for the native verifier and verify native proofs", TARGETS.len()))
+}
+
+fn wide_opening_statement() -> String {
+    let zero = "0".repeat(64);
+    let point = vec![format!("\"{zero}\""); WIDE_OPENING_FOLDING as usize].join(",");
+    let parameters = format!(
+        "{{\"num_variables\":{WIDE_OPENING_FOLDING},\"stages\":[{{\"folding\":{WIDE_OPENING_FOLDING},\
+         \"domain_size\":{},\"queries\":1}}],\"security_bits\":1,\"pow_bits\":0,\"johnson_slack\":0.02}}",
+        1u64 << WIDE_OPENING_PATH_DIGESTS
+    );
+    let statement = format!(
+        "{{\"field\":\"gf2_256\",\"hash\":\"blake3\",\"variant\":\"zero_knowledge\",\
+         \"parameters\":{parameters},\"commitment\":\"{zero}\",\"point\":[{point}],\"value\":\"{zero}\"}}"
+    );
+    assert!(statement.matches(&zero).count() == WIDE_OPENING_FOLDING as usize + 2);
+    assert!(statement.starts_with('{') && statement.ends_with('}'));
+    statement
+}
+
+fn cli_wide_opening(driver: &Driver) -> Result<String, String> {
+    const {
+        let fields = (1 << WIDE_OPENING_FOLDING) + 2 * WIDE_OPENING_FOLDING + 7;
+        assert!(WIDE_OPENING_PROOF_BYTES == 32 * (fields + WIDE_OPENING_PATH_DIGESTS));
+        assert!(WIDE_OPENING_PROOF_BYTES > 1 << 29 && WIDE_OPENING_PROOF_BYTES < 1 << 30);
+    };
+    let scratch = scratch_directory("wasm-wide-opening")?;
+    let directory = scratch.0.join("wide");
+    let failed = |e: std::io::Error| format!("{}: {e}", directory.display());
+    fs::create_dir(&directory).map_err(failed)?;
+    fs::write(directory.join("statement.json"), wide_opening_statement()).map_err(failed)?;
+    let proof = fs::File::create(directory.join("proof.bin")).map_err(failed)?;
+    proof.set_len(WIDE_OPENING_PROOF_BYTES).map_err(failed)?;
+    drop(proof);
+    let native = driver.native("zo0k", &["verify", directory.to_str().ok_or("non-UTF-8 path")?], 1)?;
+    refuses(&native, WIDE_OPENING_ERROR, "zo0k verify of a wide opening")?;
+    let guest = format!("{GUEST_WORK}/wide");
+    for target in &TARGETS {
+        let output = driver.cli(target, &scratch, &["verify", &guest], 1)?;
+        refuses(
+            &output,
+            WIDE_OPENING_ERROR,
+            &format!("{} zo0k.wasm verify of a wide opening", target.triple),
+        )?;
+    }
+    Ok(format!(
+        "a column of 2^{WIDE_OPENING_FOLDING} elements of gf2_256 in {WIDE_OPENING_PROOF_BYTES} zero bytes \
+         is rejected as an invalid proof by the native zo0k and by {} targets",
+        TARGETS.len()
+    ))
+}
+
+fn trap_is_reported(stderr: &str, site: &str, threads: bool) -> bool {
+    assert!(site == "main" || site == "worker");
+    assert!(threads || site == "main");
+    let Some(reported) = stderr.lines().find_map(|line| line.strip_prefix("run.mjs: ")) else {
+        return false;
+    };
+    if !threads {
+        return reported.starts_with(&TRAP_REPORT[2..]);
+    }
+    let thread = reported.strip_prefix("thread ").and_then(|rest| rest.split_once(TRAP_REPORT));
+    let id = thread.and_then(|(id, _)| id.parse::<u32>().ok());
+    if site == "main" { id == Some(0) } else { id.is_some_and(|id| id >= 1) }
+}
+
+fn runner_reports_traps(driver: &Driver) -> Result<String, String> {
+    let cases: [(&Target, &str); 3] =
+        [(&WASIP1, "main"), (&WASIP1_THREADS, "main"), (&WASIP1_THREADS, "worker")];
+    for (target, site) in cases {
+        let command = driver.wasm(&driver.module(target, "sim"), &[], &["--trap", site])?;
+        let shown = format!("{} sim.wasm --trap {site}", target.triple);
+        let output = exits(run_bounded(command, CLI_SECONDS_MAX)?, EXIT_TRAP, &shown)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let panicked = stderr.contains(crate::TRAP_MESSAGE);
+        ensure(panicked && trap_is_reported(&stderr, site, target.threads_limit > 1), || {
+            let lines: Vec<&str> = stderr.lines().take(STDERR_LINES_SHOWN).collect();
+            format!(
+                "{shown} exits with {EXIT_TRAP} and the runner does not report its trap: {:?}",
+                lines.join(" ")
+            )
+        })?;
+    }
+    Ok(format!(
+        "{} traps, one of them on a worker thread, exit with {EXIT_TRAP} and a RuntimeError line of the runner",
+        cases.len()
+    ))
 }
 
 fn proofs_match(driver: &Driver, scratch: &Scratch, name: &str, base: &[&str]) -> Result<usize, String> {
@@ -539,29 +660,42 @@ fn cli_isa_flag(driver: &Driver) -> Result<String, String> {
             let arguments = [&BENCH_SMALL[..], &["--isa", isa.name()]].concat();
             let accepted = ISAS.contains(&isa);
             let output = driver.cli(target, &scratch, &arguments, if accepted { 0 } else { 1 })?;
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let reported = if accepted { document(&output)?.text(&["isa"])? == isa.name() } else { false };
-            ensure(reported || (!accepted && stderr.contains(&available)), || {
-                format!("{} --isa {isa} reports another tier or prints {stderr:?}", target.triple)
-            })?;
+            let shown = format!("{} zo0k.wasm --isa {isa}", target.triple);
+            if accepted {
+                let report = document(&output)?;
+                let reported = report.text(&["isa"])?;
+                ensure(reported == isa.name(), || format!("{shown} reports the tier {reported}"))?;
+            } else {
+                refuses(&output, &available, &shown)?;
+            }
         }
-        driver.cli(target, &scratch, &[&BENCH_SMALL[..], &["--isa", "bogus"]].concat(), 2)?;
+        let bogus = driver.cli(target, &scratch, &[&BENCH_SMALL[..], &["--isa", "bogus"]].concat(), 2)?;
+        refuses(&bogus, BOGUS_ISA, &format!("{} zo0k.wasm --isa bogus", target.triple))?;
     }
     Ok(format!("{} of {} tiers are accepted: {}", ISAS.len(), Isa::ALL.len(), names.join(", ")))
 }
 
 fn cli_address_space(driver: &Driver) -> Result<String, String> {
     let scratch = scratch_directory("wasm-address-space")?;
-    let arguments = ["bench", "--num-variables", "24", "--repeats", "1"];
+    let later_stage = format!("{GUEST_WORK}/{LATER_STAGE_FILE}");
+    fs::write(scratch.0.join(LATER_STAGE_FILE), LATER_STAGE_PARAMETERS).map_err(|e| e.to_string())?;
+    let cases: [&[&str]; 2] = [
+        &["bench", "--num-variables", "24", "--repeats", "1"],
+        &["bench", "--params", &later_stage, "--repeats", "1", "--seed", "1"],
+    ];
     for target in &TARGETS {
-        let module = driver.module(target, "zo0k");
-        let command = driver.wasm(&module, &[(scratch.0.as_path(), GUEST_WORK)], &arguments)?;
-        let shown = format!("{} zo0k.wasm {}", target.triple, arguments.join(" "));
-        let output = exits(run_bounded(command, ADDRESS_SPACE_SECONDS_MAX)?, 1, &shown)?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        ensure(stderr.contains(ADDRESS_SPACE_TEXT), || format!("{shown} prints {stderr:?}"))?;
+        for arguments in cases {
+            let module = driver.module(target, "zo0k");
+            let command = driver.wasm(&module, &[(scratch.0.as_path(), GUEST_WORK)], arguments)?;
+            let shown = format!("{} zo0k.wasm {}", target.triple, arguments.join(" "));
+            let output = exits(run_bounded(command, ADDRESS_SPACE_SECONDS_MAX)?, 1, &shown)?;
+            refuses(&output, ADDRESS_SPACE_TEXT, &shown)?;
+        }
     }
-    Ok(format!("a table of 2^24 elements of gf2_256 is refused within {ADDRESS_SPACE_SECONDS_MAX} s"))
+    Ok(format!(
+        "a table of 2^24 elements of gf2_256 and a second stage of 2^27 are refused within \
+         {ADDRESS_SPACE_SECONDS_MAX} s"
+    ))
 }
 
 fn cli_paper_and_search(driver: &Driver) -> Result<String, String> {

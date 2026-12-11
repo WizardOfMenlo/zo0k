@@ -233,9 +233,18 @@ impl Layout {
         let first = &self.stages[0];
         let table_len = 1u64 << num_variables;
         assert_eq!(first.rows() as u64 * first.main_len as u64, table_len);
-        let codeword_len = first.rows() as u64 * first.domain_size as u64;
-        assert!(codeword_len <= MAX_ORACLE_LEN as u64);
-        field_bytes as u64 * (table_len + codeword_len)
+        assert_eq!(first.aux_len, 0);
+        let held_len = |stage: &Stage| {
+            let rows = stage.rows() as u64;
+            let message_len = rows * (stage.main_len as u64 + stage.aux_len as u64);
+            let codeword_len = rows * stage.domain_size as u64;
+            assert!(message_len >= rows && message_len < codeword_len);
+            assert!(codeword_len <= MAX_ORACLE_LEN as u64);
+            message_len + codeword_len
+        };
+        let held_len_max = self.stages.iter().map(held_len).max().expect("a layout has at least one stage");
+        assert!(held_len_max >= held_len(first) && held_len(first) > table_len);
+        field_bytes as u64 * held_len_max
     }
 
     pub fn message_len(&self) -> usize {

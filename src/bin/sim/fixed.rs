@@ -426,6 +426,51 @@ pub fn address_space() -> Result<(), String> {
             })?;
         }
     }
+    later_stage_address_space()
+}
+
+const LATER_STAGE_NUM_VARIABLES: usize = 12;
+const LATER_STAGE_SCHEDULE: [(usize, usize, usize); 2] = [(2, 1 << 12, 3), (10, 1 << 17, 3)];
+const LATER_STAGE_BYTES_MIN: [(Variant, [u64; 2]); 2] = [
+    (Variant::ZeroKnowledge, [2_147_516_416, 4_295_032_832]),
+    (Variant::Baseline, [2_147_500_032, 4_295_000_064]),
+];
+
+pub fn later_stage_parameters() -> Parameters {
+    let parameters = Parameters {
+        num_variables: LATER_STAGE_NUM_VARIABLES,
+        stages: LATER_STAGE_SCHEDULE
+            .map(|(folding, domain_size, queries)| StageParameters::new(folding, domain_size, queries))
+            .to_vec(),
+        security_bits: 1,
+        pow_bits: 0,
+        base_case_pow_bits: 0,
+        johnson_slack: 0.02,
+    };
+    assert!(parameters.stages.len() == 2);
+    assert!(parameters.stages[0].domain_size < parameters.stages[1].domain_size);
+    parameters
+}
+
+fn later_stage_address_space() -> Result<(), String> {
+    let fields = [Gf2_128::SIZE, Gf2_256::SIZE];
+    let parameters = later_stage_parameters();
+    assert!(fields[0].bytes == 16 && fields[1].bytes == 32);
+    for (variant, recorded) in LATER_STAGE_BYTES_MIN {
+        let layout = Layout::new(&parameters, variant).map_err(error)?;
+        assert!(layout.stages.len() == 2);
+        for (field, bytes_min) in fields.into_iter().zip(recorded) {
+            let needed = layout.prover_bytes_min(parameters.num_variables, field.bytes);
+            let prover =
+                format!("a {variant:?} prover of {} bytes whose second stage is the largest", field.bytes);
+            ensure(needed == bytes_min, || {
+                format!("{prover} needs {needed} bytes at least, not {bytes_min}")
+            })?;
+            ensure((needed > u64::from(u32::MAX)) == (field.bytes == 32), || {
+                format!("{prover} needs {needed} bytes, which is on the wrong side of 2^32")
+            })?;
+        }
+    }
     Ok(())
 }
 

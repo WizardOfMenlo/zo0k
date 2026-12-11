@@ -383,7 +383,14 @@ target/release/zo0k verify out/proof                   # the native verifier rea
 ships. `--dir HOST::GUEST` gives the module a directory of the host under the
 name `GUEST`, `--env NAME=VALUE` gives it a variable, and for the threads
 build the script starts one `Worker` for each thread that the module asks
-for. wasmtime runs the single-thread build as it is. wasmtime 51 no longer
+for. A directory given with `--dir` is not a boundary: `node:wasi` refuses
+`..` out of it but follows a symbolic link inside it to wherever the link
+points, for reads and for writes. The node host is for modules you trust, and
+a module you do not trust belongs in a runtime that confines it, such as
+wasmtime. When the module traps, and a Rust panic is a trap, the script
+prints a line `run.mjs: ... RuntimeError: ...` and exits with 134; the gate
+pins both, for the main thread and for a worker. wasmtime runs the
+single-thread build as it is. wasmtime 51 no longer
 supports WASI threads, so the threads build was run in node only. On
 `wasm32-unknown-unknown` there is no source of entropy: `Rng::from_entropy`
 panics there, and the caller makes the prover's randomness with
@@ -532,10 +539,20 @@ the table plus 9 MiB, and it never shrinks: 90 MiB for `2^18` entries of
 `GF(2^256)`, 1.27 GiB for `2^22`, 2.53 GiB for `2^23`, and 2.54 GiB for
 `2^24` entries of `GF(2^128)` (read when `bench --repeats 1` exits, in node
 on the M4 Max with one thread). Those two are the largest standard tables
-that fit. zo0k refuses parameters whose prover needs more than the target can
-address, with `invalid parameters: the prover needs more memory than this
+that fit. Before it commits, zo0k adds up the message and the codeword of each
+stage and refuses the parameters when one stage alone is more than the target
+can address, with `invalid parameters: the prover needs more memory than this
 target can address`: for the standard parameters from `2^24` entries over
-`GF(2^256)` and from `2^25` over `GF(2^128)`. On the M4 Max in node, `2^23`
+`GF(2^256)` and from `2^25` over `GF(2^128)`. That sum is a lower bound
+on what the prover holds: parameters that pass it can still exhaust the
+memory, and then the module traps. The verifier has no such check. It holds
+the proof, a copy of every column it opens, a table of `2^folding` elements
+and a scratch for the leaves it hashes, each of them up to the size of the
+proof. A proof of 512 MiB that opens one column of `2^24` elements of
+`GF(2^256)` is rejected as an invalid proof, and the gate runs that case; a
+statement that folds 25 variables in one stage with a proof of 1 GiB exhausts
+the 4 GiB, and the module traps where the native verifier answers `invalid
+proof`. On the M4 Max in node, `2^23`
 entries of `GF(2^256)` take 20.6 s to commit and 2.3 s to prove on one
 thread, and 2.6 s and 0.41 s on eight (one run each).
 

@@ -43,7 +43,8 @@ const WASM_FRESH_SEEDS: usize = 200;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
-const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --wasm [--fresh N] | sim --growth";
+const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --wasm [--fresh N] | sim --growth | sim --trap main|worker";
+const TRAP_MESSAGE: &str = "sim --trap asks for this panic";
 const UNKNOWN_ISA: &str = "x86_64-avx99";
 const FORCED_CHILD_SEED: u64 = 0xa;
 
@@ -90,6 +91,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("threads_fresh_blocks_follow_memory_growth", growth::fresh_blocks_are_covered),
         ("parameters_address_space", fixed::address_space),
         ("protocol_commit_checks_address_space", fixed_protocol::commit_checks_address_space),
+        ("oracle_leaf_scratch_fits", fixed_protocol::leaf_scratch_fits),
         ("tuning_standard_parameters_recorded", fixed::standard_parameters_recorded),
         ("protocol_schedules_gf2_256_blake3", fixed_protocol::schedules_gf2_256_blake3),
         ("protocol_schedules_gf2_128_blake3", fixed_protocol::schedules_gf2_128_blake3),
@@ -151,6 +153,13 @@ enum Mode {
     Guard(guard::Stage),
     Wasm { fresh: usize },
     Growth,
+    Trap(TrapSite),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrapSite {
+    Main,
+    Worker,
 }
 
 type Replay = (u64, Option<Isa>);
@@ -178,6 +187,8 @@ fn parse_mode(words: &[&str]) -> Result<Mode, String> {
         ["--wasm"] => Ok(Mode::Wasm { fresh: WASM_FRESH_SEEDS }),
         ["--wasm", "--fresh", count] => Ok(Mode::Wasm { fresh: number(count)? as usize }),
         ["--growth"] => Ok(Mode::Growth),
+        ["--trap", "main"] => Ok(Mode::Trap(TrapSite::Main)),
+        ["--trap", "worker"] => Ok(Mode::Trap(TrapSite::Worker)),
         _ => Err(format!("unknown arguments {words:?}")),
     }
 }
@@ -220,6 +231,9 @@ fn parse_arguments(arguments: &[String]) -> Result<(Mode, Option<Isa>), String> 
     }
     if mode == Mode::Growth {
         return Err("--growth takes no --isa".into());
+    }
+    if matches!(mode, Mode::Trap(_)) {
+        return Err("--trap takes no --isa".into());
     }
     Ok((mode, Some(isa)))
 }
@@ -369,9 +383,11 @@ fn corpus_tokens() -> Result<(), String> {
 fn argument_forms() -> Result<(), String> {
     const { assert!(GATE_FRESH_SEEDS != 50 && HUNT_SECONDS_DEFAULT != 20 && WASM_FRESH_SEEDS != 50) };
     let portable = Some(Isa::Portable);
-    let accepted: [(&[&str], Mode, Option<Isa>); 9] = [
+    let accepted: [(&[&str], Mode, Option<Isa>); 11] = [
         (&["--wasm"], Mode::Wasm { fresh: WASM_FRESH_SEEDS }, None),
         (&["--growth"], Mode::Growth, None),
+        (&["--trap", "main"], Mode::Trap(TrapSite::Main), None),
+        (&["--trap", "worker"], Mode::Trap(TrapSite::Worker), None),
         (&["--wasm", "--fresh", "50"], Mode::Wasm { fresh: 50 }, None),
         (&["--fresh", "50"], Mode::Gate { fresh: 50 }, None),
         (&["--isa", "portable"], Mode::Gate { fresh: GATE_FRESH_SEEDS }, portable),
@@ -380,11 +396,14 @@ fn argument_forms() -> Result<(), String> {
         (&["--hunt", "--isa", "portable"], Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }, portable),
         (&["--hunt", "--seconds", "20", "--isa", "portable"], Mode::Hunt { seconds: 20 }, portable),
     ];
-    let rejected: [&[&str]; 10] = [
+    let rejected: [&[&str]; 13] = [
         &["--wasm", "50"],
         &["--isa", "portable", "--wasm"],
         &["--growth", "50"],
         &["--isa", "portable", "--growth"],
+        &["--trap"],
+        &["--trap", "thread"],
+        &["--isa", "portable", "--trap", "main"],
         &["--isa"],
         &["--fresh", "50", "--isa"],
         &["--isa", "portable", "--isa", "portable"],
@@ -618,6 +637,29 @@ fn run_hunt(seconds: u64, forced: Option<Isa>) -> usize {
     0
 }
 
+fn trap(site: TrapSite) {
+    assert!(matches!(site, TrapSite::Main | TrapSite::Worker));
+    assert!(!TRAP_MESSAGE.is_empty());
+    panic!("{TRAP_MESSAGE} on the {site:?} thread");
+}
+
+fn run_trap(site: TrapSite) -> usize {
+    let outcome = match site {
+        TrapSite::Main => {
+            trap(site);
+            Ok(())
+        }
+        TrapSite::Worker => std::thread::Builder::new()
+            .spawn(move || trap(site))
+            .map_err(|e| format!("no worker thread starts: {e}"))
+            .and_then(|worker| worker.join().map_err(|_| "the process outlives the panic".to_string())),
+    };
+    let detail = outcome.err().unwrap_or_else(|| "the panic returned".to_string());
+    assert!(!detail.is_empty());
+    println!("FAIL trap: {detail}");
+    1
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn run_wasm(fresh: usize) -> usize {
     wasm::run(fresh)
@@ -652,6 +694,7 @@ fn main() -> ExitCode {
         Mode::Guard(stage) => return guard::run_child(stage),
         Mode::Wasm { fresh } => run_wasm(fresh),
         Mode::Growth => growth::run(),
+        Mode::Trap(site) => run_trap(site),
     };
     if failures == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

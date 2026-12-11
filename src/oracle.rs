@@ -11,6 +11,7 @@ use crate::transcript::{ProverTranscript, VerifierTranscript};
 const PARALLEL_THRESHOLD: usize = 1 << 12;
 const LEAF_BATCH_MAX: usize = Isa::HASH_LANES_MAX;
 const PARALLEL_LEAF_MIN: usize = 8;
+const POINTER_BITS_MIN: u32 = 16;
 
 pub struct Oracle<F> {
     rows: Vec<Vec<F>>,
@@ -65,34 +66,66 @@ pub struct Opening<F> {
     columns: Vec<Vec<F>>,
 }
 
-fn hash_leaf_slice<H: Hasher, F: Field>(
+pub fn leaf_scratch_batch(lanes: usize, leaves: usize, leaf_len_bytes: u64, pointer_bits: u32) -> usize {
+    assert!((1..=LEAF_BATCH_MAX).contains(&lanes) && leaves >= 1);
+    assert!(leaf_len_bytes >= 8 && (POINTER_BITS_MIN..=u64::BITS).contains(&pointer_bits));
+    let scratch_bytes_max = (1u64 << (pointer_bits - 1)) - 1;
+    let wanted = lanes.min(leaves) as u64;
+    let batch = wanted.min(scratch_bytes_max / leaf_len_bytes) as usize;
+    assert!(batch <= lanes && batch <= leaves);
+    assert!(batch as u128 * u128::from(leaf_len_bytes) <= u128::from(scratch_bytes_max));
+    batch
+}
+
+fn leaf_len_bytes<F: Field>(width: usize, rest_len: usize) -> Option<u64> {
+    let elements = (width as u64).checked_add(rest_len as u64)?;
+    elements.checked_mul(F::BYTES as u64)?.checked_add(8)
+}
+
+fn stream_leaf_slice<H: Hasher, F: Field>(
+    positions: &[usize],
+    columns: &[Vec<F>],
+    rests: &[Vec<F>],
+) -> Vec<(usize, Digest)> {
+    assert!(positions.len() == columns.len() && positions.len() == rests.len());
+    let leaves: Vec<(usize, Digest)> = positions
+        .iter()
+        .zip(columns)
+        .zip(rests)
+        .map(|((&pos, col), rest)| {
+            (pos, merkle::leaf_digest::<H, F>(pos, col.iter().copied().chain(rest.iter().copied())))
+        })
+        .collect();
+    assert!(leaves.len() == positions.len());
+    leaves
+}
+
+pub fn hash_leaf_slice<H: Hasher, F: Field>(
     isa: Isa,
     positions: &[usize],
     columns: &[Vec<F>],
     rests: &[Vec<F>],
     width: usize,
+    pointer_bits: u32,
 ) -> Vec<(usize, Digest)> {
-    assert!(positions.len() == columns.len());
-    assert!(positions.len() == rests.len());
+    assert!(positions.len() == columns.len() && positions.len() == rests.len());
+    assert!((POINTER_BITS_MIN..=usize::BITS).contains(&pointer_bits));
     let Some(first_rest) = rests.first() else {
         return Vec::new();
     };
     let rest_len = first_rest.len();
     let uniform = rests.iter().all(|rest| rest.len() == rest_len);
-    if !uniform {
-        return positions
-            .iter()
-            .zip(columns)
-            .zip(rests)
-            .map(|((&pos, col), rest)| {
-                (pos, merkle::leaf_digest::<H, F>(pos, col.iter().copied().chain(rest.iter().copied())))
-            })
-            .collect();
-    }
-    let leaf_len_bytes = 8 + (width + rest_len) * F::BYTES;
-    let leaf_batch = isa.hash_lanes();
-    assert!(leaf_batch.is_power_of_two() && leaf_batch <= LEAF_BATCH_MAX);
-    let mut scratch = vec![0u8; leaf_batch * leaf_len_bytes];
+    let lanes = isa.hash_lanes();
+    assert!(lanes.is_power_of_two() && lanes <= LEAF_BATCH_MAX);
+    let batched = leaf_len_bytes::<F>(width, rest_len).filter(|_| uniform).and_then(|len_bytes| {
+        let batch = leaf_scratch_batch(lanes, positions.len(), len_bytes, pointer_bits);
+        (batch > 0).then_some((batch, len_bytes as usize))
+    });
+    let Some((leaf_batch, leaf_len_bytes)) = batched else {
+        return stream_leaf_slice::<H, F>(positions, columns, rests);
+    };
+    let scratch_len_bytes = leaf_batch.checked_mul(leaf_len_bytes).expect("the batch was chosen to fit");
+    let mut scratch = vec![0u8; scratch_len_bytes];
     let mut digests = [[0u8; 32]; LEAF_BATCH_MAX];
     let mut leaves = Vec::with_capacity(positions.len());
     let mut done = 0;
@@ -149,7 +182,7 @@ impl<F: Field> Opening<F> {
             parallel::map_range(positions.len(), 1, |index| complete(positions[index], &columns[index]))
         };
         let leaves: Vec<(usize, Digest)> = if positions.len() * width < PARALLEL_THRESHOLD {
-            hash_leaf_slice::<H, F>(isa, &positions, &columns, &rests, width)
+            hash_leaf_slice::<H, F>(isa, &positions, &columns, &rests, width, usize::BITS)
         } else {
             let pieces = parallel::map_pieces(positions.len(), PARALLEL_LEAF_MIN, |range| {
                 hash_leaf_slice::<H, F>(
@@ -158,6 +191,7 @@ impl<F: Field> Opening<F> {
                     &columns[range.clone()],
                     &rests[range],
                     width,
+                    usize::BITS,
                 )
             });
             let mut flat = Vec::with_capacity(positions.len());

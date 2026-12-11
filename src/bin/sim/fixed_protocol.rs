@@ -6,6 +6,10 @@ use crate::prng::Prng;
 use crate::protocol::{Instance, prove, rejected, verify};
 use crate::report::{ensure, skip};
 use crate::threads::{THREAD_CHOICES, ThreadsGuard};
+use zo0k::arch::Isa;
+use zo0k::hash::Digest;
+use zo0k::merkle;
+use zo0k::oracle::{hash_leaf_slice, leaf_scratch_batch};
 use zo0k::parameters::{Parameters, StageParameters, Variant};
 use zo0k::r1cs::{self, R1cs, SparseMatrix};
 use zo0k::tuning::{Analysis, optimize_queries};
@@ -806,7 +810,163 @@ fn commits_check_address_space<F: RsField>(beyond_from: usize) -> Result<(), Str
     Ok(())
 }
 
+fn later_stage_checks_address_space<F: RsField>(fits_narrow: bool) -> Result<(), String> {
+    let parameters = crate::fixed::later_stage_parameters();
+    assert!(parameters.stages.len() == 2);
+    let protocol = WideProtocol::<F>::new(parameters).map_err(|e| e.to_string())?;
+    assert!(protocol.variant() == Variant::ZeroKnowledge);
+    let fits = usize::BITS > 32 || fits_narrow;
+    let expected = if fits {
+        Error::InvalidInput("the table must have 2^num_variables entries")
+    } else {
+        Error::InvalidParameters(ADDRESS_SPACE_ERROR.into())
+    };
+    let checked = protocol.check_address_space();
+    let committed = protocol.commit(Vec::new(), &mut Rng::from_seed([7; 32])).map(|_| ());
+    let prover = format!("{} with a second stage of 2^27 symbols", F::NAME);
+    ensure(checked.is_ok() == fits && (fits || checked == Err(expected.clone())), || {
+        format!("{prover}: the address space check gives {checked:?}")
+    })?;
+    ensure(committed == Err(expected), || format!("{prover}: an empty table gives {committed:?}"))
+}
+
 pub fn commit_checks_address_space() -> Result<(), String> {
     commits_check_address_space::<Gf2_128>(25)?;
-    commits_check_address_space::<Gf2_256>(24)
+    commits_check_address_space::<Gf2_256>(24)?;
+    later_stage_checks_address_space::<Gf2_128>(true)?;
+    later_stage_checks_address_space::<Gf2_256>(false)
+}
+
+const NARROW_POINTER_BITS: u32 = 16;
+const LEAF_COLUMN_BYTES: [usize; 5] = [32, 1 << 12, 1 << 13, 1 << 14, 1 << 15];
+const LEAF_COUNTS: [usize; 3] = [1, 3, 9];
+const LEAF_SWEEP_LANES: [usize; 5] = [1, 2, 4, 8, 16];
+const LEAF_SWEEP_LEAVES: [usize; 5] = [1, 3, 8, 16, 1000];
+const LEAF_SWEEP_OFFSETS: [i64; 7] = [-41, -40, -1, 0, 1, 40, 41];
+const LEAF_SCRATCH_BATCHES: [(u32, usize, usize, u64, usize); 32] = [
+    (32, 8, 8, 1032, 8),
+    (32, 8, 3, 1032, 3),
+    (32, 16, 16, (1 << 27) - 1, 16),
+    (32, 16, 16, 1 << 27, 15),
+    (32, 8, 8, (1 << 28) - 1, 8),
+    (32, 8, 8, 1 << 28, 7),
+    (32, 8, 8, (1 << 29) - 1, 4),
+    (32, 8, 8, 1 << 29, 3),
+    (32, 8, 8, (1 << 29) + 40, 3),
+    (32, 8, 1, (1 << 29) + 40, 1),
+    (32, 16, 2, (1 << 29) + 40, 2),
+    (32, 8, 8, (1 << 30) - 1, 2),
+    (32, 8, 8, 1 << 30, 1),
+    (32, 8, 8, (1 << 30) + 40, 1),
+    (32, 8, 8, (1 << 31) - 1, 1),
+    (32, 8, 8, 1 << 31, 0),
+    (32, 8, 8, (1 << 32) + 320, 0),
+    (64, 8, 8, (1 << 29) + 40, 8),
+    (64, 8, 8, (1 << 32) + 320, 8),
+    (64, 8, 8, (1 << 60) - 1, 8),
+    (64, 8, 8, 1 << 60, 7),
+    (64, 8, 8, (1 << 61) - 1, 4),
+    (64, 8, 8, 1 << 61, 3),
+    (64, 8, 8, (1 << 62) - 1, 2),
+    (64, 8, 8, 1 << 62, 1),
+    (64, 8, 8, (1 << 63) - 1, 1),
+    (64, 8, 8, 1 << 63, 0),
+    (64, 16, 16, u64::MAX, 0),
+    (16, 8, 8, 4095, 8),
+    (16, 8, 8, 4096, 7),
+    (16, 8, 8, 32767, 1),
+    (16, 8, 8, 32768, 0),
+];
+
+fn leaf_scratch_bounds(pointer_bits: u32) -> Result<usize, String> {
+    assert!((NARROW_POINTER_BITS..=64).contains(&pointer_bits));
+    let scratch_bytes_max = (1u128 << (pointer_bits - 1)) - 1;
+    let mut reduced = 0;
+    for shift in 1..=5 {
+        for offset in LEAF_SWEEP_OFFSETS {
+            let around = (1u128 << (pointer_bits - shift)) as i128 + i128::from(offset);
+            let Ok(leaf_len_bytes) = u64::try_from(around) else {
+                continue;
+            };
+            for lanes in LEAF_SWEEP_LANES {
+                for leaves in LEAF_SWEEP_LEAVES {
+                    let batch = leaf_scratch_batch(lanes, leaves, leaf_len_bytes, pointer_bits);
+                    let wanted = lanes.min(leaves);
+                    let fits = batch as u128 * u128::from(leaf_len_bytes) <= scratch_bytes_max;
+                    let next_fits = (batch as u128 + 1) * u128::from(leaf_len_bytes) <= scratch_bytes_max;
+                    ensure(batch <= wanted && fits && (batch == wanted || !next_fits), || {
+                        format!(
+                            "{lanes} lanes hash {leaves} leaves of {leaf_len_bytes} bytes in batches of \
+                             {batch} under pointers of {pointer_bits} bits"
+                        )
+                    })?;
+                    reduced += usize::from(batch < wanted);
+                }
+            }
+        }
+    }
+    Ok(reduced)
+}
+
+fn leaf_paths_agree<F: RsField, H: Hasher>(prng: &mut Prng) -> Result<[usize; 3], String> {
+    let mut paths = [0; 3];
+    for column_bytes in LEAF_COLUMN_BYTES {
+        for (rest_len, count) in [0, 1].into_iter().flat_map(|rest| LEAF_COUNTS.map(|count| (rest, count))) {
+            let width = column_bytes / F::BYTES;
+            let positions: Vec<usize> = (0..count).map(|index| 3 * index + 1).collect();
+            let columns: Vec<Vec<F>> = (0..count).map(|_| uniforms(prng, width)).collect();
+            let rests: Vec<Vec<F>> = (0..count).map(|_| uniforms(prng, rest_len)).collect();
+            let streamed = |index: usize| {
+                let leaf = columns[index].iter().chain(&rests[index]).copied();
+                (positions[index], merkle::leaf_digest::<H, F>(positions[index], leaf))
+            };
+            let expected: Vec<(usize, Digest)> = (0..count).map(streamed).collect();
+            let leaf_len_bytes = 8 + ((width + rest_len) * F::BYTES) as u64;
+            for &isa in Isa::available() {
+                let wanted = isa.hash_lanes().min(count);
+                let batch = leaf_scratch_batch(isa.hash_lanes(), count, leaf_len_bytes, NARROW_POINTER_BITS);
+                paths[usize::from(batch > 0) + usize::from(batch == wanted)] += 1;
+                for pointer_bits in [NARROW_POINTER_BITS, usize::BITS] {
+                    let leaves =
+                        hash_leaf_slice::<H, F>(isa, &positions, &columns, &rests, width, pointer_bits);
+                    ensure(leaves == expected, || {
+                        format!(
+                            "{} {} {isa}: {count} leaves of {leaf_len_bytes} bytes hash to other digests \
+                             under pointers of {pointer_bits} bits than one at a time",
+                            F::NAME,
+                            H::NAME
+                        )
+                    })?;
+                }
+            }
+        }
+    }
+    assert!(paths.iter().sum::<usize>() >= LEAF_COLUMN_BYTES.len() * LEAF_COUNTS.len() * 2);
+    Ok(paths)
+}
+
+pub fn leaf_scratch_fits() -> Result<(), String> {
+    for (pointer_bits, lanes, leaves, leaf_len_bytes, expected) in LEAF_SCRATCH_BATCHES {
+        let batch = leaf_scratch_batch(lanes, leaves, leaf_len_bytes, pointer_bits);
+        ensure(batch == expected, || {
+            format!(
+                "{lanes} lanes hash {leaves} leaves of {leaf_len_bytes} bytes in batches of {batch} under \
+                 pointers of {pointer_bits} bits, not of {expected}"
+            )
+        })?;
+    }
+    for pointer_bits in [NARROW_POINTER_BITS, 32, 64] {
+        let reduced = leaf_scratch_bounds(pointer_bits)?;
+        ensure(reduced > 0, || format!("no batch is reduced under pointers of {pointer_bits} bits"))?;
+    }
+    let mut prng = Prng::new(0x5eed_0108);
+    let paths = [
+        leaf_paths_agree::<Gf2_128, Blake3>(&mut prng)?,
+        leaf_paths_agree::<Gf2_256, Blake3>(&mut prng)?,
+        leaf_paths_agree::<Gf2_128, Keccak256>(&mut prng)?,
+        leaf_paths_agree::<Gf2_256, Keccak256>(&mut prng)?,
+    ];
+    ensure(paths.iter().all(|counts| counts.iter().all(|&count| count > 0)), || {
+        format!("the leaves were streamed, hashed in reduced batches and in whole batches {paths:?} times")
+    })
 }
