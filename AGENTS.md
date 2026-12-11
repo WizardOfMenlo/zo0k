@@ -113,7 +113,7 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
   from the code under test.
 - **The sim uses pub internals.** These are arch, gpu, claim, code_switch,
   mask, witness, sumcheck, base_case, oracle, merkle, transcript, parallel,
-  pages, blake3, keccak and json. If you rename one or narrow its visibility, update the sim.
+  pages, growth, blake3, keccak and json. If you rename one or narrow its visibility, update the sim.
 - **Every ISA tier computes the same thing.** A build runs only the best tier
   the machine has, so a bug in any other tier is invisible to the protocol
   checks. `src/bin/sim/isa.rs` runs every kernel of `zo0k::arch::kernels` on
@@ -205,6 +205,18 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
   another count. On an M4 Max a run takes about 34 s in node and the three
   run side by side: `./check.sh wasm` takes about 4 minutes from an empty
   `target` directory and about 35 s with the builds in place.
+- **A thread of a wasm threads build can see an old memory size.** In node a
+  thread learns that another thread grew the shared memory when it next
+  enters a function, and a bulk copy or fill into the new pages before that
+  traps. `zo0k::growth::GrowthAware` is the global allocator of `zo0k.wasm`
+  and `sim.wasm` on wasm32: after every allocation it compares the end of the
+  block with the size its thread sees, and a growth of zero pages brings the
+  thread up to date. The trap is a race that no single run can rely on, so
+  `sim --growth` runs sixteen threads that allocate and copy and fails on a
+  block that ends beyond the size its thread sees, and
+  `wasm_threads_follow_memory_growth` runs it 32 times in node: without the
+  allocator about half of the runs fail. A new binary that runs on wasm needs
+  the `#[global_allocator]` lines of `src/bin/zo0k/main.rs`.
 - **The wasm kernels use no pointers.** Linear memory has no guard pages, so
   the guard-page check cannot run there. A check that cannot run on wasm is
   named `cli_*` or calls `report::skip`, and a new skip name goes into the
@@ -232,6 +244,7 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
 | The `Cpu` a protocol runs on | `backend` |
 | The `Gpu` a protocol may offload to (Metal, OpenCL on NVIDIA) | `gpu` |
 | Parallelism, JSON, entropy, huge pages | `parallel`, `json`, `entropy`, `pages` |
+| Memory growth under the threads of a wasm build | `growth` |
 | Protocol composition | `lib.rs` |
 | CLI | `src/bin/zo0k/` |
 | Simulator | `src/bin/sim/` |

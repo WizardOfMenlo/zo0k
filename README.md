@@ -501,6 +501,22 @@ times the steady one on the M4 Max and 1.40 times on the EPYC 9965, and a
 whole `bench --repeats 1` process takes 0.630 s, 0.234 s and 0.175 s with 1,
 4 and 8 threads on the M4 Max.
 
+A shared memory grows under every thread at once, but in node 26 a thread can
+go on with the old size after another thread has grown the memory: it learns
+the new size when it next enters a function. A thread that waits for the lock
+of the allocator while another thread grows the memory can come back with a
+block in the new pages, and its next bulk copy into that block traps with
+`memory access out of bounds`. A program that only allocates and copies on
+sixteen threads traps in about half of its runs, on the M4 Max and on the
+EPYC 9965. So `zo0k.wasm` and `sim.wasm` install `zo0k::growth::GrowthAware`
+as their global allocator on wasm32. It compares the end of every new block
+with the memory size its thread sees and, when the block ends beyond it, asks
+for a growth of zero pages, which brings the thread up to date. A program
+that links this crate into a threads build of its own needs the same line.
+With V8's explicit bounds checks (`node --wasm-enforce-bounds-checks`) the
+allocator of wasi-libc traps in the same window before it returns, and zo0k
+does not guard that mode.
+
 ### Memory and limits
 
 A 32-bit target takes at most 31 variables, and a wasm32 memory holds at most

@@ -12,6 +12,7 @@ mod entropy;
 pub mod error;
 pub mod field;
 pub mod gpu;
+pub mod growth;
 pub mod hash;
 pub mod json;
 pub mod keccak;

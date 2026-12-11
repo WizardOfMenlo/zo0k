@@ -33,6 +33,8 @@ const PROOF_SEED: &str = "0x5";
 const PROOF_NUM_VARIABLES: &str = "12";
 const FIELDS: [&str; 2] = ["gf2_128", "gf2_256"];
 const HASHES: [&str; 2] = ["blake3", "keccak256"];
+const GROWTH_RUNS: usize = 32;
+const GROWTH_VERDICT: &str = "sim PASS: growth, ";
 
 #[derive(Clone, Copy)]
 struct Target {
@@ -68,10 +70,11 @@ const SIM_CHECKS: [Check; 3] = [
     ("wasm_sim_wasip1_threads", sim_wasip1_threads),
     ("wasm_sim_overflow_checks", sim_overflow_checks),
 ];
-const CLI_CHECKS: [Check; 7] = [
+const CLI_CHECKS: [Check; 8] = [
     ("wasm_cli_round_trip", cli_round_trip),
     ("wasm_cli_proofs_match_native", cli_proofs_match_native),
     ("wasm_cli_threads", cli_threads),
+    ("wasm_threads_follow_memory_growth", threads_follow_memory_growth),
     ("wasm_cli_isa_flag", cli_isa_flag),
     ("wasm_cli_address_space", cli_address_space),
     ("wasm_cli_paper_and_search", cli_paper_and_search),
@@ -498,6 +501,29 @@ fn cli_threads(driver: &Driver) -> Result<String, String> {
         })?;
     }
     Ok(format!("--threads {asked} gives 1 thread with a notice and {THREADS_ASKED} threads without one"))
+}
+
+fn threads_follow_memory_growth(driver: &Driver) -> Result<String, String> {
+    let module = driver.module(&WASIP1_THREADS, "sim");
+    let mut summary = String::new();
+    for run in 0..GROWTH_RUNS {
+        let output = run_bounded(driver.wasm(&module, &[], &["--growth"])?, CLI_SECONDS_MAX)?;
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let verdict = printed.lines().last().unwrap_or("");
+        ensure(output.status.code() == Some(0) && verdict.starts_with(GROWTH_VERDICT), || {
+            let aborted: Vec<&str> = stderr.lines().take(STDERR_LINES_SHOWN).collect();
+            format!(
+                "run {run} of {} sim.wasm --growth exits with {:?}: {verdict} {}",
+                WASIP1_THREADS.triple,
+                output.status.code(),
+                aborted.join(" ")
+            )
+        })?;
+        summary = verdict[GROWTH_VERDICT.len()..].to_string();
+    }
+    assert!(!summary.is_empty());
+    Ok(format!("{GROWTH_RUNS} runs of sim.wasm --growth pass, the last: {summary}"))
 }
 
 fn cli_isa_flag(driver: &Driver) -> Result<String, String> {

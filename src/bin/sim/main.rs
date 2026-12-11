@@ -10,6 +10,7 @@ mod fixed_protocol;
 mod gpu;
 mod gpu_faults;
 mod gpu_text;
+mod growth;
 mod guard;
 mod hashes;
 mod isa;
@@ -42,11 +43,15 @@ const WASM_FRESH_SEEDS: usize = 200;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
-const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --wasm [--fresh N]";
+const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --wasm [--fresh N] | sim --growth";
 const UNKNOWN_ISA: &str = "x86_64-avx99";
 const FORCED_CHILD_SEED: u64 = 0xa;
 
 type OneOff = (&'static str, fn() -> Result<(), String>);
+
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static ALLOCATOR: zo0k::growth::GrowthAware = zo0k::growth::GrowthAware;
 
 fn one_off_checks() -> Vec<OneOff> {
     vec![
@@ -82,6 +87,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("parallel_threads_limit_is_reachable", threads::threads_limit_is_reachable),
         ("protocol_wide_parameters_reject_short_proofs", fixed_protocol::wide_parameters_reject_short_proofs),
         ("parallel_wide_ranges", threads::wide_ranges),
+        ("threads_fresh_blocks_follow_memory_growth", growth::fresh_blocks_are_covered),
         ("parameters_address_space", fixed::address_space),
         ("protocol_commit_checks_address_space", fixed_protocol::commit_checks_address_space),
         ("tuning_standard_parameters_recorded", fixed::standard_parameters_recorded),
@@ -144,6 +150,7 @@ enum Mode {
     GpuText(Kernel, Dialect),
     Guard(guard::Stage),
     Wasm { fresh: usize },
+    Growth,
 }
 
 type Replay = (u64, Option<Isa>);
@@ -170,6 +177,7 @@ fn parse_mode(words: &[&str]) -> Result<Mode, String> {
         ["--guard", stage] => guard::Stage::from_name(stage).map(Mode::Guard),
         ["--wasm"] => Ok(Mode::Wasm { fresh: WASM_FRESH_SEEDS }),
         ["--wasm", "--fresh", count] => Ok(Mode::Wasm { fresh: number(count)? as usize }),
+        ["--growth"] => Ok(Mode::Growth),
         _ => Err(format!("unknown arguments {words:?}")),
     }
 }
@@ -209,6 +217,9 @@ fn parse_arguments(arguments: &[String]) -> Result<(Mode, Option<Isa>), String> 
     }
     if matches!(mode, Mode::Wasm { .. }) {
         return Err("--wasm takes no --isa".into());
+    }
+    if mode == Mode::Growth {
+        return Err("--growth takes no --isa".into());
     }
     Ok((mode, Some(isa)))
 }
@@ -358,8 +369,9 @@ fn corpus_tokens() -> Result<(), String> {
 fn argument_forms() -> Result<(), String> {
     const { assert!(GATE_FRESH_SEEDS != 50 && HUNT_SECONDS_DEFAULT != 20 && WASM_FRESH_SEEDS != 50) };
     let portable = Some(Isa::Portable);
-    let accepted: [(&[&str], Mode, Option<Isa>); 8] = [
+    let accepted: [(&[&str], Mode, Option<Isa>); 9] = [
         (&["--wasm"], Mode::Wasm { fresh: WASM_FRESH_SEEDS }, None),
+        (&["--growth"], Mode::Growth, None),
         (&["--wasm", "--fresh", "50"], Mode::Wasm { fresh: 50 }, None),
         (&["--fresh", "50"], Mode::Gate { fresh: 50 }, None),
         (&["--isa", "portable"], Mode::Gate { fresh: GATE_FRESH_SEEDS }, portable),
@@ -368,9 +380,11 @@ fn argument_forms() -> Result<(), String> {
         (&["--hunt", "--isa", "portable"], Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }, portable),
         (&["--hunt", "--seconds", "20", "--isa", "portable"], Mode::Hunt { seconds: 20 }, portable),
     ];
-    let rejected: [&[&str]; 8] = [
+    let rejected: [&[&str]; 10] = [
         &["--wasm", "50"],
         &["--isa", "portable", "--wasm"],
+        &["--growth", "50"],
+        &["--isa", "portable", "--growth"],
         &["--isa"],
         &["--fresh", "50", "--isa"],
         &["--isa", "portable", "--isa", "portable"],
@@ -637,6 +651,7 @@ fn main() -> ExitCode {
         Mode::GpuText(kernel, dialect) => gpu_text::print_text(kernel, dialect),
         Mode::Guard(stage) => return guard::run_child(stage),
         Mode::Wasm { fresh } => run_wasm(fresh),
+        Mode::Growth => growth::run(),
     };
     if failures == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

@@ -18,6 +18,10 @@ use zo0k::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+#[cfg(target_arch = "wasm32")]
+#[global_allocator]
+static ALLOCATOR: zo0k::growth::GrowthAware = zo0k::growth::GrowthAware;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FieldChoice {
     Gf2_256,
