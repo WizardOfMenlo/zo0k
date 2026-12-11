@@ -839,7 +839,7 @@ pub(crate) unsafe fn butterfly_slice<L: Lane128>(low: &mut [Gf2_128], high: &mut
         }
         let p = Mul128::<L>::new(twiddle);
         let done = wide_butterfly::<L, false>(low.as_mut_ptr().cast(), high.as_mut_ptr().cast(), len, p);
-        assert!(done == 0 || done == len);
+        assert!(done <= len);
         let (low, high) = (&mut low[done..], &mut high[done..]);
         let (lc, lr) = low.as_chunks_mut::<4>();
         let (hc, hr) = high.as_chunks_mut::<4>();
@@ -875,7 +875,7 @@ unsafe fn butterfly_radix4_nonzero<L: Lane128>(
         let rows =
             [v0.as_mut_ptr().cast(), v1.as_mut_ptr().cast(), v2.as_mut_ptr().cast(), v3.as_mut_ptr().cast()];
         let done = wide_radix4::<L, false>(rows, len, [pw, pw0, pw1]);
-        assert!(done == 0 || done == len);
+        assert!(done <= len);
         let (v0, v1, v2, v3) = (&mut v0[done..], &mut v1[done..], &mut v2[done..], &mut v3[done..]);
         let (c0, r0) = v0.as_chunks_mut::<2>();
         let (c1, r1) = v1.as_chunks_mut::<2>();
@@ -921,7 +921,7 @@ unsafe fn butterfly_radix4_zero_prefix<L: Lane128>(
         let rows =
             [v0.as_mut_ptr().cast(), v1.as_mut_ptr().cast(), v2.as_mut_ptr().cast(), v3.as_mut_ptr().cast()];
         let done = wide_radix4::<L, true>(rows, len, [pw1, pw1, pw1]);
-        assert!(done == 0 || done == len);
+        assert!(done <= len);
         let (v0, v1, v2, v3) = (&mut v0[done..], &mut v1[done..], &mut v2[done..], &mut v3[done..]);
         let (c0, r0) = v0.as_chunks_mut::<4>();
         let (c1, r1) = v1.as_chunks_mut::<4>();
@@ -1540,6 +1540,60 @@ pub(crate) unsafe fn copy_half_radix8_octants_uninit<L: Lane128, H: KernelHooks<
 }
 
 #[inline(always)]
+unsafe fn copy_half_radix8_short_high<L: Lane128, H: KernelHooks<L>>(
+    novel_low: &[Gf2_128],
+    novel_high: &[Gf2_128],
+    dst: &mut [MaybeUninit<Gf2_128>],
+    w_eff: u128,
+    w4: u128,
+    w2: [u128; 2],
+    w1: [u128; 4],
+) {
+    let e = novel_low.len() / 8;
+    let max_hi = novel_high.len();
+    assert!(e >= 1 && novel_low.len() == 8 * e && dst.len() == 8 * e && max_hi < e);
+    let p2_w = w2[0] ^ w2[1];
+    let p4_w = w1[0] ^ w1[2];
+    assert!(w1[1] == (w1[0] ^ p2_w) && w1[3] == (w1[1] ^ p4_w));
+    unsafe {
+        let tw = [
+            Mul128::<L>::new(w4),
+            Mul128::<L>::new(w2[0]),
+            Mul128::<L>::new(w1[0]),
+            Mul128::<L>::new(p2_w),
+            Mul128::<L>::new(p4_w),
+        ];
+        if max_hi > 0 {
+            let low_oct = split_octants_ref(novel_low);
+            let high_oct = split_high_octants(novel_high, e);
+            let mut dst_vec: [&mut [MaybeUninit<Gf2_128>]; 8] = Default::default();
+            let mut rest = &mut *dst;
+            for slot in &mut dst_vec {
+                let (head, tail) = rest.split_at_mut(e);
+                *slot = head;
+                rest = tail;
+            }
+            H::copy_radix8_ragged_128(
+                low_oct,
+                high_oct,
+                &mut dst_vec,
+                0,
+                max_hi,
+                Mul128::<L>::new(w_eff),
+                &tw,
+            );
+        }
+        let tw_pairs = [tw[0].to_pair(), tw[1].to_pair(), tw[2].to_pair(), tw[3].to_pair(), tw[4].to_pair()];
+        let (low_rest, dst_rest) = (&novel_low[max_hi..], &mut dst[max_hi..]);
+        if w4 == 0 && w2[0] == 0 && w1[0] == 0 {
+            H::copy_radix8_strided_8_zero_128(low_rest, e, dst_rest, e, e - max_hi, &tw_pairs);
+        } else {
+            H::copy_radix8_strided_8_nonzero_128(low_rest, e, dst_rest, e, e - max_hi, &tw_pairs);
+        }
+    }
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn copy_half_radix8_partial_uninit<L: Lane128, H: KernelHooks<L>>(
     novel_low: &[Gf2_128],
@@ -1557,58 +1611,7 @@ pub(crate) unsafe fn copy_half_radix8_partial_uninit<L: Lane128, H: KernelHooks<
     assert!(dst.len() == octants * e && novel_high.len() <= half);
     unsafe {
         if octants == 8 && novel_high.len() < e {
-            let p2_w = w2[0] ^ w2[1];
-            let p4_w = w1[0] ^ w1[2];
-            assert!(w1[1] == (w1[0] ^ p2_w) && w1[3] == (w1[1] ^ p4_w));
-            let tw = [
-                Mul128::<L>::new(w4),
-                Mul128::<L>::new(w2[0]),
-                Mul128::<L>::new(w1[0]),
-                Mul128::<L>::new(p2_w),
-                Mul128::<L>::new(p4_w),
-            ];
-            let max_hi = novel_high.len();
-            if max_hi > 0 {
-                let low_oct = split_octants_ref(novel_low);
-                let high_oct = split_high_octants(novel_high, e);
-                let mut dst_vec: [&mut [MaybeUninit<Gf2_128>]; 8] = Default::default();
-                let mut rest = &mut *dst;
-                for slot in &mut dst_vec {
-                    let (head, tail) = rest.split_at_mut(e);
-                    *slot = head;
-                    rest = tail;
-                }
-                H::copy_radix8_ragged_128(
-                    low_oct,
-                    high_oct,
-                    &mut dst_vec,
-                    0,
-                    max_hi,
-                    Mul128::<L>::new(w_eff),
-                    &tw,
-                );
-            }
-            let tw_pairs =
-                [tw[0].to_pair(), tw[1].to_pair(), tw[2].to_pair(), tw[3].to_pair(), tw[4].to_pair()];
-            if w4 == 0 && w2[0] == 0 && w1[0] == 0 {
-                H::copy_radix8_strided_8_zero_128(
-                    &novel_low[max_hi..],
-                    e,
-                    &mut dst[max_hi..],
-                    e,
-                    e - max_hi,
-                    &tw_pairs,
-                );
-            } else {
-                H::copy_radix8_strided_8_nonzero_128(
-                    &novel_low[max_hi..],
-                    e,
-                    &mut dst[max_hi..],
-                    e,
-                    e - max_hi,
-                    &tw_pairs,
-                );
-            }
+            copy_half_radix8_short_high::<L, H>(novel_low, novel_high, dst, w_eff, w4, w2, w1);
             return;
         }
         let low_oct = split_octants_ref(novel_low);
@@ -1757,7 +1760,7 @@ pub(crate) unsafe fn transpose_butterfly_slice<L: Lane128>(
         }
         let p = Mul128::<L>::new(twiddle);
         let done = wide_butterfly::<L, true>(low.as_mut_ptr().cast(), high.as_mut_ptr().cast(), len, p);
-        assert!(done == 0 || done == len);
+        assert!(done <= len);
         let (low, high) = (&mut low[done..], &mut high[done..]);
         let (lc, lr) = low.as_chunks_mut::<4>();
         let (hc, hr) = high.as_chunks_mut::<4>();
@@ -1788,7 +1791,7 @@ pub(crate) unsafe fn transpose_from_low<L: Lane128>(low: &[Gf2_128], high: &mut 
     unsafe {
         let p = Mul128::<L>::new(twiddle);
         let done = wide_scale::<L>(low.as_ptr().cast(), high.as_mut_ptr().cast(), len, p);
-        assert!(done == 0 || done == len);
+        assert!(done <= len);
         let (low, high) = (&low[done..], &mut high[done..]);
         let (lc, lr) = low.as_chunks::<4>();
         let (hc, hr) = high.as_chunks_mut::<4>();
@@ -1819,7 +1822,7 @@ pub(crate) unsafe fn transpose_from_high<L: Lane128>(
     unsafe {
         let p = Mul128::<L>::new(twiddle ^ 1);
         let done = wide_copy_scale::<L>(low.as_mut_ptr().cast(), high.as_mut_ptr().cast(), len, p);
-        assert!(done == 0 || done == len);
+        assert!(done <= len);
         let (low, high) = (&mut low[done..], &mut high[done..]);
         let (lc, lr) = low.as_chunks_mut::<4>();
         let (hc, hr) = high.as_chunks_mut::<4>();
@@ -1861,7 +1864,7 @@ pub(crate) unsafe fn transpose_radix8_outer<L: Lane128>(
         let m1_1 = m1_0.xor(p2);
         let m1 = [m1_0, m1_1, m1_0.xor(p4), m1_1.xor(p4)];
         let done = wide_radix8_twiddles::<L, true>(rows.map(<*mut u128>::cast_const), rows, e, m4, m2, m1);
-        assert!(done == 0 || done == e);
+        assert!(done <= e);
         for i in done..e {
             let mut v: [L::V; 8] = std::array::from_fn(|k| L::load(octants[k][i].0));
             transpose_radix8_8lanes_compact(&mut v, m4, m2_0, m1_0, p2, p4);

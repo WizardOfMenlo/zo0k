@@ -1151,6 +1151,22 @@ macro_rules! define_gf2_isa_kernels {
         ) {
             unsafe { k256::transpose_radix8_outer::<$lane>(values, w4, w2, w1) };
         }
+
+        $($(#[$attr])+)?
+        pub(crate) unsafe fn lane_methods(
+            wide: bool,
+            a: &[u128; lane128::LANES_MAX],
+            b: &[u128; lane128::LANES_MAX],
+            c: &[u128; lane128::LANES_MAX],
+        ) -> lane128::LaneMethods {
+            unsafe {
+                if wide {
+                    lane128::lane_methods::<<$lane as lane128::Lane128>::W>(a, b, c)
+                } else {
+                    lane128::lane_methods::<$lane>(a, b, c)
+                }
+            }
+        }
     };
 }
 pub(crate) use define_gf2_isa_kernels;

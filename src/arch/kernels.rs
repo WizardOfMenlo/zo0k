@@ -1,5 +1,6 @@
+pub use super::gf2::lane128::{LANES_MAX, LaneMethods};
 use super::{CacheProfile, Isa, blake3 as blake3_arch, gf2, keccak as keccak_arch};
-use crate::field::Field;
+use crate::field::{BinaryField, Field};
 use crate::hash::{Blake3, Digest, Domain, Hasher, Keccak256};
 use crate::reed_solomon::{self, RsField};
 use std::any::TypeId;
@@ -114,6 +115,71 @@ pub fn xor_slice<F: Field>(isa: Isa, dst: &mut [F], src: &[F]) {
     assert!(isa.is_supported());
     assert_eq!(dst.len(), src.len());
     gf2::xor_slice(isa, dst, src);
+}
+
+#[inline]
+pub fn butterfly_slice<F: BinaryField>(isa: Isa, low: &mut [F], high: &mut [F], twiddle: u128) {
+    assert!(isa.is_supported());
+    assert_eq!(low.len(), high.len());
+    gf2::butterfly_slice(isa, low, high, twiddle);
+}
+
+#[inline]
+pub fn butterfly_radix4<F: BinaryField>(isa: Isa, rows: [&mut [F]; 4], twiddles: [u128; 3]) {
+    assert!(isa.is_supported());
+    assert!(rows.iter().all(|row| row.len() == rows[0].len()));
+    let [v0, v1, v2, v3] = rows;
+    let [w, w0, w1] = twiddles;
+    gf2::butterfly_radix4(isa, v0, v1, v2, v3, w, w0, w1);
+}
+
+#[inline]
+pub fn transpose_butterfly_slice<F: BinaryField>(isa: Isa, low: &mut [F], high: &mut [F], twiddle: u128) {
+    assert!(isa.is_supported());
+    assert_eq!(low.len(), high.len());
+    gf2::transpose_butterfly_slice(isa, low, high, twiddle);
+}
+
+#[inline]
+pub fn transpose_from_low<F: BinaryField>(isa: Isa, low: &[F], high: &mut [F], twiddle: u128) {
+    assert!(isa.is_supported());
+    assert_eq!(low.len(), high.len());
+    gf2::transpose_from_low(isa, low, high, twiddle);
+}
+
+#[inline]
+pub fn transpose_from_high<F: BinaryField>(isa: Isa, low: &mut [F], high: &mut [F], twiddle: u128) {
+    assert!(isa.is_supported());
+    assert_eq!(low.len(), high.len());
+    gf2::transpose_from_high(isa, low, high, twiddle);
+}
+
+#[inline]
+pub fn transpose_radix8_outer<F: BinaryField>(
+    isa: Isa,
+    values: &mut [F],
+    w4: u128,
+    w2: [u128; 2],
+    w1: [u128; 4],
+) {
+    assert!(isa.is_supported());
+    assert!(values.len() >= 8 && values.len().is_multiple_of(8));
+    assert!(w1[1] == (w1[0] ^ w2[0] ^ w2[1]) && w1[3] == (w1[1] ^ w1[0] ^ w1[2]));
+    gf2::transpose_radix8_outer(isa, values, w4, w2, w1);
+}
+
+#[inline]
+pub fn lane_methods(
+    isa: Isa,
+    wide: bool,
+    a: &[u128; LANES_MAX],
+    b: &[u128; LANES_MAX],
+    c: &[u128; LANES_MAX],
+) -> LaneMethods {
+    assert!(isa.is_supported());
+    let methods = gf2::lane_methods(isa, wide, a, b, c);
+    assert!((1..=LANES_MAX).contains(&methods.lanes) && (wide || methods.lanes == 1));
+    methods
 }
 
 pub fn encode_parts<F: RsField>(isa: Isa, profile: CacheProfile, parts: &[&[F]], len: usize) -> Vec<F> {

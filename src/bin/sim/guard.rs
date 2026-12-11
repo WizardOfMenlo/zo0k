@@ -5,6 +5,7 @@ use std::fmt::{self, Arguments, Display, Formatter};
 use std::hint::black_box;
 use std::process::{ExitCode, ExitStatus};
 use zo0k::arch::{CacheProfile, Isa, kernels};
+use zo0k::field::BinaryField;
 use zo0k::hash::{Digest, Domain};
 use zo0k::{Blake3, Gf2_128, Gf2_256, Hasher, Keccak256, RsField, blake3};
 
@@ -286,6 +287,36 @@ fn updates<F: RsField + Plain>(run: &mut Run, isa: Isa, len: usize) {
     assert!(a.len() == len && e.len() == len);
 }
 
+fn butterflies<F: RsField + BinaryField + Plain>(run: &mut Run, isa: Isa, len: usize) {
+    let Run { regions, side, prng, calls, .. } = run;
+    let [a, b, c, d, e, ..] = regions;
+    let (a, b) = (a.slice::<F>(len), b.slice::<F>(len));
+    let (c, d) = (c.slice::<F>(len), d.slice::<F>(len));
+    let outer = e.slice::<F>(len - len % 8);
+    let w: [u128; 4] = std::array::from_fn(|_| limbs(uniform::<Gf2_128>(prng)).0 | 1);
+    let shape = format!("{len} {} elements {side}", F::NAME);
+    let mut say = |kernel: &str| announce(calls, format_args!("{kernel} of {shape} on {isa}"));
+    say("butterfly_slice");
+    kernels::butterfly_slice(isa, a, b, w[0]);
+    say("transpose_butterfly_slice");
+    kernels::transpose_butterfly_slice(isa, a, b, w[0]);
+    say("transpose_from_low");
+    kernels::transpose_from_low(isa, a, b, w[0]);
+    say("transpose_from_high");
+    kernels::transpose_from_high(isa, a, b, w[0]);
+    say("butterfly_radix4");
+    kernels::butterfly_radix4(isa, [&mut *a, &mut *b, &mut *c, &mut *d], [w[0], w[1], w[2]]);
+    kernels::butterfly_radix4(isa, [&mut *a, &mut *b, &mut *c, &mut *d], [0, 0, w[2]]);
+    if !outer.is_empty() {
+        say("transpose_radix8_outer");
+        let (w2, p4) = ([w[1], w[2]], w[3] ^ 1);
+        let w1 = [w[0], w[0] ^ w2[0] ^ w2[1], w[0] ^ p4, w[0] ^ w2[0] ^ w2[1] ^ p4];
+        kernels::transpose_radix8_outer(isa, outer, w[3], w2, w1);
+    }
+    black_box((&*a, &*d, &*outer));
+    assert!(a.len() == len && d.len() == len && outer.len().is_multiple_of(8));
+}
+
 fn codes<F: RsField + Plain>(run: &mut Run, isa: Isa, len: usize) {
     let Run { regions, side, prng, calls, .. } = run;
     let [a, b, c, d, e, f, g, h, ..] = regions;
@@ -415,9 +446,11 @@ fn field_kernels(run: &mut Run, isa: Isa, len: usize) {
     let calls_before = run.calls;
     reductions::<Gf2_128>(run, isa, len);
     updates::<Gf2_128>(run, isa, len);
+    butterflies::<Gf2_128>(run, isa, len);
     codes::<Gf2_128>(run, isa, len);
     reductions::<Gf2_256>(run, isa, len);
     updates::<Gf2_256>(run, isa, len);
+    butterflies::<Gf2_256>(run, isa, len);
     codes::<Gf2_256>(run, isa, len);
     assert!(len * size_of::<Gf2_256>() <= REGION_BYTES);
     assert!(run.calls > calls_before);

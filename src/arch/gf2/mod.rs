@@ -112,6 +112,17 @@ macro_rules! dispatch_gf2 {
     }};
 }
 
+#[inline]
+pub(crate) fn lane_methods(
+    isa: Isa,
+    wide: bool,
+    a: &[u128; lane128::LANES_MAX],
+    b: &[u128; lane128::LANES_MAX],
+    c: &[u128; lane128::LANES_MAX],
+) -> lane128::LaneMethods {
+    dispatch_gf2!(isa, lane_methods, wide, a, b, c)
+}
+
 pub(crate) mod gf2_128 {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     use super::aarch64;

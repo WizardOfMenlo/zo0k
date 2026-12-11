@@ -1,11 +1,16 @@
 use crate::prng::Prng;
 use crate::report::{Ctx, Failure, ensure};
 use crate::vectors::{FIELD_PRODUCTS_128, FIELD_PRODUCTS_256};
+use zo0k::arch::kernels::{LANES_MAX, LaneMethods};
 use zo0k::arch::{Isa, kernels};
 use zo0k::field::BinaryField;
 use zo0k::{Field, FieldSize, Gf2_128, Gf2_256};
 
 const SAMPLES: usize = 48;
+const MODULUS_LOW: u128 = 0x87;
+const LANE_ROWS: usize = 23;
+const LANE_RANDOM_RUNS: usize = 1024;
+const WIDE_LANES: [(&str, usize); 2] = [("x86_64-avx2-vpclmul", 2), ("x86_64-avx512-vpclmul", 4)];
 const EDGE_OPERANDS: [u128; 14] = [
     0,
     1,
@@ -304,4 +309,181 @@ pub fn known_products() -> Result<(), String> {
     }
     let dense = FIELD_PRODUCTS_128.iter().filter(|row| row.0 == u128::MAX || row.1 == u128::MAX).count();
     ensure(dense >= 2, || "the known products hold no all-ones operand".into())
+}
+
+type Run = [u128; LANES_MAX];
+
+fn carryless_reference(a: u64, b: u64) -> u128 {
+    let mut product = 0u128;
+    for bit in 0..64 {
+        if (b >> bit) & 1 == 1 {
+            product ^= (a as u128) << bit;
+        }
+    }
+    assert!(product >> 127 == 0);
+    assert!(b != 1 || product == a as u128);
+    product
+}
+
+fn wide_product_reference(a: u128, b: u128) -> (u128, u128) {
+    let (mut low, mut high) = (0u128, 0u128);
+    for bit in 0..128 {
+        if (b >> bit) & 1 == 1 {
+            low ^= a << bit;
+            high ^= if bit == 0 { 0 } else { a >> (128 - bit) };
+        }
+    }
+    assert!(high >> 127 == 0);
+    assert!(b != 1 || (low, high) == (a, 0));
+    (low, high)
+}
+
+fn reduce_reference(low: u128, high: u128) -> u128 {
+    let folded = mul_reference_128(high, MODULUS_LOW);
+    assert!(high != 1 || folded == MODULUS_LOW);
+    assert!(high != 0 || folded == 0);
+    low ^ folded
+}
+
+fn lane_reference(a: &Run, b: &Run, c: &Run) -> LaneMethods {
+    let each = |method: &dyn Fn(u128, u128, u128) -> u128| -> Run {
+        std::array::from_fn(|lane| method(a[lane], b[lane], c[lane]))
+    };
+    let reference = LaneMethods {
+        lanes: LANES_MAX,
+        has_carryless_mul: false,
+        zero: [0; LANES_MAX],
+        modulus: [(MODULUS_LOW << 64) | MODULUS_LOW; LANES_MAX],
+        broadcast: [a[0]; LANES_MAX],
+        first: a[0],
+        pack_v: *a,
+        xor: each(&|x, y, _| x ^ y),
+        xor3: each(&|x, y, z| x ^ y ^ z),
+        swap_lanes: each(&|x, _, _| x.rotate_left(64)),
+        zip_lo: each(&|x, y, _| (x as u64 as u128) | ((y as u64 as u128) << 64)),
+        zip_hi: each(&|x, y, _| (x >> 64) | ((y >> 64) << 64)),
+        mul_low: each(&|x, y, _| carryless_reference(x as u64, y as u64)),
+        mul_high: each(&|x, y, _| carryless_reference((x >> 64) as u64, (y >> 64) as u64)),
+        shift_up: each(&|x, _, _| x << 64),
+        shift_down: each(&|x, _, _| x >> 64),
+        split_x7: [each(&|x, _, _| x << 121), each(&|x, _, _| x >> 7)],
+        reduce: each(&|x, y, _| reduce_reference(x, y)),
+        reduce_karatsuba: each(&|x, y, z| reduce_reference(x ^ (y << 64), z ^ (y >> 64))),
+        mul_x121: each(&|x, _, _| mul_reference_128(x, 1 << 121)),
+        full_product: [
+            each(&|x, y, _| wide_product_reference(x, y).0),
+            each(&|x, y, _| wide_product_reference(x, y).1),
+        ],
+        product_karatsuba: each(&|x, y, _| mul_reference_128(x, y)),
+        product_twiddle: each(&|x, y, _| mul_reference_128(x, y)),
+    };
+    assert!(reference.lanes == LANES_MAX && reference.product_karatsuba == reference.product_twiddle);
+    reference
+}
+
+fn lane_rows(methods: &LaneMethods) -> [(&'static str, Run); LANE_ROWS] {
+    let LaneMethods {
+        lanes,
+        has_carryless_mul: _,
+        zero,
+        modulus,
+        broadcast,
+        first,
+        pack_v,
+        xor,
+        xor3,
+        swap_lanes,
+        zip_lo,
+        zip_hi,
+        mul_low,
+        mul_high,
+        shift_up,
+        shift_down,
+        split_x7,
+        reduce,
+        reduce_karatsuba,
+        mul_x121,
+        full_product,
+        product_karatsuba,
+        product_twiddle,
+    } = *methods;
+    assert!((1..=LANES_MAX).contains(&lanes));
+    [
+        ("zero", zero),
+        ("modulus", modulus),
+        ("load", broadcast),
+        ("store", [first, 0, 0, 0]),
+        ("pack_v", pack_v),
+        ("xor", xor),
+        ("xor3", xor3),
+        ("swap_lanes", swap_lanes),
+        ("zip_lo", zip_lo),
+        ("zip_hi", zip_hi),
+        ("mul_low", mul_low),
+        ("mul_high", mul_high),
+        ("shift_up", shift_up),
+        ("shift_down", shift_down),
+        ("split_x7 (low)", split_x7[0]),
+        ("split_x7 (high)", split_x7[1]),
+        ("reduce", reduce),
+        ("reduce_karatsuba", reduce_karatsuba),
+        ("mul_x121", mul_x121),
+        ("full_product (low)", full_product[0]),
+        ("full_product (high)", full_product[1]),
+        ("the carry-less product with a middle term", product_karatsuba),
+        ("the product by a precomputed twiddle", product_twiddle),
+    ]
+}
+
+fn lanes_expected(isa: Isa, wide: bool) -> usize {
+    let lanes =
+        WIDE_LANES.iter().find(|(name, _)| wide && *name == isa.name()).map_or(1, |&(_, lanes)| lanes);
+    assert!((1..=LANES_MAX).contains(&lanes) && (wide || lanes == 1));
+    lanes
+}
+
+fn lane_methods_agree(isa: Isa, wide: bool, runs: &[Run; 3], want: &LaneMethods) -> Result<(), String> {
+    let on = || format!("on the {} lane of {}", if wide { "wide" } else { "narrow" }, isa.name());
+    let got = kernels::lane_methods(isa, wide, &runs[0], &runs[1], &runs[2]);
+    let lanes = lanes_expected(isa, wide);
+    ensure(got.lanes == lanes && got.has_carryless_mul == isa.has_carryless_mul(), || {
+        format!("{} lanes with carry-less multiply {}, {}", got.lanes, got.has_carryless_mul, on())
+    })?;
+    for ((name, got_run), (_, want_run)) in lane_rows(&got).into_iter().zip(lane_rows(want)) {
+        let agrees = got_run[..lanes] == want_run[..lanes] && got_run[lanes..].iter().all(|&lane| lane == 0);
+        ensure(agrees, || {
+            format!("{name} gives {got_run:x?}, not {:x?}, for {runs:x?}, {}", &want_run[..lanes], on())
+        })?;
+    }
+    Ok(())
+}
+
+fn lane_runs_agree(runs: &[Run; 3]) -> Result<(), String> {
+    let want = lane_reference(&runs[0], &runs[1], &runs[2]);
+    assert!(want.first == runs[0][0] && want.pack_v == runs[0]);
+    for &isa in Isa::available() {
+        lane_methods_agree(isa, false, runs, &want)?;
+        lane_methods_agree(isa, true, runs, &want)?;
+    }
+    Ok(())
+}
+
+pub fn lane_methods_match_scalar() -> Result<(), String> {
+    let edge = EDGE_OPERANDS;
+    let run = |first: usize| -> Run { std::array::from_fn(|lane| edge[(first + lane) % edge.len()]) };
+    for i in 0..edge.len() {
+        for j in 0..edge.len() {
+            for k in 0..edge.len() {
+                lane_runs_agree(&[run(i), run(j), run(k)])?;
+            }
+        }
+    }
+    let mut prng = Prng::new(0x5eed_0035);
+    for _ in 0..LANE_RANDOM_RUNS {
+        let runs: [Run; 3] =
+            std::array::from_fn(|_| std::array::from_fn(|_| limbs(special::<Gf2_128>(&mut prng)).0));
+        lane_runs_agree(&runs)?;
+    }
+    let widest = Isa::available().iter().map(|&isa| lanes_expected(isa, true)).max();
+    ensure(widest.is_some_and(|lanes| lanes <= LANES_MAX), || format!("the widest lane has {widest:?} lanes"))
 }

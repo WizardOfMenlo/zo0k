@@ -1035,7 +1035,7 @@ pub(crate) unsafe fn wide_radix8_zero_prefix<L: Lane128>(
     done
 }
 
-pub(crate) const LANES_MAX: usize = 4;
+pub const LANES_MAX: usize = 4;
 
 #[inline(always)]
 pub(crate) unsafe fn fold_lanes<W: Lane128>(v: W::V) -> u128 {
@@ -1171,4 +1171,102 @@ pub(crate) unsafe fn wide_radix4<L: Lane128, const ZERO_PREFIX: bool>(
     let done = runs * lanes;
     assert!(done.is_multiple_of(lanes) && done <= len && len - done < lanes);
     done
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaneMethods {
+    pub lanes: usize,
+    pub has_carryless_mul: bool,
+    pub zero: [u128; LANES_MAX],
+    pub modulus: [u128; LANES_MAX],
+    pub broadcast: [u128; LANES_MAX],
+    pub first: u128,
+    pub pack_v: [u128; LANES_MAX],
+    pub xor: [u128; LANES_MAX],
+    pub xor3: [u128; LANES_MAX],
+    pub swap_lanes: [u128; LANES_MAX],
+    pub zip_lo: [u128; LANES_MAX],
+    pub zip_hi: [u128; LANES_MAX],
+    pub mul_low: [u128; LANES_MAX],
+    pub mul_high: [u128; LANES_MAX],
+    pub shift_up: [u128; LANES_MAX],
+    pub shift_down: [u128; LANES_MAX],
+    pub split_x7: [[u128; LANES_MAX]; 2],
+    pub reduce: [u128; LANES_MAX],
+    pub reduce_karatsuba: [u128; LANES_MAX],
+    pub mul_x121: [u128; LANES_MAX],
+    pub full_product: [[u128; LANES_MAX]; 2],
+    pub product_karatsuba: [u128; LANES_MAX],
+    pub product_twiddle: [u128; LANES_MAX],
+}
+
+#[inline(always)]
+unsafe fn store_lanes<L: Lane128>(v: L::V) -> [u128; LANES_MAX] {
+    const { assert!(L::LANES >= 1 && L::LANES <= LANES_MAX && size_of::<L::V>() == 16 * L::LANES) };
+    let mut lanes = [0u128; LANES_MAX];
+    unsafe { L::store_run(lanes.as_mut_ptr(), v) };
+    assert!(lanes[L::LANES..].iter().all(|&lane| lane == 0));
+    lanes
+}
+
+#[inline(always)]
+unsafe fn product_karatsuba<L: Lane128>(a: L::V, b: L::V) -> L::V {
+    unsafe {
+        let bs = L::swap_lanes(b);
+        let middle = L::xor(L::mul_low(a, bs), L::mul_high(a, bs));
+        L::reduce_karatsuba(L::mul_low(a, b), middle, L::mul_high(a, b))
+    }
+}
+
+#[inline(always)]
+unsafe fn product_twiddle<L: Lane128>(a: L::V, b: L::V) -> L::V {
+    unsafe {
+        let m = L::modulus();
+        let b_x64 = L::xor(L::shift_up(b), L::mul_high(b, m));
+        let (b_lo, b_hi) = (L::pack_v(L::zip_lo(b, b_x64)), L::pack_v(L::zip_hi(b, b_x64)));
+        let low = L::xor(L::mul_low(a, b_lo), L::mul_high(a, b_lo));
+        let middle = L::xor(L::mul_low(a, b_hi), L::mul_high(a, b_hi));
+        L::xor3(low, L::shift_up(middle), L::mul_high(middle, m))
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn lane_methods<L: Lane128>(
+    a: &[u128; LANES_MAX],
+    b: &[u128; LANES_MAX],
+    c: &[u128; LANES_MAX],
+) -> LaneMethods {
+    const { assert!(L::LANES >= 1 && L::LANES <= LANES_MAX) };
+    unsafe {
+        let (x, y, z) = (L::load_run(a.as_ptr()), L::load_run(b.as_ptr()), L::load_run(c.as_ptr()));
+        let (split_low, split_high) = L::split_x7(x);
+        let (product_low, product_high) = L::full_product(x, y);
+        let methods = LaneMethods {
+            lanes: L::LANES,
+            has_carryless_mul: L::HAS_CLMUL,
+            zero: store_lanes::<L>(L::zero()),
+            modulus: store_lanes::<L>(L::modulus()),
+            broadcast: store_lanes::<L>(L::load(a[0])),
+            first: L::store(x),
+            pack_v: store_lanes::<L>(L::pack_v(x)),
+            xor: store_lanes::<L>(L::xor(x, y)),
+            xor3: store_lanes::<L>(L::xor3(x, y, z)),
+            swap_lanes: store_lanes::<L>(L::swap_lanes(x)),
+            zip_lo: store_lanes::<L>(L::zip_lo(x, y)),
+            zip_hi: store_lanes::<L>(L::zip_hi(x, y)),
+            mul_low: store_lanes::<L>(L::mul_low(x, y)),
+            mul_high: store_lanes::<L>(L::mul_high(x, y)),
+            shift_up: store_lanes::<L>(L::shift_up(x)),
+            shift_down: store_lanes::<L>(L::shift_down(x)),
+            split_x7: [store_lanes::<L>(split_low), store_lanes::<L>(split_high)],
+            reduce: store_lanes::<L>(L::reduce(x, y)),
+            reduce_karatsuba: store_lanes::<L>(L::reduce_karatsuba(x, y, z)),
+            mul_x121: store_lanes::<L>(L::mul_x121(x)),
+            full_product: [store_lanes::<L>(product_low), store_lanes::<L>(product_high)],
+            product_karatsuba: store_lanes::<L>(product_karatsuba::<L>(x, y)),
+            product_twiddle: store_lanes::<L>(product_twiddle::<L>(x, y)),
+        };
+        assert!(methods.lanes == L::LANES && methods.has_carryless_mul == L::HAS_CLMUL);
+        methods
+    }
 }

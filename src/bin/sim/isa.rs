@@ -1,9 +1,10 @@
 use crate::algebra::horner;
-use crate::fields::{from_limbs, limbs, mul_reference, special, uniform, uniforms};
+use crate::fields::{from_limbs, limbs, mul_reference, nonzero, special, uniform, uniforms};
 use crate::prng::Prng;
 use crate::report::{Ctx, Failure, ensure};
 use crate::vectors::POW_LADDER_BITS_MIN;
 use zo0k::arch::{CacheProfile, Isa, kernels};
+use zo0k::field::BinaryField;
 use zo0k::hash::{Digest, Domain};
 use zo0k::merkle::leaf_digest;
 use zo0k::{Blake3, Cpu, Field, Gf2_128, Gf2_256, Hasher, Keccak256, RsField};
@@ -42,6 +43,8 @@ const BIT_SERIAL_LEN_MAX: usize = 40;
 const BIT_SERIAL_CODE_LEN_MAX: usize = 160;
 const BIT_SERIAL_POSITIONS: usize = 3;
 const XOR_PHASES: usize = 4;
+const BUTTERFLY_TAIL_LEN_MAX: usize = 40;
+const RADIX4_CLASSES: usize = 4;
 
 fn short_kernel_len(prng: &mut Prng) -> usize {
     let len = match prng.below(4) {
@@ -543,6 +546,150 @@ fn xor_phases<F: Field>(prng: &mut Prng) -> Result<(), String> {
     Ok(())
 }
 
+fn twiddle(prng: &mut Prng) -> u128 {
+    let drawn = match prng.below(8) {
+        0 => 0,
+        1 => 1,
+        _ => limbs(uniform::<Gf2_128>(prng)).0,
+    };
+    assert_eq!(limbs(Gf2_128::from_base(drawn)), (drawn, 0));
+    drawn
+}
+
+fn nonzero_twiddle(prng: &mut Prng) -> u128 {
+    let (drawn, high) = limbs(nonzero::<Gf2_128>(prng));
+    assert!(drawn != 0 && high == 0);
+    drawn
+}
+
+fn radix4_twiddles(prng: &mut Prng, class: usize) -> [u128; 3] {
+    assert!(class < RADIX4_CLASSES);
+    let twiddles = match class {
+        0 => [0, 0, nonzero_twiddle(prng)],
+        1 | 2 => [nonzero_twiddle(prng), nonzero_twiddle(prng), nonzero_twiddle(prng)],
+        _ => [twiddle(prng), twiddle(prng), twiddle(prng)],
+    };
+    assert!(class != 0 || (twiddles[0] == 0 && twiddles[1] == 0 && twiddles[2] != 0));
+    twiddles
+}
+
+fn outer_twiddles(prng: &mut Prng) -> (u128, [u128; 2], [u128; 4]) {
+    let (w4, w2) = (twiddle(prng), [twiddle(prng), twiddle(prng)]);
+    let (first, third) = (twiddle(prng), twiddle(prng));
+    let w1 = [first, first ^ w2[0] ^ w2[1], third, third ^ w2[0] ^ w2[1]];
+    assert!(w1[1] == (w1[0] ^ w2[0] ^ w2[1]) && w1[3] == (w1[1] ^ w1[0] ^ w1[2]));
+    (w4, w2, w1)
+}
+
+fn butterfly_reference<F: BinaryField>(low: &mut [F], high: &mut [F], twiddle: u128) {
+    assert_eq!(low.len(), high.len());
+    let scale = F::from_base(twiddle);
+    for (l, h) in low.iter_mut().zip(high.iter_mut()) {
+        *l += *h * scale;
+        *h += *l;
+    }
+    assert_eq!(limbs(scale), (twiddle, 0));
+}
+
+fn transpose_reference<F: BinaryField>(low: &mut [F], high: &mut [F], twiddle: u128) {
+    assert_eq!(low.len(), high.len());
+    let scale = F::from_base(twiddle);
+    for (l, h) in low.iter_mut().zip(high.iter_mut()) {
+        *l += *h;
+        *h += *l * scale;
+    }
+    assert_eq!(limbs(scale), (twiddle, 0));
+}
+
+type Halves<F> = (Vec<F>, Vec<F>);
+
+fn pair_references<F: BinaryField>(low: &[F], high: &[F], twiddle: u128) -> [Halves<F>; 4] {
+    assert_eq!(low.len(), high.len());
+    let (mut forward, mut transposed) = ((low.to_vec(), high.to_vec()), (low.to_vec(), high.to_vec()));
+    butterfly_reference(&mut forward.0, &mut forward.1, twiddle);
+    transpose_reference(&mut transposed.0, &mut transposed.1, twiddle);
+    let from_low = low.iter().map(|&l| l * F::from_base(twiddle)).collect();
+    let from_high = high.iter().map(|&h| h * F::from_base(twiddle ^ 1)).collect();
+    let references = [forward, transposed, (low.to_vec(), from_low), (high.to_vec(), from_high)];
+    assert!(references.iter().all(|(l, h)| l.len() == low.len() && h.len() == low.len()));
+    references
+}
+
+fn radix4_reference<F: BinaryField>(rows: &[Vec<F>; 4], twiddles: [u128; 3]) -> [Vec<F>; 4] {
+    assert!(rows.iter().all(|row| row.len() == rows[0].len()));
+    let [mut v0, mut v1, mut v2, mut v3] = rows.clone();
+    butterfly_reference(&mut v0, &mut v2, twiddles[0]);
+    butterfly_reference(&mut v1, &mut v3, twiddles[0]);
+    butterfly_reference(&mut v0, &mut v1, twiddles[1]);
+    butterfly_reference(&mut v2, &mut v3, twiddles[2]);
+    assert_eq!(v0.len(), rows[0].len());
+    [v0, v1, v2, v3]
+}
+
+fn butterflies<F: BinaryField>(prng: &mut Prng, len: usize, w: u128, quad: [u128; 3]) -> Result<(), String> {
+    let rows: [Vec<F>; 4] = std::array::from_fn(|_| uniforms(prng, len));
+    let pairs = pair_references(&rows[0], &rows[1], w);
+    let fourth = radix4_reference(&rows, quad);
+    assert!(rows.iter().all(|row| row.len() == len) && fourth.iter().all(|row| row.len() == len));
+    for &isa in Isa::available() {
+        let run = |kernel: &dyn Fn(&mut [F], &mut [F])| {
+            let (mut low, mut high) = (rows[0].clone(), rows[1].clone());
+            kernel(&mut low, &mut high);
+            (low, high)
+        };
+        ensure(run(&|l, h| kernels::butterfly_slice(isa, l, h, w)) == pairs[0], || {
+            label::<F>("butterfly_slice", len, isa)
+        })?;
+        ensure(run(&|l, h| kernels::transpose_butterfly_slice(isa, l, h, w)) == pairs[1], || {
+            label::<F>("transpose_butterfly_slice", len, isa)
+        })?;
+        ensure(run(&|l, h| kernels::transpose_from_low(isa, l, h, w)) == pairs[2], || {
+            label::<F>("transpose_from_low", len, isa)
+        })?;
+        ensure(run(&|l, h| kernels::transpose_from_high(isa, l, h, w)) == pairs[3], || {
+            label::<F>("transpose_from_high", len, isa)
+        })?;
+        let mut values = rows.clone();
+        let [v0, v1, v2, v3] = &mut values;
+        kernels::butterfly_radix4(isa, [v0, v1, v2, v3], quad);
+        ensure(values == fourth, || label::<F>(&format!("butterfly_radix4 with {quad:x?}"), len, isa))?;
+    }
+    Ok(())
+}
+
+fn outer_transposes<F: BinaryField>(prng: &mut Prng, octant_len: usize) -> Result<(), String> {
+    assert!(octant_len >= 1);
+    let base: Vec<F> = uniforms(prng, 8 * octant_len);
+    let (w4, w2, w1) = outer_twiddles(prng);
+    let mut octants: Vec<Vec<F>> = base.chunks(octant_len).map(<[F]>::to_vec).collect();
+    let steps: [(usize, usize, u128); 12] = [
+        (0, 1, w1[0]),
+        (2, 3, w1[1]),
+        (4, 5, w1[2]),
+        (6, 7, w1[3]),
+        (0, 2, w2[0]),
+        (1, 3, w2[0]),
+        (4, 6, w2[1]),
+        (5, 7, w2[1]),
+        (0, 4, w4),
+        (1, 5, w4),
+        (2, 6, w4),
+        (3, 7, w4),
+    ];
+    for (low, high, twiddle) in steps {
+        let (head, tail) = octants.split_at_mut(high);
+        transpose_reference(&mut head[low], &mut tail[0], twiddle);
+    }
+    let expected = octants.concat();
+    assert!(octants.len() == 8 && expected.len() == base.len());
+    for &isa in Isa::available() {
+        let mut values = base.clone();
+        kernels::transpose_radix8_outer(isa, &mut values, w4, w2, w1);
+        ensure(values == expected, || label::<F>("transpose_radix8_outer", base.len(), isa))?;
+    }
+    Ok(())
+}
+
 fn per_field<F: RsField>(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.check("isa_reduction_kernels", reductions::<F>)?;
     ctx.check("isa_update_kernels", updates::<F>)?;
@@ -579,6 +726,15 @@ pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.check("isa_xor_slice_phases", |prng| {
         xor_phases::<Gf2_128>(prng)?;
         xor_phases::<Gf2_256>(prng)
+    })?;
+    ctx.check("isa_butterfly_kernels", |prng| {
+        let (len, octant_len) = (kernel_len(prng), short_kernel_len(prng).max(1));
+        let (w, class) = (twiddle(prng), prng.below(RADIX4_CLASSES));
+        let quad = radix4_twiddles(prng, class);
+        butterflies::<Gf2_128>(prng, len, w, quad)?;
+        outer_transposes::<Gf2_128>(prng, octant_len)?;
+        butterflies::<Gf2_256>(prng, len, w, quad)?;
+        outer_transposes::<Gf2_256>(prng, octant_len)
     })
 }
 
@@ -955,4 +1111,65 @@ pub fn tiers_and_profiles() -> Result<(), String> {
     every_tier_for_field::<Gf2_128>()?;
     every_preset_for_field::<Gf2_256>()?;
     every_preset_for_field::<Gf2_128>()
+}
+
+fn serial_batch_agrees<F: RsField>(prng: &mut Prng, shape: (usize, usize, usize)) -> Result<(), String> {
+    let (rows_count, count, len) = shape;
+    assert!(rows_count >= 1 && count >= 2 && count <= len);
+    let rows: Vec<Vec<F>> = (0..rows_count).map(|_| uniforms(prng, count)).collect();
+    let parts: Vec<[&[F]; 2]> = rows.iter().map(|row| [&row[..count / 2], &row[count / 2..]]).collect();
+    let positions = sampled_positions(prng, count, len);
+    for profile in small_profiles() {
+        let portable: Vec<Vec<F>> =
+            parts.iter().map(|row| kernels::encode_parts(Isa::Portable, profile, row, len)).collect();
+        for &index in &positions {
+            ensure(portable[0][index] == horner(&rows[0], F::point(index)), || {
+                format!("{}: a portable encoding of {count} into {len} at {index}", F::NAME)
+            })?;
+        }
+        for &isa in Isa::available() {
+            let encoded = zo0k::parallel::with_single_thread(|| {
+                assert_eq!(zo0k::parallel::threads(), 1);
+                kernels::encode_batch(isa, profile, &parts, len)
+            });
+            ensure(encoded == portable, || {
+                format!(
+                    "{}: a batch of {rows_count} x {count} into {len} at one thread differs from the portable encoding on {} ({})",
+                    F::NAME,
+                    isa.name(),
+                    profile.name
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+pub fn serial_batches() -> Result<(), String> {
+    let mut prng = Prng::new(0x5eed_0033);
+    let n = SMALL_ELEMS;
+    let shapes = [(1, n, n), (1, n, 2 * n), (1, n + 1, 2 * n), (5, n, n), (5, n, 2 * n), (5, n + 1, 2 * n)];
+    assert!(small_profiles().iter().all(|profile| profile.fft_use_fused64::<Gf2_128>(n)));
+    assert!(small_profiles().iter().all(|profile| profile.fft_use_fused64::<Gf2_256>(n)));
+    for shape in shapes {
+        serial_batch_agrees::<Gf2_256>(&mut prng, shape)?;
+        serial_batch_agrees::<Gf2_128>(&mut prng, shape)?;
+    }
+    Ok(())
+}
+
+pub fn butterfly_tails() -> Result<(), String> {
+    let mut prng = Prng::new(0x5eed_0034);
+    const { assert!(BUTTERFLY_TAIL_LEN_MAX > 4 * kernels::LANES_MAX * 2) };
+    for len in 0..=BUTTERFLY_TAIL_LEN_MAX {
+        for class in 0..RADIX4_CLASSES {
+            let w = if class == 0 { twiddle(&mut prng) } else { nonzero_twiddle(&mut prng) };
+            let quad = radix4_twiddles(&mut prng, class);
+            butterflies::<Gf2_128>(&mut prng, len, w, quad)?;
+            butterflies::<Gf2_256>(&mut prng, len, w, quad)?;
+        }
+        outer_transposes::<Gf2_128>(&mut prng, len.max(1))?;
+        outer_transposes::<Gf2_256>(&mut prng, len.max(1))?;
+    }
+    Ok(())
 }
