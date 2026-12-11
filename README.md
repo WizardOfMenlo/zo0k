@@ -104,6 +104,13 @@ CUDA toolkit. Both systems run the same kernel text, and a GPU has to
 reproduce known answers of the CPU before its first search. On other systems
 `Gpu::detect` returns `None`.
 
+In `bench` on such a machine the commit of a small instance can read slower
+with `--gpu` (about 58 ms against 42 ms for `polylog-20` on 13 threads of an
+EPYC 7452) although it runs the same code on the CPU: grinding on the CPU
+leaves the cores at full clock for the commit of the next repeat, and with the
+proofs of work on the GPU a governor that follows the load (`schedutil`) keeps
+them near 2 GHz instead of 3 GHz.
+
 On Linux the prover asks for transparent huge pages for its codewords:
 `zo0k::pages::advise_huge` calls `madvise` with `MADV_HUGEPAGE` on the part of
 a buffer that is aligned to 2 MiB, for buffers of at least 8 MiB. Where the
