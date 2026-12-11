@@ -3,6 +3,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use zo0k::arch::CacheProfile;
 use zo0k::arch::Isa;
+use zo0k::parameters::MAX_NUM_VARIABLES;
+use zo0k::tuning::STANDARD_MAX_NUM_VARIABLES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -96,7 +98,7 @@ const SOURCE: &[Spec] = &[
     Spec::new(
         "num-variables",
         "N",
-        Kind::Range { min: 1, max: 33 },
+        Kind::Range { min: 1, max: STANDARD_MAX_NUM_VARIABLES },
         "Standard parameters for tables of 2^N entries",
     ),
     Spec::new(
@@ -207,7 +209,13 @@ const PAPER: &[Spec] = &[
 ];
 
 const SEARCH: &[Spec] = &[
-    Spec::new("num-variables", "N", Kind::Range { min: 1, max: 40 }, "Tables have 2^N entries").required(),
+    Spec::new(
+        "num-variables",
+        "N",
+        Kind::Range { min: 1, max: MAX_NUM_VARIABLES },
+        "Tables have 2^N entries",
+    )
+    .required(),
     Spec::new(
         "stages",
         "STAGES",

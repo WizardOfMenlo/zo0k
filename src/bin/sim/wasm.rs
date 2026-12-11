@@ -49,6 +49,8 @@ const WIDE_OPENING_FOLDING: u64 = 24;
 const WIDE_OPENING_PATH_DIGESTS: u64 = 12;
 const WIDE_OPENING_PROOF_BYTES: u64 = 536_873_056;
 const WIDE_OPENING_ERROR: &str = "error: invalid proof: an opening does not match its commitment";
+const NUM_VARIABLES_32_BIT_MAX: usize = 31;
+const RANGE_COMMANDS: [&[&str]; 3] = [&["bench", "--repeats", "1"], &["analyze"], &["search"]];
 
 #[derive(Clone, Copy)]
 struct Target {
@@ -84,7 +86,7 @@ const SIM_CHECKS: [Check; 3] = [
     ("wasm_sim_wasip1_threads", sim_wasip1_threads),
     ("wasm_sim_overflow_checks", sim_overflow_checks),
 ];
-const CLI_CHECKS: [Check; 10] = [
+const CLI_CHECKS: [Check; 11] = [
     ("wasm_runner_reports_traps", runner_reports_traps),
     ("wasm_cli_round_trip", cli_round_trip),
     ("wasm_cli_wide_opening", cli_wide_opening),
@@ -93,6 +95,7 @@ const CLI_CHECKS: [Check; 10] = [
     ("wasm_threads_follow_memory_growth", threads_follow_memory_growth),
     ("wasm_cli_isa_flag", cli_isa_flag),
     ("wasm_cli_address_space", cli_address_space),
+    ("wasm_cli_num_variables_range", cli_num_variables_range),
     ("wasm_cli_paper_and_search", cli_paper_and_search),
     ("wasm_runner_is_linted", runner_is_linted),
 ];
@@ -695,6 +698,24 @@ fn cli_address_space(driver: &Driver) -> Result<String, String> {
     Ok(format!(
         "a table of 2^24 elements of gf2_256 and a second stage of 2^27 are refused within \
          {ADDRESS_SPACE_SECONDS_MAX} s"
+    ))
+}
+
+fn cli_num_variables_range(driver: &Driver) -> Result<String, String> {
+    let scratch = scratch_directory("wasm-range")?;
+    let beyond = (NUM_VARIABLES_32_BIT_MAX + 1).to_string();
+    let range = format!("expected an integer between 1 and {NUM_VARIABLES_32_BIT_MAX}");
+    for target in &TARGETS {
+        for command in RANGE_COMMANDS {
+            let arguments = [command, &["--num-variables", &beyond]].concat();
+            let shown = format!("{} zo0k.wasm {}", target.triple, arguments.join(" "));
+            refuses(&driver.cli(target, &scratch, &arguments, 2)?, &range, &shown)?;
+        }
+    }
+    assert!(RANGE_COMMANDS.len() * TARGETS.len() == 6 && beyond == "32");
+    Ok(format!(
+        "{} commands refuse --num-variables {beyond} with the range of a 32-bit target, 1 to {NUM_VARIABLES_32_BIT_MAX}",
+        RANGE_COMMANDS.len()
     ))
 }
 

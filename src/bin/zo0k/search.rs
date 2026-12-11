@@ -170,7 +170,7 @@ impl Searcher<'_> {
             .zip(ratios.iter().chain(std::iter::repeat(ratios.last()?)))
             .map(|(&folding, &ratio)| {
                 remaining -= folding;
-                let size = ratio * ((1usize << remaining) + 256) as f64;
+                let size = ratio * ((1u64 << remaining) + 256) as f64;
                 shift((size as usize).clamp(GRID, usize::try_from(MAX_DOMAIN_SIZE).unwrap_or(usize::MAX)), 0)
                     .expect("the size is on the grid")
             })
