@@ -3,6 +3,7 @@ use crate::strip::{Class, Piece};
 
 const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 const TEST_TARGETS: [&str; 2] = ["test", "bench"];
+const QUOTED: &str = "S";
 
 pub fn lex(source: &str) -> Result<Vec<Piece>, String> {
     let bytes = source.as_bytes();
@@ -115,13 +116,21 @@ fn view(source: &str, pieces: &[Piece]) -> String {
             Class::Code => view.push_str(text),
             Class::Comment => {}
             Class::Protected => {
-                view.push('S');
+                view.push_str(bare_name(text).unwrap_or(QUOTED));
                 view.extend(text.chars().filter(|&c| c == '\n'));
             }
         }
     }
     assert_eq!(view.matches('\n').count(), source.matches('\n').count());
     view
+}
+
+fn bare_name(quoted: &str) -> Option<&str> {
+    assert!(quoted.len() >= 2 && quoted.starts_with(['"', '\'']));
+    let name = &quoted[1..quoted.len() - 1];
+    let bare = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    assert!(!bare || !name.contains(['"', '\'', '\n', '[', ']', '.', '=']));
+    bare.then_some(name)
 }
 
 fn manifest_findings(view: &str) -> Vec<Finding> {
@@ -167,15 +176,22 @@ fn header(line: &str) -> (Option<String>, Option<String>) {
     if DEPENDENCY_TABLES.contains(&segments[last]) {
         return (Some(name.to_string()), None);
     }
+    if segments.contains(&QUOTED) {
+        return (None, Some(format!("quoted name in [{name}] that lint cannot read")));
+    }
     (None, None)
 }
 
 fn key(line: &str, table: Option<&str>) -> Option<String> {
     let key = line.split('=').next()?.trim();
-    let first = key.split('.').next()?.trim();
+    let mut segments = key.split('.').map(str::trim);
     match table {
         Some(name) => Some(format!("dependency in [{name}]")),
-        None if DEPENDENCY_TABLES.contains(&first) => Some(format!("dependency in {first}")),
-        None => None,
+        None if segments.clone().any(|segment| segment == QUOTED) => {
+            Some(format!("quoted name in the key {key} that lint cannot read"))
+        }
+        None => segments
+            .find(|segment| DEPENDENCY_TABLES.contains(segment))
+            .map(|segment| format!("dependency in {segment}")),
     }
 }

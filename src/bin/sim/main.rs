@@ -107,6 +107,8 @@ fn one_off_checks() -> Vec<OneOff> {
         ("isa_kernels_stay_in_bounds", guard::kernels_stay_in_bounds),
         ("protocol_recorded_proofs", fixed_protocol::recorded_proofs),
         ("cpu_default_tier_is_confined", confined::default_tier_is_confined),
+        ("cpu_target_features_stay_in_arch", confined::target_features_stay_in_arch),
+        ("cli_lint_rejects_spellings", confined::lint_rejects_spellings),
         ("wasm_kernels_use_no_pointers", confined::wasm_kernels_use_no_pointers),
         ("gpu_proof_of_work_matches_cpu", gpu::searches),
         ("gpu_merkle_matches_cpu", gpu::merkle),

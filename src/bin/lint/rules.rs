@@ -2,6 +2,7 @@ use crate::lexer::{self, Kind};
 
 const TEST_ATTRIBUTES: [&str; 4] = ["test", "bench", "should_panic", "ignore"];
 const TEST_CONFIGURATIONS: [&str; 3] = ["test", "doctest", "doc"];
+const REASON: &str = "reason";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
@@ -88,9 +89,16 @@ fn attribute(tokens: &[Significant], index: usize) -> Option<String> {
     }
     let close = matching(tokens, open)?;
     let inner = &tokens[open + 1..close];
-    let first = inner.first()?.1;
+    let path = inner.iter().take_while(|token| token.0 == Kind::Ident || is_punct(Some(token), ":")).count();
+    let first = inner[..path].iter().rev().find(|token| token.0 == Kind::Ident)?.1;
     let idents: Vec<&str> =
         inner.iter().filter(|token| token.0 == Kind::Ident).map(|token| token.1).collect();
+    assert!(path <= inner.len() && idents.contains(&first));
+    let reasons =
+        inner.windows(2).filter(|pair| pair[0].1 == REASON && is_punct(Some(&pair[1]), "=")).count();
+    if reasons > 0 {
+        return Some(format!("{REASON} in an attribute: a comment"));
+    }
     if TEST_ATTRIBUTES.contains(&first) {
         return Some(format!("#[{first}] attribute"));
     }
@@ -142,7 +150,8 @@ fn matching(tokens: &[Significant], open: usize) -> Option<usize> {
     None
 }
 
-const SCRIPT_MODULE_PREFIX: &str = "node:";
+const SCRIPT_MODULES: [&str; 3] = ["node:fs", "node:wasi", "node:worker_threads"];
+const SCRIPT_LOADERS: [&str; 4] = ["require", "createRequire", "getBuiltinModule", "eval"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Script<'a> {
@@ -172,12 +181,21 @@ pub fn check_script(source: &str) -> Vec<Finding> {
             _ => continue,
         };
         let message = match specifier {
-            Some(text) if text.starts_with(SCRIPT_MODULE_PREFIX) => continue,
-            Some(text) => format!("import of {text:?}, which is not a {SCRIPT_MODULE_PREFIX} module"),
+            Some(text) if SCRIPT_MODULES.contains(&text) => continue,
+            Some(text) => format!("import of {text:?}, which is not one of {SCRIPT_MODULES:?}"),
             None => "import of a computed module".to_string(),
         };
         findings.push(Finding { line: lines.line(offset), message });
     }
+    for &(token, offset) in &tokens {
+        let message = match token {
+            Script::Word(word) if SCRIPT_LOADERS.contains(&word) => format!("{word}: a module loader"),
+            Script::Punct(b'#') => "hash outside a string: a hashbang line or a private name".to_string(),
+            _ => continue,
+        };
+        findings.push(Finding { line: lines.line(offset), message });
+    }
+    assert!(findings.len() <= 2 * tokens.len() + source.len());
     findings.sort_by_key(|finding| finding.line);
     findings
 }

@@ -16,6 +16,21 @@ pass() { printf '\ncheck %s: PASS%s\n' "$mode" "${skipped:+ (skipped: $skipped)}
 
 wasm_cargo() { env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS cargo "$@"; }
 
+inline_intrinsics() {
+  local binary="$1" allowed="$2" found
+  if ! command -v nm >/dev/null 2>&1; then
+    skip "nm $binary"
+    return 0
+  fi
+  step "nm: intrinsics of $binary are inline"
+  found="$(nm -C "$binary" | grep 'core::core_arch' | grep -v 'xsave::_xgetbv' | grep -v -- "$allowed" || true)"
+  if [ -n "$found" ]; then
+    echo "$binary calls intrinsics out of line: a kernel uses them without their target feature" >&2
+    echo "$found" >&2
+    exit 1
+  fi
+}
+
 wasm_targets_installed() {
   local sysroot target
   sysroot="$(rustc --print sysroot)"
@@ -105,6 +120,8 @@ if [ "$mode" = quick ]; then
   exit 0
 fi
 
+no_intrinsic='^$'
+portable_intrinsic='pclmulqdq::_mm_clmulepi64_si128'
 machine="$(uname -m)"
 case "$machine" in
   arm64 | aarch64) portable_flags="-C target-feature=-aes,-sha3" ;;
@@ -112,15 +129,22 @@ case "$machine" in
   *) echo "unsupported architecture $machine" >&2; exit 1 ;;
 esac
 if [ "$machine" = x86_64 ]; then
+  inline_intrinsics target/release/zo0k "$no_intrinsic"
+  inline_intrinsics target/release/sim "$no_intrinsic"
   for isa in x86_64-sse-pclmul x86_64-avx2-pclmul x86_64-avx2-vpclmul; do
     step "sim: tier $isa"
-    target/release/sim --isa "$isa" --fresh 200
+    target/release/sim --isa "$isa" --fresh 200 | tee target/check-tier.log
+    if grep -q '^sim SKIP' target/check-tier.log; then skip "sim tier $isa"; fi
   done
 fi
 
 step "sim: portable arithmetic"
 RUSTFLAGS="$portable_flags" CARGO_TARGET_DIR=target/portable cargo build --release --locked --bins
 target/portable/release/sim --fresh 200
+if [ "$machine" = x86_64 ]; then
+  inline_intrinsics target/portable/release/zo0k "$portable_intrinsic"
+  inline_intrinsics target/portable/release/sim "$portable_intrinsic"
+fi
 
 msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
 case "$msrv" in
@@ -142,11 +166,15 @@ if [ "$(uname -s)" = Darwin ] && [ "$machine" = arm64 ]; then
   step "sim: $rosetta_target under Rosetta 2"
   if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
     echo "SKIP: Rosetta 2 is not installed"
+    skip "sim under Rosetta 2"
   elif [ ! -d "$(rustc --print sysroot)/lib/rustlib/$rosetta_target/lib" ]; then
     echo "SKIP: the Rust target $rosetta_target is not installed"
+    skip "sim under Rosetta 2"
   else
     cargo build --release --locked --bins --target "$rosetta_target"
     "target/$rosetta_target/release/sim"
+    inline_intrinsics "target/$rosetta_target/release/zo0k" "$no_intrinsic"
+    inline_intrinsics "target/$rosetta_target/release/sim" "$no_intrinsic"
   fi
 fi
 

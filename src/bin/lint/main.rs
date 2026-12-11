@@ -103,7 +103,8 @@ fn check(root: &Path) -> Result<ExitCode, String> {
         findings.extend(found.into_iter().map(|finding| (shown(root, path), finding)));
     }
     for path in &files.scripts {
-        let finding = Finding { line: 0, message: "script or package outside wasm/run.mjs".to_string() };
+        let message = "file that lint does not list: a script or a package outside wasm/run.mjs";
+        let finding = Finding { line: 0, message: message.to_string() };
         findings.push((shown(root, path), finding));
     }
     findings.sort_by(|a, b| (&a.0, a.1.line).cmp(&(&b.0, b.1.line)));

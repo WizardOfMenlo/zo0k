@@ -8,6 +8,9 @@ const SOURCE_FILES_MIN: usize = 64;
 const SIM_DIR: &str = "bin/sim";
 const LIBRARY_MODULE: &str = "pages.rs";
 const ADVISED_NAMES: [&str; 2] = ["vec_with_capacity", "advise_huge"];
+const ADVISED_PATH: &str = "pages::";
+const ADVISED_CALLS: [&str; 2] = ["(", "::<"];
+const ADVICE: &str = "madvise";
 const ADVISED_SITES: [(&str, usize); 2] = [("bin/zo0k/bench.rs", 1), ("reed_solomon.rs", 3)];
 const HUGE_PAGE_BYTES: usize = 2 << 20;
 const HUGE_ADVISE_BYTES_MIN: usize = 8 << 20;
@@ -151,22 +154,40 @@ fn source_names() -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-fn advised_calls(source: &str) -> usize {
-    ADVISED_NAMES.iter().map(|name| source.matches(name).count()).sum()
+fn advised_calls(source: &str) -> (usize, usize) {
+    let mut calls = 0;
+    for name in ADVISED_NAMES {
+        let path = format!("{ADVISED_PATH}{name}");
+        let tails = source.match_indices(&path).map(|(at, _)| &source[at + path.len()..]);
+        calls += tails.filter(|tail| ADVISED_CALLS.iter().any(|call| tail.starts_with(call))).count();
+    }
+    let named: usize = ADVISED_NAMES.iter().map(|name| source.matches(name).count()).sum();
+    assert!(calls <= named && named <= source.len());
+    (calls, named)
 }
 
 fn large_buffers_are_advised() -> Result<(), String> {
     let example = "let a = Vec::with_capacity(n); let b = pages::vec_with_capacity::<F>(n); \
                    let c: Vec<F> = vec_with_capacity(n); advise_huge(ptr, len_bytes);";
-    ensure(advised_calls(example) == 3, || "the scan misreads a call".into())?;
+    ensure(advised_calls(example) == (1, 3), || "the scan misreads a call".into())?;
+    let renamed = "use zo0k::pages::vec_with_capacity as fresh; let a: Vec<F> = fresh(n); \
+                   pages::advise_huge(ptr, len_bytes);";
+    ensure(advised_calls(renamed) == (1, 2), || "the scan misses a name that is no call".into())?;
     for name in source_names()? {
         let source =
             fs::read_to_string(format!("{SOURCE_DIR}/{name}")).map_err(|e| format!("{name}: {e}"))?;
         let expected =
             ADVISED_SITES.iter().find(|(pinned, _)| *pinned == name).map_or(0, |&(_, count)| count);
-        let found = advised_calls(&source);
-        ensure(found == expected, || {
-            format!("{name} asks for huge pages at {found} allocations, not at {expected}")
+        let (found, named) = advised_calls(&source);
+        ensure(found == expected && named == expected, || {
+            format!(
+                "{name} asks for huge pages at {found} allocations and names {ADVISED_NAMES:?} {named} times, \
+                 not {expected}: each use is a call through {ADVISED_PATH}"
+            )
+        })?;
+        let advice = source.matches(ADVICE).count();
+        ensure(advice == 0, || {
+            format!("{name} names {ADVICE} {advice} times: only {LIBRARY_MODULE} declares it")
         })?;
     }
     Ok(())

@@ -25,6 +25,22 @@ const KECCAK_INSTANCES: [(&str, &str); 2] = [("runs_eight_ways", "avx512"), ("ru
 const AVAILABLE: &str = "fn is_available() -> bool {";
 const STATEMENT_IF: &str = "\n    if ";
 const STATEMENT_END: &str = "\n    }\n";
+const STATEMENT_ELSE: &str = "\n    } else";
+const TIER: &str = "Isa::";
+const TIER_CONSTANT: &str = "Isa::HASH_LANES_MAX";
+const WIDTHS_NAME: &str = "widths";
+const WIDTHS_DEFINITION: &str = "const fn ";
+const WIDTHS_PARAMETER: &str = "(isa: Isa)";
+const WIDTHS_CALL: &str = "(isa)";
+const HASH_WIDTH_DIRS: [&str; 2] = [WIDTH_MODULES_DIR, "keccak/x86_64/"];
+const HASH_WIDTH_MODULES_MIN: usize = 5;
+const GF2_DIR: &str = "gf2/";
+const GF2_MOD: &str = "gf2/mod.rs";
+const GF2_DISPATCH: &str = "macro_rules! dispatch_gf2 {";
+const SCALAR_LANE: &str = "type ScalarLane = ";
+const DECLARATION: &str = "mod ";
+const PARENT: &str = "super::";
+const PARENT_IMPORT: &str = "use super::";
 const WIDE_HASH_FEATURE: &str = "avx512f";
 const WIDE_HASH_LANES: usize = 16;
 const NARROW_HASH_LANES: usize = 8;
@@ -60,30 +76,61 @@ type Arm<'a> = (Vec<&'a str>, &'a str);
 const LANE_IMPL: &str = "impl Lane128 for ";
 const WIDE_LANE: &str = "type W = ";
 const INTRINSIC: &str = "_mm";
-const IMPLIED_FEATURES: [(&str, &str); 2] = [("sse2", "pclmulqdq"), ("avx", "avx2")];
-const INTRINSIC_FEATURES: [(&[&str], &[&str]); 8] = [
+const INTRINSIC_START: char = '_';
+const IMPLIED_FEATURES: [(&str, &str); 6] = [
+    ("sse", "sse4.1"),
+    ("sse2", "sse4.1"),
+    ("sse2", "pclmulqdq"),
+    ("sse2", "avx2"),
+    ("avx", "avx2"),
+    ("avx", "avx512f"),
+];
+const INTRINSIC_FEATURES: [(&[&str], &[&str]); 10] = [
+    (&["sse"], &["_mm_movemask_ps"]),
     (
         &["sse2"],
         &[
+            "_mm_add_epi32",
+            "_mm_and_si128",
+            "_mm_castsi128_ps",
+            "_mm_cmpeq_epi32",
+            "_mm_loadu_si128",
+            "_mm_or_si128",
+            "_mm_set1_epi32",
             "_mm_set1_epi64x",
+            "_mm_setr_epi32",
+            "_mm_setr_epi8",
             "_mm_setzero_si128",
             "_mm_shuffle_epi32",
+            "_mm_slli_epi32",
             "_mm_slli_epi64",
             "_mm_slli_si128",
+            "_mm_srli_epi32",
             "_mm_srli_epi64",
             "_mm_srli_si128",
+            "_mm_storeu_si128",
+            "_mm_unpackhi_epi32",
             "_mm_unpackhi_epi64",
+            "_mm_unpacklo_epi32",
             "_mm_unpacklo_epi64",
             "_mm_xor_si128",
         ],
     ),
+    (&["ssse3"], &["_mm_shuffle_epi8"]),
     (&["pclmulqdq"], &["_mm_clmulepi64_si128"]),
     (
         &["avx"],
         &[
+            "_mm256_castsi256_pd",
+            "_mm256_castsi256_ps",
             "_mm256_castsi256_si128",
             "_mm256_loadu_si256",
+            "_mm256_movemask_pd",
+            "_mm256_movemask_ps",
+            "_mm256_set1_epi32",
             "_mm256_set1_epi64x",
+            "_mm256_setr_epi32",
+            "_mm256_setr_epi64x",
             "_mm256_setzero_si256",
             "_mm256_storeu_si256",
         ],
@@ -91,14 +138,26 @@ const INTRINSIC_FEATURES: [(&[&str], &[&str]); 8] = [
     (
         &["avx2"],
         &[
+            "_mm256_add_epi32",
+            "_mm256_add_epi64",
+            "_mm256_and_si256",
+            "_mm256_andnot_si256",
             "_mm256_broadcastsi128_si256",
+            "_mm256_cmpeq_epi32",
+            "_mm256_cmpeq_epi64",
+            "_mm256_or_si256",
             "_mm256_permute2x128_si256",
             "_mm256_shuffle_epi32",
+            "_mm256_shuffle_epi8",
+            "_mm256_slli_epi32",
             "_mm256_slli_epi64",
             "_mm256_slli_si256",
+            "_mm256_srli_epi32",
             "_mm256_srli_epi64",
             "_mm256_srli_si256",
+            "_mm256_unpackhi_epi32",
             "_mm256_unpackhi_epi64",
+            "_mm256_unpacklo_epi32",
             "_mm256_unpacklo_epi64",
             "_mm256_xor_si256",
         ],
@@ -107,20 +166,33 @@ const INTRINSIC_FEATURES: [(&[&str], &[&str]); 8] = [
     (
         &["avx512f"],
         &[
+            "_mm512_add_epi32",
+            "_mm512_add_epi64",
             "_mm512_broadcast_i32x4",
             "_mm512_castsi512_si128",
+            "_mm512_castsi512_si256",
+            "_mm512_extracti64x4_epi64",
             "_mm512_loadu_si512",
             "_mm512_permutex2var_epi64",
+            "_mm512_rol_epi64",
+            "_mm512_ror_epi32",
+            "_mm512_set1_epi32",
             "_mm512_set1_epi64",
+            "_mm512_setr_epi32",
             "_mm512_setr_epi64",
             "_mm512_setzero_si512",
             "_mm512_shuffle_epi32",
+            "_mm512_shuffle_i32x4",
             "_mm512_shuffle_i64x2",
             "_mm512_slli_epi64",
             "_mm512_srli_epi64",
             "_mm512_storeu_si512",
             "_mm512_ternarylogic_epi64",
+            "_mm512_testn_epi32_mask",
+            "_mm512_testn_epi64_mask",
+            "_mm512_unpackhi_epi32",
             "_mm512_unpackhi_epi64",
+            "_mm512_unpacklo_epi32",
             "_mm512_unpacklo_epi64",
             "_mm512_xor_si512",
         ],
@@ -337,23 +409,50 @@ fn predicate_holds(isa: Isa, text: &str, predicate: &str) -> Result<bool, String
 fn calls_are_guarded(text: &str, predicate: &str, module: &str) -> Result<(), String> {
     assert!(!predicate.is_empty() && predicate.chars().all(is_word));
     assert!(!module.is_empty() && module.chars().all(is_word));
-    let path = format!("{module}::");
     let guard = format!("{STATEMENT_IF}{predicate}(isa) {{\n");
     let mut calls = 0;
-    for (at, _) in text.match_indices(&path) {
-        let tail = &text[at + path.len()..];
-        let item = &tail[..tail.len() - tail.trim_start_matches(is_word).len()];
-        if text[..at].ends_with(is_word) || !tail[item.len()..].starts_with('(') {
+    for at in word_starts(text, module) {
+        let (before, after) = (text[..at].trim_end(), &text[at + module.len()..]);
+        let declared =
+            after.starts_with(';') && before.strip_suffix("mod").is_some_and(|head| !head.ends_with(is_word));
+        let ways = after.strip_prefix(WIDTH_MODULE_WAYS).is_some_and(|rest| !rest.starts_with(is_word));
+        if declared || ways {
             continue;
         }
+        let tail = after.strip_prefix("::").unwrap_or("");
+        let item = &tail[..tail.len() - tail.trim_start_matches(is_word).len()];
+        ensure(!item.is_empty() && tail[item.len()..].starts_with('('), || {
+            format!(
+                "line {} names {module} beside its declaration, {module}{WIDTH_MODULE_WAYS} and a call of a kernel",
+                line_of(text, at)
+            )
+        })?;
         calls += 1;
-        let guarded = text[..at]
-            .rfind(STATEMENT_IF)
-            .is_some_and(|from| text[from..].starts_with(&guard) && !text[from..at].contains(STATEMENT_END));
+        let guarded = text[..at].rfind(STATEMENT_IF).is_some_and(|from| {
+            let block = &text[from..at];
+            text[from..].starts_with(&guard)
+                && !block.contains(STATEMENT_END)
+                && !block.contains(STATEMENT_ELSE)
+        });
         ensure(guarded, || format!("a call of {module}::{item} is not inside a block of {predicate}"))?;
     }
-    assert!(calls <= text.matches(&path).count());
+    assert!(calls <= text.matches(module).count());
     ensure(calls >= 1, || format!("no kernel of {module} is called"))
+}
+
+fn line_of(text: &str, at: usize) -> usize {
+    assert!(at <= text.len() && text.is_char_boundary(at));
+    let line = text[..at].matches('\n').count() + 1;
+    assert!(line >= 1 && line <= text.len() + 1);
+    line
+}
+
+fn named_outside(text: &str, token: &str, regions: &[&str]) -> usize {
+    assert!(!token.is_empty());
+    let bytes = text.as_bytes().as_ptr_range();
+    assert!(regions.iter().all(|region| bytes.contains(&region.as_ptr()) && region.len() <= text.len()));
+    let inside: usize = regions.iter().map(|region| region.matches(token).count()).sum();
+    text.matches(token).count().saturating_sub(inside)
 }
 
 fn keccak_scans_read_examples() -> Result<(), String> {
@@ -380,7 +479,28 @@ fn keccak_scans_read_examples() -> Result<(), String> {
             && calls_are_guarded(inside, "runs", "narrow").is_err()
             && calls_are_guarded(inside, "runs", "ide").is_err(),
         || "the scan misreads the guard of a kernel call".into(),
-    )
+    )?;
+    let other_branch = "\n    if runs(isa) {\n        wide::find(1);\n    } else if isa == Isa::Neon {\n        \
+                        wide::find(0);\n    }\n";
+    let declared = format!("mod wide;\nconst N: usize = wide::WAYS;{inside}");
+    let hidden = ["use wide as other;\n", "use wide::*;\n", "const F: fn() = wide::find;\n"];
+    ensure(
+        calls_are_guarded(other_branch, "runs", "wide").is_err()
+            && calls_are_guarded(&declared, "runs", "wide").is_ok()
+            && hidden
+                .iter()
+                .all(|head| calls_are_guarded(&format!("{head}{inside}"), "runs", "wide").is_err()),
+        || {
+            "the scan misses a kernel call in another branch, or a kernel module that is renamed or imported"
+                .into()
+        },
+    )?;
+    let named = "fn runs(isa: Isa) -> bool {\n    matches!(isa, Isa::Neon)\n}\nfn f(isa: Isa) {\n    \
+                 let isa = Isa::Neon;\n}\n";
+    let body = between(named, "fn runs(isa: Isa) -> bool {", "\n}\n").ok_or("the scan lost its example")?;
+    ensure(named_outside(named, TIER, &[body]) == 1 && named_outside(named, TIER, &[]) == 2, || {
+        "the scan miscounts the tiers that a dispatch names outside its table".into()
+    })
 }
 
 fn scans_read_examples() -> Result<(), String> {
@@ -611,12 +731,39 @@ fn lane_files<'a>(lane: &'a str, sources: &'a [Source]) -> Result<Vec<&'a str>, 
 }
 
 fn intrinsics(text: &str) -> Vec<&str> {
-    let mut found: Vec<&str> =
-        text.split(|c: char| !is_word(c)).filter(|word| word.starts_with(INTRINSIC)).collect();
+    let named = |word: &&str| {
+        let mut letters = word.chars();
+        letters.next() == Some(INTRINSIC_START)
+            && letters.next().is_some_and(|letter| letter.is_ascii_lowercase())
+    };
+    let mut found: Vec<&str> = text.split(|c: char| !is_word(c)).filter(named).collect();
     found.sort_unstable();
     found.dedup();
-    assert!(found.iter().all(|word| word.starts_with(INTRINSIC) && word.chars().all(is_word)));
+    assert!(found.iter().all(|word| word.starts_with(INTRINSIC_START) && word.chars().all(is_word)));
+    assert!(found.iter().all(|word| word.len() >= 2));
     found
+}
+
+fn enabled_intrinsics<'a>(
+    file_name: &str,
+    text: &'a str,
+    enabled_here: &[&str],
+) -> Result<Vec<&'a str>, String> {
+    let found = intrinsics(text);
+    for intrinsic in &found {
+        let row = INTRINSIC_FEATURES.iter().find(|(_, names)| names.contains(intrinsic));
+        let (needed, _) = row.ok_or_else(|| {
+            format!("{file_name}: the sim has no feature row for the intrinsic {intrinsic}")
+        })?;
+        let missing: Vec<&str> =
+            needed.iter().copied().filter(|feature| !is_enabled(feature, enabled_here)).collect();
+        ensure(missing.is_empty(), || {
+            format!("{file_name}, where {intrinsic} needs {missing:?}: its kernels enable {enabled_here:?}")
+        })?;
+    }
+    assert!(found.is_sorted() && found.len() <= text.len());
+    assert!(found.iter().all(|intrinsic| text.contains(intrinsic)));
+    Ok(found)
 }
 
 fn is_enabled(feature: &str, enabled: &[&str]) -> bool {
@@ -633,22 +780,10 @@ fn lane_intrinsics_are_enabled(isa: Isa, sources: &[Source]) -> Result<Vec<&str>
     ensure(lanes.len() == 1, || format!("{name}: {module} expands {} sets of gf2 kernels", lanes.len()))?;
     let mut used = Vec::new();
     for reached in lane_files(lanes[0], sources)? {
-        for intrinsic in intrinsics(source(sources, reached)?) {
-            let row = INTRINSIC_FEATURES.iter().find(|(_, names)| names.contains(&intrinsic));
-            let (needed, _) = row.ok_or_else(|| {
-                format!("{reached}: the sim has no feature row for the intrinsic {intrinsic}")
-            })?;
-            let missing: Vec<&str> =
-                needed.iter().copied().filter(|feature| !is_enabled(feature, &enabled_here)).collect();
-            ensure(missing.is_empty(), || {
-                format!(
-                    "{name}: its lane {} reaches {reached}, where {intrinsic} needs {missing:?}: \
-                     the gf2 kernels of {module} enable {enabled_here:?}",
-                    lanes[0]
-                )
-            })?;
-            used.push(intrinsic);
-        }
+        let found = enabled_intrinsics(reached, source(sources, reached)?, &enabled_here).map_err(|e| {
+            format!("{name}: its lane {} in the gf2 kernels of {module} reaches {e}", lanes[0])
+        })?;
+        used.extend(found);
     }
     ensure(!used.is_empty() || architecture(isa) != "x86_64", || {
         format!("{name}: the scan found no intrinsic that its lane {} reaches", lanes[0])
@@ -705,6 +840,37 @@ fn lane_scans_read_examples() -> Result<(), String> {
         "the scan misreads the modules that a lane names".into()
     })?;
     ensure(intrinsics(wide) == ["_mm512_x", "_mm_y"], || "the scan misreads intrinsics".into())?;
+    let other_prefixes = "let (_, _a1, __m, b_c) = (_pdep_u64(a, b), _kand_mask16::<1>(c), _X, d_e_);";
+    ensure(intrinsics(other_prefixes) == ["_a1", "_kand_mask16", "_pdep_u64"], || {
+        "the scan misses an intrinsic that does not start with _mm".into()
+    })?;
+    ensure(
+        enabled_intrinsics("a.rs", "_mm_xor_si128(a, b)", &["pclmulqdq"]).as_deref()
+            == Ok(&["_mm_xor_si128"][..])
+            && enabled_intrinsics("a.rs", "_mm_xor_si128(a, b)", &["ssse3"]).is_err()
+            && enabled_intrinsics("a.rs", "_pdep_u64(a, b)", &["avx2"]).is_err(),
+        || "the scan misreads the features that an intrinsic needs".into(),
+    )?;
+    let apart = [
+        ("gf2/a.rs".to_string(), "mod b;\nmod c;\nimpl Lane128 for A {\n    type W = b::B;\n}\n".to_string()),
+        ("gf2/a/b.rs".to_string(), "use super::N;\nimpl Lane128 for B {\n}\n".to_string()),
+        ("gf2/a/c.rs".to_string(), "impl Lane128 for C {\n}\nfn bc() {}\n".to_string()),
+    ];
+    let with = |index: usize, tail: &str| {
+        let mut changed = apart.clone();
+        changed[index].1.push_str(tail);
+        width_files_stay_apart(&changed)
+    };
+    ensure(
+        width_files_stay_apart(&apart).is_ok()
+            && with(1, "fn f() { super::c::g() }\n").is_err()
+            && with(1, "fn f() { c::g() }\n").is_err()
+            && with(2, "fn f() { <A as Lane128>::W::g() }\n").is_err()
+            && with(2, "use super::sse;\n").is_err()
+            && with(0, "fn f() { c::g() }\n").is_err()
+            && with(0, "fn f() { bc::g() }\n").is_ok(),
+        || "the scan misses a lane file that names another width".into(),
+    )?;
     ensure(
         is_enabled("avx", &["avx2"])
             && is_enabled("sse2", &["pclmulqdq"])
@@ -715,9 +881,131 @@ fn lane_scans_read_examples() -> Result<(), String> {
     intrinsic_table_is_sound()
 }
 
-fn gf2_lanes_use_enabled_intrinsics(sources: &[Source]) -> Result<(), String> {
-    lane_scans_read_examples()?;
+fn lane_names(text: &str) -> Vec<&str> {
+    let names: Vec<&str> = text
+        .match_indices(LANE_IMPL)
+        .map(|(at, _)| &text[at + LANE_IMPL.len()..])
+        .map(|tail| &tail[..tail.len() - tail.trim_start_matches(is_word).len()])
+        .filter(|name| !name.is_empty())
+        .collect();
+    assert!(names.len() <= text.matches(LANE_IMPL).count());
+    assert!(names.iter().all(|name| name.chars().all(is_word)));
+    names
+}
+
+fn stray_lane_modules(text: &str, module: &str) -> Vec<usize> {
+    let bodies: Vec<std::ops::Range<usize>> = text
+        .match_indices(LANE_IMPL)
+        .map(|(start, _)| start..start + text[start..].find("\n}\n").unwrap_or(text.len() - start))
+        .collect();
+    let stray_lines: Vec<usize> = word_starts(text, module)
+        .into_iter()
+        .filter(|&at| !(text[at + module.len()..].starts_with(';') && text[..at].ends_with(DECLARATION)))
+        .filter(|at| !bodies.iter().any(|body| body.contains(at)))
+        .map(|at| line_of(text, at))
+        .collect();
+    assert!(stray_lines.len() <= text.matches(module).count());
+    assert!(stray_lines.is_sorted());
+    stray_lines
+}
+
+fn width_files_stay_apart(sources: &[Source]) -> Result<(), String> {
+    for (name, text) in sources {
+        let Some((family, module)) = name.strip_suffix(".rs").and_then(|path| path.rsplit_once('/')) else {
+            continue;
+        };
+        if !family.contains('/') {
+            continue;
+        }
+        assert!(!module.is_empty() && name.starts_with(family));
+        let mut foreign: Vec<&str> = Vec::new();
+        for (other, other_text) in
+            sources.iter().filter(|(other, _)| other != name && other.starts_with(family))
+        {
+            let sibling = other.strip_prefix(family).and_then(|rest| rest.strip_prefix('/'));
+            foreign.extend(
+                sibling.and_then(|rest| rest.strip_suffix(".rs")).filter(|word| word.chars().all(is_word)),
+            );
+            foreign.extend(lane_names(other_text));
+        }
+        let named: Vec<&str> =
+            foreign.into_iter().filter(|word| !word_starts(text, word).is_empty()).collect();
+        ensure(named.is_empty(), || {
+            format!(
+                "{name} names {named:?} of another file of {family}: a file there holds the code of one width"
+            )
+        })?;
+        if !name.starts_with(GF2_DIR) {
+            continue;
+        }
+        let modules = text
+            .match_indices(PARENT)
+            .filter(|&(at, _)| !text[at + PARENT.len()..].starts_with(|c: char| c.is_ascii_uppercase()))
+            .count();
+        ensure(modules == 0, || {
+            format!("{name} names {modules} modules of {family}.rs: it takes constants only")
+        })?;
+        let parent = format!("{family}.rs");
+        let stray_lines = stray_lane_modules(source(sources, &parent)?, module);
+        ensure(stray_lines.is_empty(), || {
+            format!(
+                "{parent} names its module {module} on lines {stray_lines:?} outside the lanes: no tier is checked for the features of that use"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn gf2_kernel_modules_enable_the_features(sources: &[Source]) -> Result<(), String> {
+    let mut regions: Vec<(String, String, usize)> = Vec::new();
+    for (isa, _) in TIER_FEATURES {
+        let (module, file_name, region) = gf2_kernels(isa, sources)?;
+        if regions.iter().all(|(_, known, _)| *known != module) {
+            regions.push((file_name, module, region.matches(ATTRIBUTE).count()));
+        }
+    }
+    assert!(!regions.is_empty() && regions.len() <= TIER_FEATURES.len());
+    for (name, text) in sources.iter().filter(|(name, _)| name.starts_with(GF2_DIR)) {
+        let inside: usize =
+            regions.iter().filter(|(file, _, _)| file == name).map(|&(_, _, count)| count).sum();
+        let total = text.matches(ATTRIBUTE).count();
+        ensure(total == inside, || {
+            format!(
+                "{name} holds {total} target_feature attributes, {inside} of them in the kernel modules of \
+                 dispatch_gf2!: a lane and its helpers enable nothing, the tier of the kernel module is checked"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn width_intrinsics_are_enabled(sources: &[Source]) -> Result<Vec<&str>, String> {
     let mut used = Vec::new();
+    let mut modules = 0;
+    for (name, text) in sources {
+        if !HASH_WIDTH_DIRS.iter().any(|directory| name.starts_with(directory)) {
+            continue;
+        }
+        let enabled_here = enabled(name, text)?;
+        ensure(!enabled_here.is_empty(), || format!("{name} enables no target feature"))?;
+        let found =
+            enabled_intrinsics(name, text, &enabled_here).map_err(|e| format!("a width module is {e}"))?;
+        ensure(!found.is_empty(), || format!("{name}: the scan found no intrinsic in a width module"))?;
+        used.extend(found);
+        modules += 1;
+    }
+    assert!(modules <= sources.len());
+    ensure(modules >= HASH_WIDTH_MODULES_MIN, || {
+        format!("the width modules of the hashes moved: {modules} found")
+    })?;
+    Ok(used)
+}
+
+fn kernels_use_enabled_intrinsics(sources: &[Source]) -> Result<(), String> {
+    lane_scans_read_examples()?;
+    width_files_stay_apart(sources)?;
+    gf2_kernel_modules_enable_the_features(sources)?;
+    let mut used = width_intrinsics_are_enabled(sources)?;
     for (isa, _) in TIER_FEATURES {
         used.extend(lane_intrinsics_are_enabled(isa, sources)?);
     }
@@ -726,7 +1014,9 @@ fn gf2_lanes_use_enabled_intrinsics(sources: &[Source]) -> Result<(), String> {
         .flat_map(|(_, names)| names.iter().copied())
         .filter(|name| !used.contains(name))
         .collect();
-    ensure(unused.is_empty(), || format!("the intrinsic table lists {unused:?}, which no gf2 lane uses"))
+    ensure(unused.is_empty(), || {
+        format!("the intrinsic table lists {unused:?}, which no gf2 lane and no width module of a hash uses")
+    })
 }
 
 fn dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> Result<(), String> {
@@ -814,6 +1104,16 @@ fn keccak_dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> R
     let directory = KECCAK_DISPATCH.strip_suffix(".rs").ok_or("the Keccak dispatch is not a Rust file")?;
     let dispatch = source(sources, KECCAK_DISPATCH)?;
     assert!(!directory.is_empty() && KECCAK_INSTANCES.len() <= Isa::ALL.len());
+    let mut predicates = Vec::with_capacity(KECCAK_INSTANCES.len());
+    for (predicate, _) in KECCAK_INSTANCES {
+        let header = format!("fn {predicate}(isa: Isa) -> bool {{");
+        predicates
+            .push(between(dispatch, &header, "\n}\n").ok_or_else(|| format!("the scan lost {predicate}"))?);
+    }
+    let tiers = named_outside(dispatch, TIER, &predicates);
+    ensure(tiers == 0, || {
+        format!("{KECCAK_DISPATCH} names a tier outside its tier predicates: {tiers} uses of {TIER}")
+    })?;
     for (predicate, module) in KECCAK_INSTANCES {
         calls_are_guarded(dispatch, predicate, module).map_err(|e| format!("{KECCAK_DISPATCH}: {e}"))?;
         if !predicate_holds(isa, dispatch, predicate)? {
@@ -891,8 +1191,48 @@ fn width_scan_reads_examples() -> Result<(), String> {
     })
 }
 
+fn stray_width_lists(text: &str) -> Vec<usize> {
+    let mut stray_lines = Vec::new();
+    for at in word_starts(text, WIDTHS_NAME) {
+        let (before, after) = (&text[..at], &text[at + WIDTHS_NAME.len()..]);
+        let defined = before.ends_with(WIDTHS_DEFINITION) && after.starts_with(WIDTHS_PARAMETER);
+        if !(defined || after.starts_with(WIDTHS_CALL)) {
+            stray_lines.push(line_of(text, at));
+        }
+    }
+    assert!(stray_lines.len() <= text.matches(WIDTHS_NAME).count());
+    assert!(stray_lines.is_sorted());
+    stray_lines
+}
+
+fn tiers_take_their_own_widths(dispatch: &str) -> Result<(), String> {
+    let example = "const fn widths(isa: Isa) -> u8 {\n    0\n}\nfn f(isa: Isa) {\n    widths(isa);\n    \
+                   widths(Isa::A);\n    let all = widths;\n    my_widths(Isa::A);\n}\n";
+    ensure(stray_width_lists(example) == [6, 7], || "the scan misreads a use of the table of widths".into())?;
+    let table = between(dispatch, WIDTHS, "\n}\n").ok_or("the scan lost the widths of the BLAKE3 kernels")?;
+    let kernels = between(dispatch, WIDTH_DISPATCH, "\n}\n").ok_or("the scan lost dispatch_width!")?;
+    let stray_lines = stray_width_lists(dispatch);
+    ensure(stray_lines.is_empty(), || {
+        format!(
+            "{BLAKE3_DISPATCH} names widths on lines {stray_lines:?} beside its definition and widths(isa): \
+             a tier takes the widths of its own row"
+        )
+    })?;
+    let widths = named_outside(dispatch, WIDTH, &[table, kernels]);
+    ensure(widths == 0, || {
+        format!(
+            "{BLAKE3_DISPATCH} names a width {widths} times outside the table of widths and dispatch_width!"
+        )
+    })?;
+    let tiers = named_outside(dispatch, TIER, &[table]);
+    ensure(tiers == dispatch.matches(TIER_CONSTANT).count(), || {
+        format!("{BLAKE3_DISPATCH} names a tier outside the table of widths: {tiers} uses of {TIER}")
+    })
+}
+
 fn blake3_widths_stay_behind_dispatch(sources: &[Source]) -> Result<(), String> {
     width_scan_reads_examples()?;
+    tiers_take_their_own_widths(source(sources, BLAKE3_DISPATCH)?)?;
     let modules: Vec<&str> = sources
         .iter()
         .filter_map(|(name, _)| name.strip_prefix(WIDTH_MODULES_DIR)?.strip_suffix(".rs"))
@@ -914,6 +1254,100 @@ fn blake3_widths_stay_behind_dispatch(sources: &[Source]) -> Result<(), String> 
             ensure(named == 0, || {
                 format!(
                     "{file_name} names the width module {module}: only {BLAKE3_DISPATCH} dispatches to it"
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn unquoted(text: &str, word: &str) -> Vec<usize> {
+    let starts: Vec<usize> = word_starts(text, word)
+        .into_iter()
+        .filter(|&at| !(text[..at].ends_with('"') && text[at + word.len()..].starts_with('"')))
+        .collect();
+    assert!(starts.len() <= text.matches(word).count());
+    assert!(starts.is_sorted());
+    starts
+}
+
+fn stray_arch_uses(text: &str, arch: &str) -> Result<Vec<usize>, String> {
+    let dispatch_start = text.find(GF2_DISPATCH).ok_or("the scan lost dispatch_gf2!")?;
+    let dispatch_len =
+        text[dispatch_start..].find("\n}\n").ok_or("the scan lost the end of dispatch_gf2!")?;
+    let dispatch = dispatch_start..dispatch_start + dispatch_len;
+    let mut stray_lines = Vec::new();
+    for at in unquoted(text, arch) {
+        let (before, after) = (&text[..at], &text[at + arch.len()..]);
+        let declared =
+            after.starts_with(';') && (before.ends_with(DECLARATION) || before.ends_with(PARENT_IMPORT));
+        let scalar = before.ends_with(SCALAR_LANE) && after.starts_with("::");
+        let kernel = after.strip_prefix("::").map(|rest| rest.trim_start_matches(is_word));
+        let dispatched =
+            dispatch.contains(&at) && kernel.is_some_and(|rest| rest.starts_with(WIDTH_MODULE_KERNEL));
+        if !(declared || scalar || dispatched) {
+            stray_lines.push(line_of(text, at));
+        }
+    }
+    assert!(stray_lines.len() <= text.matches(arch).count());
+    assert!(stray_lines.is_sorted());
+    Ok(stray_lines)
+}
+
+fn gf2_scan_reads_examples() -> Result<(), String> {
+    let kept = format!(
+        "#[cfg(target_arch = \"a\")]\npub(crate) mod a;\ntype ScalarLane = a::Lane;\n{GF2_DISPATCH}\n    \
+         Isa::A => unsafe {{ a::wide::$fn_name() }},\n}}\nmod f {{\n    use super::a;\n}}\n"
+    );
+    let strays = |tail: &str| stray_arch_uses(&format!("{kept}{tail}"), "a");
+    ensure(strays("") == Ok(vec![]) && strays("fn ab() { ba::wide::f() }\n") == Ok(vec![]), || {
+        "the scan rejects an architecture module that is only dispatched".into()
+    })?;
+    let hidden = [
+        "fn f() { unsafe { a::wide::f() } }\n",
+        "use super::a as b;\n",
+        "use super::a::wide;\n",
+        "use a::*;\n",
+        "fn f() { a::$fn_name() }\n",
+    ];
+    ensure(hidden.iter().all(|tail| strays(tail) == Ok(vec![10])), || {
+        "the scan misses a tier module of gf2 that is named beside dispatch_gf2!".into()
+    })?;
+    ensure(stray_arch_uses("mod a;\n", "a").is_err() && unquoted("\"a\" a \"a b\"", "a") == [4, 7], || {
+        "the scan reads a file without dispatch_gf2!, or misreads a quoted name".into()
+    })
+}
+
+fn gf2_tiers_stay_behind_dispatch(sources: &[Source]) -> Result<(), String> {
+    gf2_scan_reads_examples()?;
+    let dispatch = source(sources, GF2_MOD)?;
+    let mut archs: Vec<&str> = TIER_FEATURES
+        .iter()
+        .filter(|(_, features)| !features.is_empty())
+        .map(|(isa, _)| architecture(*isa))
+        .collect();
+    archs.dedup();
+    assert!(!archs.is_empty() && archs.len() <= TIER_FEATURES.len());
+    for arch in archs {
+        let own = format!("{GF2_DIR}{arch}");
+        source(sources, &format!("{own}.rs"))?;
+        let stray_lines = stray_arch_uses(dispatch, arch)?;
+        ensure(stray_lines.is_empty(), || {
+            format!(
+                "{GF2_MOD} names the module {arch} on lines {stray_lines:?} beside dispatch_gf2!, its declaration, \
+                 its imports and the scalar lane: no tier is checked for the features of that use"
+            )
+        })?;
+        let path = format!("gf2::{arch}");
+        for (name, text) in sources.iter().filter(|(name, _)| name != GF2_MOD && !name.starts_with(&own)) {
+            let named = if name.starts_with(GF2_DIR) {
+                unquoted(text, arch).len()
+            } else {
+                text.matches(&path).count()
+            };
+            ensure(named == 0, || {
+                format!(
+                    "{name} names the gf2 module {arch}: only dispatch_gf2! of {GF2_MOD} reaches its kernels"
                 )
             })?;
         }
@@ -955,6 +1389,7 @@ pub fn tier_features_are_detected() -> Result<(), String> {
     keccak_scans_read_examples()?;
     table_is_nested()?;
     let sources = arch_sources()?;
+    gf2_tiers_stay_behind_dispatch(&sources)?;
     blake3_widths_stay_behind_dispatch(&sources)?;
     for (isa, features) in TIER_FEATURES {
         detection_matches(isa, features, &sources)?;
@@ -963,6 +1398,6 @@ pub fn tier_features_are_detected() -> Result<(), String> {
         keccak_dispatch_matches(isa, features, &sources)?;
         hash_lanes_match(isa, features)?;
     }
-    gf2_lanes_use_enabled_intrinsics(&sources)?;
+    kernels_use_enabled_intrinsics(&sources)?;
     kernels_stay_inside_architectures(&sources)
 }

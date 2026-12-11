@@ -3,9 +3,24 @@ use std::path::{Path, PathBuf};
 
 const SKIPPED: [&str; 3] = ["target", ".git", ".worktrees"];
 const RUNNER: &str = "wasm/run.mjs";
-const SCRIPT_SUFFIXES: [&str; 4] = [".js", ".mjs", ".ts", ".html"];
-const SCRIPT_MANIFEST: &str = "package.json";
 const SCRIPT_PACKAGES: &str = "node_modules";
+const LISTED: [&str; 15] = [
+    ".gitignore",
+    "AGENTS.md",
+    "Cargo.lock",
+    "LICENSE",
+    "README.md",
+    "check.sh",
+    "examples/r1cs/instance.json",
+    "examples/r1cs/witness.json",
+    "paper/frontiers.csv",
+    "paper/frontiers.json",
+    "paper/plot_frontiers.py",
+    "paper/scaling-tables.tex",
+    "paper/size-frontiers.pdf",
+    "paper/tables.json",
+    "sim/seeds.txt",
+];
 const MAX_DEPTH: usize = 32;
 const MAX_DIRECTORIES: usize = 100_000;
 
@@ -31,9 +46,11 @@ pub fn collect(root: &Path) -> Result<Files, String> {
     }
     let runner = root.join(RUNNER);
     let found = files.scripts.len();
+    files.scripts.retain(|path| !LISTED.iter().any(|listed| *path == root.join(listed)));
+    let listed = found - files.scripts.len();
     (files.runners, files.scripts) = files.scripts.drain(..).partition(|path| *path == runner);
-    assert!(files.runners.len() <= 1);
-    assert!(files.runners.len() + files.scripts.len() == found);
+    assert!(files.runners.len() <= 1 && listed <= LISTED.len());
+    assert!(files.runners.len() + files.scripts.len() + listed == found);
     files.rust.sort();
     files.toml.sort();
     files.test_directories.sort();
@@ -69,19 +86,14 @@ fn visit(
             files.rust.push(path);
         } else if kind.is_file() && is_toml(directory, &name) {
             files.toml.push((path, name == "Cargo.toml"));
-        } else if kind.is_file() && is_script(&name) {
+        } else if !kind.is_dir() {
             files.scripts.push(path);
         }
     }
     Ok(())
 }
 
-fn is_script(name: &str) -> bool {
-    name == SCRIPT_MANIFEST || SCRIPT_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
-}
-
 fn is_toml(directory: &Path, name: &str) -> bool {
-    let cargo_config =
-        name == "config.toml" && directory.file_name().is_some_and(|parent| parent == ".cargo");
-    cargo_config || matches!(name, "Cargo.toml" | "rustfmt.toml" | ".rustfmt.toml")
+    let cargo_config = name == "config" && directory.file_name().is_some_and(|parent| parent == ".cargo");
+    cargo_config || name.ends_with(".toml")
 }

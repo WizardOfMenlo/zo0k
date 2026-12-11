@@ -11,7 +11,9 @@ zero knowledge. The simulator exists to catch exactly that.
 
 1. **No comments.** Do not write `//`, `///`, `//!` or `/* */` comments, doc
    attributes, or `#` comments in the TOML files. Names and structure carry the
-   meaning. `lint` rejects every comment.
+   meaning. `lint` rejects every comment. It reads every `.rs` and `.toml`
+   file and `wasm/run.mjs`; a file of another kind needs a row in `LISTED`
+   (`src/bin/lint/walk.rs`).
 2. **No unit tests.** `#[test]`, `#[cfg(test)]`, doctests, and a `tests/`
    directory are banned, and `lint` rejects them. Correctness is established by
    the deterministic simulator `sim` (`src/bin/sim/`), and only by it.
@@ -28,7 +30,8 @@ zero knowledge. The simulator exists to catch exactly that.
    - The draws of an existing per-seed module are append-only: a new per-seed
      check goes at the end of its module's scenario or gets a new stream in
      `run_scenario`. Otherwise every seed of the corpus stops reproducing its
-     bug.
+     bug. The draws of the isa module were re-based once, in dcfc7f6, before
+     this rule: an `isa_*` seed of an older hunt log does not reproduce.
    - Prove that a new check works: break the code it guards on purpose, confirm
      `sim` fails, then restore the code.
 4. **Zero dependencies.** `[dependencies]` stays empty: std only. If a
@@ -88,13 +91,22 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
   run on the tiers below the detected one;
 - the simulator again over the portable field arithmetic, which uses no
   carry-less multiplication;
+- on an x86-64 host, `nm -C` over `zo0k` and `sim`: the binaries hold no
+  symbol of `core::core_arch` but `xsave::_xgetbv`, which the feature
+  detection of std links. A kernel that uses an intrinsic without its target
+  feature calls it out of line, and the symbol fails the gate. The build over
+  the portable field arithmetic may also hold `_mm_clmulepi64_si128`;
 - the MSRV check, `cargo +1.90`: the script reads the version from
   `rust-version` in `Cargo.toml`;
 - on a host that is not x86-64, `cargo check` and `cargo clippy -D warnings`
   for `x86_64-unknown-linux-gnu`, so every machine type-checks the x86 code;
 - on an Apple-silicon Mac, the simulator built for `x86_64-apple-darwin` and
-  run under Rosetta 2, where the detected tier is `x86_64-sse-pclmul`. The
-  step prints `SKIP` when Rosetta 2 or the Rust target is missing.
+  run under Rosetta 2, where the detected tier is `x86_64-sse-pclmul`, and
+  `nm -C` over that build. The step prints `SKIP` when Rosetta 2 or the Rust
+  target is missing.
+
+The last line of `./check.sh` names every step that did not run: a tier the
+host lacks, the run under Rosetta 2, `nm`, the wasm steps.
 
 ## Invariants that need care
 
@@ -132,6 +144,25 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
   sources: `Isa::is_supported` tests exactly those features, and the kernels
   that `dispatch_gf2!`, the BLAKE3 widths and the Keccak tier predicates give
   the tier enable no others. A new tier needs a row there.
+  The same check reads the x86 intrinsics. Every name that starts with `_`
+  and a lowercase letter in a gf2 lane file or in a width module of a hash
+  (`src/arch/blake3/x86_64/`, `src/arch/keccak/x86_64/`) needs a row in
+  `INTRINSIC_FEATURES`, with the feature that the standard library declares
+  for it, and the kernels that reach the file enable that feature. A new
+  intrinsic needs a row there. The check covers x86 only: the NEON and wasm
+  lanes have no such rule.
+  It rests on a layout. `src/arch/gf2/x86_64.rs` holds the xmm lanes and the
+  kernel modules, and only a kernel module carries `#[target_feature]`; wider
+  code lives in `x86_64/ymm.rs` and `x86_64/zmm.rs`, one file for each
+  width, and a file of one width names no other. A tier reaches its kernels
+  through one place only: `dispatch_gf2!`, `widths(isa)` and
+  `dispatch_width!` for BLAKE3, a block of `if runs_eight_ways(isa)` or
+  `if runs_four_ways(isa)` for Keccak. A tier module, a width or a tier that
+  is named beside them fails the check. Outside `src/arch` no module names
+  `target_feature`, `core::arch` or `std::arch`
+  (`cpu_target_features_stay_in_arch`; `growth` is the one listed exception).
+  The check reads spellings, so `./check.sh` also reads the binaries with
+  `nm`: an intrinsic that a kernel uses without its feature is a symbol there.
   Every size- or shape-dependent path of a kernel lies inside a per-seed range
   of `src/bin/sim/isa.rs`. A kernel that changes path at a length, a lane
   count, a chunk count or a nonce boundary is not done until a draw of that
@@ -166,10 +197,16 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
   bulk kernel takes `cpu: &Cpu` and calls `arch::kernels` with `cpu.isa()` and
   `cpu.profile()`. Field arithmetic is exact, so a call that runs on the
   detected tier instead gives the same bytes, and no run of the code can see
-  it. `src/bin/sim/confined.rs` reads the sources and rejects such a call. The
-  sim draws the `Cpu` of every seed from the seed, and
+  it. `src/bin/sim/confined.rs` reads every source file outside `src/arch`
+  and the simulator and rejects such a call, a default-tier kernel that is
+  taken as a function value, and a module that names `::detect()`,
+  `Isa::available`, `Isa::ALL` or `Cpu::all` more often than its row of
+  `TIER_COUNTS` says. The sim draws the `Cpu` of every seed from the seed, and
   `protocol_proofs_independent_of_cpu` requires the same proof bytes on every
-  tier and profile.
+  tier and profile. One hash is outside this rule: the transcript and
+  `blake3::Hasher` hash a single input on the detected tier (`H::hash`),
+  whatever the `Cpu`, so that kernel runs on the lower tiers in
+  `src/bin/sim/isa.rs` and `src/bin/sim/vectors.rs` only.
 - **The GPU computes what the CPU computes.** A `Protocol` uses a GPU only
   when it is given one (`with_gpu`), and then to grind proofs of work and to
   build Merkle trees from the minimum bits and bytes of leaf input that
@@ -218,8 +255,11 @@ fresh seeds and no one-offs; a tier this machine lacks prints SKIP and exits 0.
   allocator about half of the runs fail. A new binary that runs on wasm needs
   the `#[global_allocator]` lines of `src/bin/zo0k/main.rs`.
 - **The wasm kernels use no pointers.** Linear memory has no guard pages, so
-  the guard-page check cannot run there. A check that cannot run on wasm is
-  named `cli_*` or calls `report::skip`, and a new skip name goes into the
+  the guard-page check cannot run there. `wasm_kernels_use_no_pointers` reads
+  the three wasm kernel files instead: none holds a pointer token, and the
+  gf2 lane, whose trait methods are `unsafe fn`, holds no `unsafe` block.
+  A check that cannot run on wasm is named `cli_*` or calls
+  `report::skip`, and a new skip name goes into the
   lists of `src/bin/sim/wasm.rs`: the wasm gate fails on a skip it does not
   expect.
 
