@@ -320,6 +320,61 @@ Running flat out, the GPU tries about 9.8 billion BLAKE3 nonces a second and
 less than peak PoW throughput because the GPU slows its clock when it idles
 between proofs of work and takes several milliseconds of load to ramp back up.
 
+### x86-64
+
+On x86-64 the tier is detected when the process starts, from
+`x86_64-sse-pclmul` up to `x86_64-avx512-vpclmul`, and `--isa NAME` selects a
+weaker one. Median times of `bench --paper ROW --seed S` in five processes,
+each the median of six proofs, on rented containers of shared hosts that ran
+other jobs at the time: 32 threads of an AMD EPYC 9575F (Zen 5) and of an EPYC
+9965 (Zen 5c), both on `x86_64-avx512-vpclmul`, and 13 threads of an EPYC 7452
+(Zen 2) on `x86_64-avx2-pclmul`. Between the processes of one build the times
+ranged over up to 7% of their median on the EPYC 9575F and up to 28% on the
+other two. The seed is fixed because the proving time depends on the proofs of
+work: `S` is 0x2e for `polylog-24`, 0xa for `polylog-20` and 0x6b for
+`sublinear-20` with BLAKE3, and 0x4 for `polylog-24` with Keccak-256. Commit /
+prove / verify:
+
+| Row | Hash | EPYC 9575F | EPYC 9965 | EPYC 7452 |
+|---|---|---|---|---|
+| `polylog-24` | BLAKE3 | 0.162 s / 0.086 s / 0.54 ms | 0.137 s / 0.102 s / 0.70 ms | 0.824 s / 0.329 s / 0.95 ms |
+| `polylog-24` | Keccak-256 | 0.174 s / 0.154 s / 0.85 ms | 0.158 s / 0.192 s / 1.11 ms | 1.070 s / 1.317 s / 1.93 ms |
+| `polylog-20` | BLAKE3 | 0.0089 s / 0.025 s / 0.57 ms | 0.013 s / 0.041 s / 0.72 ms | 0.041 s / 0.110 s / 0.96 ms |
+| `sublinear-20` | BLAKE3 | 0.010 s / 0.014 s / 0.76 ms | 0.015 s / 0.019 s / 0.99 ms | 0.059 s / 0.056 s / 1.44 ms |
+
+The same rows against the library of commit `0a6408a`, whose x86-64 build
+used SSE and PCLMULQDQ only, run alternately with the current one. Commit /
+prove, times faster:
+
+| Row | Hash | EPYC 9575F | EPYC 9965 | EPYC 7452 |
+|---|---|---|---|---|
+| `polylog-24` | BLAKE3 | 2.6x / 5.8x | 3.8x / 6.0x | 1.4x / 4.4x |
+| `polylog-24` | Keccak-256 | 3.4x / 8.0x | 4.7x / 8.2x | 1.4x / 2.4x |
+| `polylog-20` | BLAKE3 | 3.0x / 10.6x | 2.6x / 8.7x | 1.9x / 7.3x |
+| `sublinear-20` | BLAKE3 | 2.7x / 5.4x | 2.5x / 5.9x | 1.3x / 4.0x |
+
+Verifying is 1.4 to 1.9 times faster. On one thread of the EPYC 9575F,
+`polylog-20` commits in 0.064 s and proves in 0.283 s, 5.4 and 16.6 times
+faster, in two processes of two proofs each. The older library was measured
+through a copy of today's `bench`, which takes `--seed`. That build is not in
+the repository: the gains are not gated and not reproducible from the
+repository alone.
+
+With `--gpu` the NVIDIA GeForce RTX 4090 of the EPYC 7452 machine takes the
+proofs of work. Median commit and proving times on 13 threads, with identical
+commitments and proofs, and the seed 0xa for `polylog-20` with both hashes:
+
+| Row | Hash | CPU (Commit / Prove) | With the GPU (Commit / Prove) |
+|---|---|---|---|
+| `polylog-20` | BLAKE3 | 0.040 s / 0.111 s | 0.054 s / 0.041 s |
+| `polylog-24` | BLAKE3 | 0.808 s / 0.343 s | 0.806 s / 0.246 s |
+| `polylog-20` | Keccak-256 | 0.061 s / 1.583 s | 0.094 s / 0.077 s |
+| `polylog-24` | Keccak-256 | 1.091 s / 1.316 s | 1.093 s / 0.356 s |
+| `2^24` entries of `GF(2^128)`, seed 0x4 | BLAKE3 | 0.698 s / 0.213 s | 0.687 s / 0.100 s |
+
+The commit of the small rows reads slower with `--gpu` for the reason given
+in the quick start: the cores clock down when the grinding leaves the CPU.
+
 ### `GF(2^128)`
 
 On the same schedule, the smaller field is about twice as fast and its proofs
