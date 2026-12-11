@@ -130,7 +130,15 @@ host lacks, the run under Rosetta 2, `nm`, the wasm steps.
   the machine has, so a bug in any other tier is invisible to the protocol
   checks. `src/bin/sim/isa.rs` runs every kernel of `zo0k::arch::kernels` on
   every tier of `Isa::available()` against scalar references. A new kernel or
-  a new tier is not done until that module reaches it on every tier.
+  a new tier is not done until that module reaches it on every tier. A tier
+  executes only the lane methods its kernels call, so
+  `isa_lane_methods_match_scalar` (`src/bin/sim/fields.rs`) runs every method
+  of `Lane128` on the narrow and on the wide lane of every tier against
+  bit-serial references, in `sim.wasm` too: a new lane method is not done
+  until `LaneMethods` (`src/arch/gf2/lane128.rs`) has a field for it and that
+  check a row. A kernel that only one thread count reaches needs a check at
+  that thread count: `isa_serial_batches_match_portable` runs `encode_batch`
+  under `parallel::with_single_thread`.
   `Isa::ALL` lists the tiers of each architecture from the weakest to the
   strongest, each needs the features of the one before it, and the detected
   tier is the last element of `Isa::available()`. On x86-64 the tier is
@@ -174,24 +182,31 @@ host lacks, the run under Rosetta 2, `nm`, the wasm steps.
   whole and in updates of 1024 and 9216 bytes. It also holds proofs of work
   that every tier must find and must not pass: a kernel that filters on fewer
   bits than it is asked for is caught only there, so their bit counts (33 for
-  BLAKE3) must stay above the filter width. The per-seed check finds proofs of
-  work of at most 12 bits, so the difficulties the protocol uses are found
-  only in the ladders of that file: one nonce of exactly b bits for every b
-  from 13 to 32, for BLAKE3 below and above 2^32 and for Keccak-256. A
-  kernel's filter mask is tested there at every difficulty and in every mask
-  byte, not only above the filter width: a ladder row is never removed, and
-  the ladder starts where the per-seed range ends. On x86 the Keccak-256
+  BLAKE3, 34 for one row of Keccak-256) must stay above the filter width,
+  which is 31 bits in the BLAKE3 kernels and in the x86 and wasm32 Keccak-256
+  kernels. The per-seed check finds proofs of work of at most 12 bits, so the
+  difficulties the protocol uses are found only in the ladders of that file:
+  one nonce of exactly b bits for every b from 13 to 32, for BLAKE3 below and
+  above 2^32 and for Keccak-256. A kernel's filter mask is tested there at
+  every difficulty and in every mask byte, not only above the filter width: a
+  ladder row is never removed, and the ladder starts where the per-seed range
+  ends. The filters of the BLAKE3 kernels and of the x86 and wasm32 Keccak-256
+  kernels stop at 31 bits (`POW_FILTER_BITS_MAX`) and a scalar check decides
+  the rest, so the ladders reach every mask they can build. The aarch64
+  Keccak-256 kernel builds a mask as long as the difficulty: above 32 bits it
+  is tested by the 34-bit row of `POW_KECCAK256` alone. On x86 the Keccak-256
   sponge of a single input is the portable one on every tier, and that sponge
   is also the reference of the isa module, so a path of it is guarded by known
   answers alone: `HASHER_KECCAK256` keeps a row for each padding path (the
   first payload and a later block, with the two padding bits in one byte and
-  with a padding block of its own).
-  `src/bin/sim/guard.rs` runs every slice kernel on every tier with its slices
-  against unmapped pages; a new kernel entry point is not done until that
-  module calls it, and a new size threshold not until a length above it is in
-  that module. On Linux a kernel that writes out of bounds can abort the gate
-  before that check: `target/release/sim --guard kernels` prints the label of
-  the call.
+  with a padding block of its own). `src/bin/sim/guard.rs` runs every slice
+  kernel on every tier with its slices against unmapped pages; a new kernel
+  entry point is not done until that module calls it, and a new size threshold
+  not until a length above it is in that module. A batch length runs as 16,
+  24, 28, 31 and 32 inputs, so that each width of a tier takes the last group
+  before the guard. On Linux a kernel that writes out of bounds can abort the
+  gate before that check: `target/release/sim --guard kernels` prints the
+  label of the call.
 - **Bulk work runs on the protocol's `Cpu`.** A `Protocol` carries a `Cpu`
   (`src/backend.rs`): an ISA tier and a cache profile. A function that runs a
   bulk kernel takes `cpu: &Cpu` and calls `arch::kernels` with `cpu.isa()` and
@@ -213,17 +228,42 @@ host lacks, the run under Rosetta 2, `nm`, the wasm steps.
   `src/gpu/limits.rs` gives the class of the GPU. A discrete GPU (NVIDIA,
   through OpenCL) grinds proofs of work and builds no Merkle trees. Metal and
   OpenCL run one kernel text (`src/gpu/shaders.rs`), and a `Gpu` proves its
-  proof-of-work kernel against the CPU before its first search.
+  proof-of-work kernel against the portable tier of the CPU before its first
+  search, in three windows: one below 2^32, one that starts four nonces below
+  2^32 and whose answer must lie at or above 2^32, and one around a nonce of
+  at least 32 bits. `gpu_self_test_crosses_the_low_word` records the answers
+  of the first two (`SELF_TEST_ANSWERS` in `src/bin/sim/gpu.rs`): a change of
+  `SELF_TEST_SEED`, `SELF_TEST_BITS` or `SELF_TEST_WINDOWS` needs new answers
+  from an implementation that is not this crate.
   `Gpu::find_pow_nonce` returns
   the smallest nonce of its range and `Gpu::hash_merkle_blocks` computes the
   same subtree roots as the CPU kernels, so commitments and proof bytes do not
   change. The transcript checks each GPU nonce with one hash on the CPU, and
   both paths fall back to the CPU when the GPU fails or has no kernel for the
-  hash. No run of the protocol can see where the work was done, so
+  hash. That hash shows that the nonce is valid, not that it is the smallest:
+  a device that skips the smallest nonce and returns a later valid one gives a
+  valid proof with other bytes, and only the self-test and
+  `gpu_proof_of_work_matches_cpu` on a machine with that GPU stand against it.
+  No run of the protocol can see where the work was done, so
   `src/bin/sim/gpu.rs` compares GPU searches and Merkle commitments with the
   CPU kernels and reads `Gpu::dispatches()` to require that the GPU did the
-  work. On a machine without a GPU these checks pass without running: a GPU
-  kernel is not done until the sim has passed on a machine that has one.
+  work. `src/bin/sim/gpu_faults.rs` injects what a device can do wrong
+  (`gpu::Fault`): a dispatch that fails, a nonce that is wrong or outside its
+  window, a kernel that does not build, and a device that is lost. The loss
+  sets a process-wide flag of the OpenCL backend, so that check runs in a
+  child process (`sim --gpu-lost`). `gpu_limits_are_sane` pins the limits of
+  each class and the class of each backend (`LIMITS_RECORDED`,
+  `BACKEND_CLASSES`): change them together with `src/gpu/limits.rs` and the
+  README. On a machine without a GPU these checks pass without running: a GPU
+  kernel is not done until the sim has passed on a machine that has one. For
+  the OpenCL text of the two proof-of-work kernels the gate holds that rule on
+  every machine: `gpu_opencl_text_is_proven` compares the text with
+  `OPENCL_PROVEN` in `src/bin/sim/gpu_text.rs`, the length and Keccak-256
+  digest of the text with which the sim last passed on an NVIDIA machine. A
+  change of that text fails the gate everywhere; renew the stamp only after
+  the sim has passed on a machine with an NVIDIA GPU with that check as its
+  only failure, and take the digest of `sim --gpu-text KERNEL opencl` from an
+  implementation that is not this crate.
 - **Paper outputs must match.** `paper/scaling-tables.tex` and
   `paper/frontiers.csv` must equal the output of `zo0k paper`, which the sim
   checks.
@@ -235,7 +275,15 @@ host lacks, the run under Rosetta 2, `nm`, the wasm steps.
   (`src/bin/sim/wasm.rs`) runs them in node through `wasm/run.mjs`. It needs
   node 24.4 or newer on `PATH` or named in `ZO0K_NODE`. `./check.sh` runs the
   same steps where the wasm targets and node are installed, and its last line
-  names the steps it skipped.
+  names the steps it skipped. A trap must never read as a rejection:
+  `wasm_runner_reports_traps` pins exit code 134 and the `run.mjs: ...
+  RuntimeError` line of the runner with `sim --trap main|worker`, and every
+  negative case of the gate requires its error text on stderr and neither
+  `panicked` nor `run.mjs:`. A size that adversarial parameters reach on the
+  verifier path is computed in u64 or with checked arithmetic by a function
+  that takes the pointer width, and a one-off tests it for 32 bits on every
+  host (`oracle::leaf_scratch_batch`, `oracle_leaf_scratch_fits`): a 64-bit
+  sim cannot see a 32-bit wrap.
   Each of the three `sim.wasm` runs takes the one-offs, the corpus and 200
   fresh seeds (`WASM_FRESH_SEEDS`, and `OVERFLOW_FRESH_SEEDS` for the build
   with overflow checks), and the driver fails a run whose verdict names

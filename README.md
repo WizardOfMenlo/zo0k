@@ -100,8 +100,17 @@ on the CPU there: a discrete GPU would have to copy the leaves over the bus,
 and the wide hash kernels of the CPU are done first.
 zo0k loads the OpenCL library of the NVIDIA driver (`libnvidia-opencl.so.1`)
 at run time, when a GPU is first asked for, and needs no OpenCL loader and no
-CUDA toolkit. Both systems run the same kernel text, and a GPU has to
-reproduce known answers of the CPU before its first search. On other systems
+CUDA toolkit. The OpenCL context, queue, buffer and kernels are created once
+and live until the process ends: zo0k releases none of them, and a start that
+fails half way leaves what it had created. A driver that reports a failure
+sends the work back to the CPU, and the process then asks the device for
+nothing more; a driver that does not return hangs the prover, because zo0k
+waits for a dispatch without a deadline. Both systems run the same kernel
+text, and a GPU has to reproduce known answers of the CPU before its first
+search, one of them above 2^32. The prover checks every nonce of the GPU with
+one hash on the CPU: that shows the nonce is valid, and that it is the
+smallest one, which the equal proof bytes need, rests on those known answers
+and on the simulator's run on a machine with the GPU. On other systems
 `Gpu::detect` returns `None`.
 
 In `bench` on such a machine the commit of a small instance can read slower
