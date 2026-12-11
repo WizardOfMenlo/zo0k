@@ -75,6 +75,7 @@ macro_rules! define_keccak_wide_kernels {
         const FIRST_PAYLOAD_BYTES: usize = RATE_BYTES - 8 * KEY_LANES;
         const PAD_FIRST: u64 = 0x01;
         const PAD_LAST: u64 = 0x80 << 56;
+        const POW_FILTER_BITS_MAX: u32 = 32;
         const _: () = assert!(WAYS.is_power_of_two() && WAYS >= 2 && size_of::<V>() == 8 * WAYS);
         const _: () = assert!(FIRST_PAYLOAD_BYTES == 104 && OUT_LEN == 8 * KEY_LANES && RATE_LANES == 17);
 
@@ -212,8 +213,9 @@ macro_rules! define_keccak_wide_kernels {
         ) -> Option<u64> {
             assert!(bits <= 64 && groups >= 1);
             assert!(start <= u64::MAX - (groups * WAYS - 1) as u64);
-            let filter_bits = bits.saturating_sub(1);
+            let filter_bits = bits.min(POW_FILTER_BITS_MAX).saturating_sub(1);
             let filter = if filter_bits == 0 { 0 } else { (u64::MAX << (64 - filter_bits)).swap_bytes() };
+            assert!(filter_bits < POW_FILTER_BITS_MAX && filter >> POW_FILTER_BITS_MAX == 0);
             let mut seeded = unsafe { keyed_state(key_lanes) };
             let seed_lanes = portable::lanes_from_32(seed);
             for (lane, &word) in seeded[KEY_LANES..2 * KEY_LANES].iter_mut().zip(&seed_lanes) {

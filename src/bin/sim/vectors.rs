@@ -89,6 +89,27 @@ const POW_LADDER_BITS_MAX: u32 = 32;
 
 const POW_LADDER_ROWS: usize = 20;
 
+const BLAKE3_CHUNK_COUNTER_FIRST: u64 = (1 << 32) - 8;
+
+const BLAKE3_CHUNK_VALUES: [&str; 16] = [
+    "df17bec25547ed8bfec20385210a9b140adef6ad29421bd5a66298512925a8a1",
+    "bbb0588c88a938c68a2bc286e1f82e69ebbe3000558a9252ddb23eac297fef8e",
+    "49919b83610b7f889667d3f71cd08a62be2287ff6c36982c9b314fe4dc9756d5",
+    "4195b4d23f31a9f7f430b024787b2b6ad883e868af1d573f392d3bae1c0224e6",
+    "9fa1f4069b9d46b5e6520f1f44f0dcab805557cb447bba0a1ec0598dd2abe6c8",
+    "50c485ad4657455728477412c4877a5fdc339831dd9e7bce049b5f8d83616452",
+    "c8c1195b25ea06eb19a60a3581ad2c3cb3b99829a921a610d28503c0273d3104",
+    "28d8cd9306e9140e4d4007fe7782e8a4cbd7d49f464847bd07fd890d9f06c04e",
+    "581d37c06bfe26b3959cf0ddb26459cc9ee44ad901caed684086048d86fa326d",
+    "751102fa982c93e15480f655c58f22b094ba26fabd43d9fb54f53e07699a3d02",
+    "6c46742ba6c6e9676fb0bdf900e0cda57b96c09d824207a86de6f9b90b25e0fb",
+    "405622a1ebda5c9d12a3941e0988d39513b5b74dda3778906a25befba349cea6",
+    "9fee18b7905694ed6bac42edfa8d7db588b2d4be439e6ccaf8da4307b2fe3647",
+    "fd70d1319672953ba68dfd2bed486d1c3e1d11a1cea87eb153f967967eec9f70",
+    "14ca509b5bcd9f4b050942016dfd5e160f25c092e4e5378fa59702a64fa379da",
+    "d756b95beacd2c358d49a2a396b2f4d7ede5257d6a32d680774ab7eb9a33908b",
+];
+
 const KECCAK_256: [(usize, &str); 13] = [
     (0, "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"),
     (1, "bc36789e7a1e281436464229828f817d6612f7b477d66591ff96a9e064bcc98a"),
@@ -165,7 +186,7 @@ const RNG_BELOW: [(u64, u64); 10] = [
     (6, 1),
 ];
 
-const HASHER_BLAKE3: [(usize, usize, &str); 21] = [
+const HASHER_BLAKE3: [(usize, usize, &str); 26] = [
     (0, 0, "b61d3085c7ea5894c541523cae9d0b1c01034f1666d3df7eefb3a3612b9880fe"),
     (0, 3, "f41c2e5225b708ad16c11db3725e7a8f024680c63a28df6f4579395d16d15070"),
     (0, 2000, "952dd426b8ba85780dab24b57ec78a72c974f92bfe82f573449d047059d07e45"),
@@ -187,6 +208,11 @@ const HASHER_BLAKE3: [(usize, usize, &str); 21] = [
     (2, 1025, "05011fabb77c8b9ef11393b8bed5e46a28385c23fdba55647c0a8b50dfbae939"),
     (2, 3073, "9c3a65e052333f6929c58476ae2fda4c109999a7e0dcdf746a7e849645fd0360"),
     (2, 5121, "eadc81afef03529a7af81b92fe86c63e6327d22094023a1064e086f8063b2178"),
+    (0, 2049, "eec0b1a1e47260858a35741ff5f3b3e0203b40a72635da5013fb33a785e1044a"),
+    (0, 4097, "b280902059a58769c4c4a0fb15ee1af4a666eabce687055c2523f1fefc9d3942"),
+    (0, 6145, "589e9a0746ea648baeefe5e7310686d77f6886f140e8f209ddd3bb95dfe13e72"),
+    (0, 7169, "c679ac59f8d876f335b5f0962ca1f062a11271e946b43f45a2cc250186e46a1e"),
+    (0, 8192, "17462dd32309efdd3da7b44a4dccd9deff98c01e7bbce42e467b5b1014279b7d"),
 ];
 
 const HASHER_KECCAK256: [(usize, usize, &str); 27] = [
@@ -227,11 +253,12 @@ const POW_BLAKE3: [(u64, u64, u32); 5] = [
     (0x243f_6a8e_365d_eace, 0x8000_0000, 34),
 ];
 
-const POW_KECCAK256: [(u64, u64, u32); 4] = [
+const POW_KECCAK256: [(u64, u64, u32); 5] = [
     (0x243f_6a88_85a3_08d3, 0x0287_c8d0, 29),
     (0x243f_6a88_85dd_9e25, 0x1_0000_0015, 28),
     (0x243f_6a88_85a3_08d3, 0xfedc_ba98_8404_c2d0, 28),
     (0x243f_6a88_9eed_659c, 0x1_0000_0000, 28),
+    (0x243f_6a88_85a3_08d3, 0xf_da01_1089, 34),
 ];
 
 const POW_BLAKE3_LADDER_LOW: [(u64, u64, u32); POW_LADDER_ROWS] = [
@@ -395,6 +422,7 @@ pub fn check() -> Result<(), String> {
     check_keccak_permutation()?;
     check_blake3()?;
     check_blake3_tiers()?;
+    check_blake3_chunk_counters()?;
     check_xof()?;
     check_rng()?;
     check_hasher::<Blake3>(&HASHER_BLAKE3)?;
@@ -543,6 +571,31 @@ fn check_blake3_tiers() -> Result<(), String> {
                 let mut pieces = blake3::Hasher::new_keyed(&KEY);
                 bytes.chunks(update_len).for_each(|piece| _ = pieces.update_with_isa(isa, piece));
                 expect(&format!("{label} in updates of {update_len} bytes"), &pieces.finalize(), expected)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_blake3_chunk_counters() -> Result<(), String> {
+    const { assert!(BLAKE3_CHUNK_COUNTER_FIRST + 8 == 1 << 32 && BLAKE3_CHUNK_VALUES.len() == 16) };
+    let rows = BLAKE3_CHUNK_VALUES.len();
+    let bytes = input(rows * blake3::CHUNK_LEN);
+    for &isa in Isa::available() {
+        for first in 0..rows {
+            let counter = BLAKE3_CHUNK_COUNTER_FIRST + first as u64;
+            for count in 1..=rows - first {
+                let chunks = &bytes[first * blake3::CHUNK_LEN..(first + count) * blake3::CHUNK_LEN];
+                let values = blake3::chunk_chaining_values_with_isa(isa, &KEY, chunks, counter);
+                assert!(values.len() == count);
+                let expected = &BLAKE3_CHUNK_VALUES[first..first + count];
+                if let Some(index) = (0..count).find(|&index| hex(&values[index]) != expected[index]) {
+                    let label = format!(
+                        "blake3 chunk {index} of {count} from counter {counter:#x} on tier {}",
+                        isa.name()
+                    );
+                    return expect(&label, &values[index], expected[index]);
+                }
             }
         }
     }

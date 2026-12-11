@@ -6,17 +6,18 @@ use std::hint::black_box;
 use std::process::{ExitCode, ExitStatus};
 use zo0k::arch::{CacheProfile, Isa, kernels};
 use zo0k::hash::{Digest, Domain};
-use zo0k::{Blake3, Gf2_128, Gf2_256, Hasher, Keccak256, RsField};
+use zo0k::{Blake3, Gf2_128, Gf2_256, Hasher, Keccak256, RsField, blake3};
 
 const LEN_MAX: usize = 49;
 const LONG_LENS: [usize; 3] = [65, 161, 769];
-const REGION_BYTES: usize = 64 << 10;
+const REGION_BYTES: usize = 512 << 10;
 const REGIONS: usize = 69;
 const ROWS_COUNTS: [usize; 8] = [1, 2, 3, 6, 16, 33, 64, 67];
 const BATCH_INPUT_LENS_BYTES: [usize; 14] = [0, 1, 8, 40, 64, 65, 72, 104, 105, 137, 240, 241, 1025, 1032];
 const LONG_INPUT_LENS_BYTES: [usize; 10] = [63, 64, 65, 136, 137, 1023, 1025, 4097, 8193, 17409];
 const WIDE_BATCH_INPUT_LENS_BYTES: [usize; 7] = [2048, 2056, 4096, 4104, 5121, 8192, 8193];
-const WIDE_BATCH_COUNT_MIN: usize = 4;
+const WIDE_BATCH_COUNTS: [usize; 5] = [16, 24, 28, 31, 32];
+const CHUNK_COUNTS: [usize; 4] = [4, 8, 12, 17];
 const POSITIONS: usize = 1 << 20;
 const QUERIES_MAX: usize = 3;
 const POW_BITS_SOME: u32 = 3;
@@ -373,15 +374,40 @@ fn long_inputs<H: Hasher>(run: &mut Run, isa: Isa) {
 fn wide_batches<H: Hasher>(run: &mut Run, isa: Isa) {
     let Run { regions, side, calls, .. } = run;
     let [a, b, ..] = regions;
+    const {
+        assert!(
+            WIDE_BATCH_COUNTS[0] == Isa::HASH_LANES_MAX && WIDE_BATCH_COUNTS[4] == 2 * Isa::HASH_LANES_MAX
+        )
+    };
+    const { assert!(WIDE_BATCH_COUNTS[4] * WIDE_BATCH_INPUT_LENS_BYTES[6] <= REGION_BYTES) };
     for input_len in WIDE_BATCH_INPUT_LENS_BYTES {
-        let count = REGION_BYTES / input_len;
-        assert!(input_len > LEN_MAX && count >= WIDE_BATCH_COUNT_MIN);
-        let with = format!("with {} {side} on {isa}", H::NAME);
-        announce(calls, format_args!("hash_equal_len_batch of {count} inputs of {input_len} bytes {with}"));
-        let (inputs, out) = (a.slice::<u8>(count * input_len), b.slice::<Digest>(count));
-        kernels::hash_equal_len_batch::<H>(isa, Domain::MerkleLeaf, inputs, input_len, out);
-        black_box(&*out);
-        assert!(inputs.len() <= REGION_BYTES && out.len() == count);
+        for count in WIDE_BATCH_COUNTS {
+            assert!(input_len > LEN_MAX && count >= Isa::HASH_LANES_MAX);
+            let with = format!("with {} {side} on {isa}", H::NAME);
+            announce(
+                calls,
+                format_args!("hash_equal_len_batch of {count} inputs of {input_len} bytes {with}"),
+            );
+            let (inputs, out) = (a.slice::<u8>(count * input_len), b.slice::<Digest>(count));
+            kernels::hash_equal_len_batch::<H>(isa, Domain::MerkleLeaf, inputs, input_len, out);
+            black_box(&*out);
+            assert!(inputs.len() <= REGION_BYTES && out.len() == count);
+        }
+    }
+}
+
+fn chunk_values(run: &mut Run, isa: Isa) {
+    let Run { regions, side, prng, calls, .. } = run;
+    let [a, b, ..] = regions;
+    let key = b.slice::<Digest>(1)[0];
+    for count in CHUNK_COUNTS {
+        let start_counter = prng.next_u64() >> 1;
+        announce(calls, format_args!("blake3 chunk_chaining_values of {count} chunks {side} on {isa}"));
+        let chunks = a.slice::<u8>(count * blake3::CHUNK_LEN);
+        let values = blake3::chunk_chaining_values_with_isa(isa, &key, chunks, start_counter);
+        black_box(&values);
+        assert!(values.len() == count && chunks.len() <= REGION_BYTES);
+        assert!(start_counter <= u64::MAX - count as u64);
     }
 }
 
@@ -423,6 +449,7 @@ fn on_tier(run: &mut Run, isa: Isa) {
     long_inputs::<Keccak256>(run, isa);
     wide_batches::<Blake3>(run, isa);
     wide_batches::<Keccak256>(run, isa);
+    chunk_values(run, isa);
     assert!(run.calls > LEN_MAX);
 }
 

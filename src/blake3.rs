@@ -301,6 +301,38 @@ pub fn keyed_hash(key: &[u8; KEY_LEN], input: &[u8]) -> [u8; OUT_LEN] {
     keyed_hash_with_isa(Isa::detect(), key, input)
 }
 
+pub fn chunk_chaining_values_with_isa(
+    isa: Isa,
+    key: &[u8; KEY_LEN],
+    chunks: &[u8],
+    start_counter: u64,
+) -> Vec<[u8; OUT_LEN]> {
+    assert!(isa.is_supported() && chunks.len().is_multiple_of(CHUNK_LEN));
+    let count = chunks.len() / CHUNK_LEN;
+    assert!(start_counter <= u64::MAX - count as u64);
+    let key_words = words_from_key(key);
+    let (eights, rest) = chunks.as_chunks::<{ 8 * CHUNK_LEN }>();
+    let (fours, rest) = rest.as_chunks::<{ 4 * CHUNK_LEN }>();
+    let (singles, _) = rest.as_chunks::<CHUNK_LEN>();
+    let mut values = Vec::new();
+    for group in eights {
+        let (counter, mut cvs) = (start_counter + values.len() as u64, [[0u32; 8]; 8]);
+        kernel::compress_8_chunks(isa, &key_words, group, counter, KEYED_HASH, &mut cvs);
+        values.extend(cvs.iter().map(bytes_from_words));
+    }
+    for group in fours {
+        let (counter, mut cvs) = (start_counter + values.len() as u64, [[0u32; 8]; 4]);
+        kernel::compress_4_chunks(isa, &key_words, group, counter, KEYED_HASH, &mut cvs);
+        values.extend(cvs.iter().map(bytes_from_words));
+    }
+    for chunk in singles {
+        let counter = start_counter + values.len() as u64;
+        values.push(bytes_from_words(&compress_chunk(&key_words, chunk, counter, KEYED_HASH, 0)));
+    }
+    assert!(values.len() == count);
+    values
+}
+
 #[derive(Clone)]
 pub struct OutputReader {
     output: Output,

@@ -91,9 +91,9 @@ pub(crate) fn compress_chunks(
     assert!(chunks.len() == out.len() * CHUNK_LEN);
     let mut done = 0;
     for &width in widths(isa) {
+        assert!(done == 0 || done == out.len());
         let rest = &chunks[done * CHUNK_LEN..];
-        let counter = start_counter.wrapping_add(done as u64);
-        done += dispatch_width!(width, compress_chunks, key, rest, counter, flags, &mut out[done..]);
+        done += dispatch_width!(width, compress_chunks, key, rest, start_counter, flags, &mut out[done..]);
     }
     assert!(done <= out.len());
     done

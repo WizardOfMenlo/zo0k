@@ -640,6 +640,12 @@ pub fn leaf_tiles(prng: &mut Prng) -> Result<(), String> {
     } else {
         prng.range(8, cap)
     };
+    leaf_tile_fits(&profile, leaf_len_bytes)
+}
+
+fn leaf_tile_fits(profile: &CacheProfile, leaf_len_bytes: usize) -> Result<(), String> {
+    let cap = profile.merkle_leaf_tile_bytes_max;
+    assert!(leaf_len_bytes >= 8 && cap >= 1024);
     for lanes_max in [4usize, 8, 16] {
         let lanes = profile.merkle_leaf_tile_len_for(leaf_len_bytes, lanes_max);
         let fitting = [16usize, 8, 4].into_iter().find(|&l| l <= lanes_max && l * leaf_len_bytes <= cap);
@@ -655,6 +661,23 @@ pub fn leaf_tiles(prng: &mut Prng) -> Result<(), String> {
     })
 }
 
+pub fn leaf_tile_presets(prng: &mut Prng) -> Result<(), String> {
+    for profile in CacheProfile::PRESETS {
+        let cap = profile.merkle_leaf_tile_bytes_max;
+        ensure(profile.is_valid(), || format!("the preset {} is not a valid profile", profile.name))?;
+        for lanes in [16usize, 8, 4] {
+            let edge = cap / lanes;
+            assert!(edge > 8 && edge * lanes <= cap);
+            for leaf_len_bytes in [edge - 1, edge, edge + 1] {
+                leaf_tile_fits(&profile, leaf_len_bytes).map_err(|e| format!("{}: {e}", profile.name))?;
+            }
+        }
+        let leaf_len_bytes = prng.range(8, cap);
+        leaf_tile_fits(&profile, leaf_len_bytes).map_err(|e| format!("{}: {e}", profile.name))?;
+    }
+    Ok(())
+}
+
 pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
     ctx.check("hash_functions_differ", hash_functions_differ)?;
     if ctx.prng.chance(50) {
@@ -662,5 +685,6 @@ pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
     } else {
         per_hash::<Keccak256>(ctx)?
     }
-    ctx.check("merkle_leaf_tile_lanes", leaf_tiles)
+    ctx.check("merkle_leaf_tile_lanes", leaf_tiles)?;
+    ctx.check("merkle_leaf_tile_presets", leaf_tile_presets)
 }
