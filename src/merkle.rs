@@ -251,6 +251,41 @@ struct LocalSubtree {
     offsets: [usize; SUBTREE_HEIGHT],
 }
 
+fn local_offsets(leaves: usize, skip_levels: usize) -> ([usize; SUBTREE_HEIGHT], usize) {
+    assert!((1..=SUBTREE_HEIGHT).contains(&skip_levels));
+    assert!(leaves >= 1 && leaves <= 1 << skip_levels);
+    let mut offsets = [0usize; SUBTREE_HEIGHT];
+    let mut total = leaves;
+    let mut w = leaves;
+    for offset in offsets.iter_mut().take(skip_levels).skip(1) {
+        *offset = total;
+        w = w.div_ceil(2);
+        total += w;
+    }
+    (offsets, total)
+}
+
+fn fill_local_levels<H: Hasher>(
+    isa: Isa,
+    nodes: &mut [Digest],
+    offsets: &[usize; SUBTREE_HEIGHT],
+    leaves: usize,
+    skip_levels: usize,
+) -> usize {
+    assert!((1..=SUBTREE_HEIGHT).contains(&skip_levels));
+    let mut cur_len = leaves;
+    for depth in 1..skip_levels {
+        let prev_off = offsets[depth - 1];
+        let next_off = offsets[depth];
+        let next_len = cur_len.div_ceil(2);
+        let (head, tail) = nodes.split_at_mut(next_off);
+        kernels::hash_nodes::<H>(isa, &head[prev_off..prev_off + cur_len], &mut tail[..next_len]);
+        cur_len = next_len;
+    }
+    assert!(cur_len >= 1 && cur_len == leaves.div_ceil(1 << (skip_levels - 1)));
+    cur_len
+}
+
 fn build_local_tree<H: Hasher, F: Field>(
     cpu: &Cpu,
     rows: &[Vec<F>],
@@ -263,27 +298,30 @@ fn build_local_tree<H: Hasher, F: Field>(
     let start = block << skip_levels;
     let end = ((block + 1) << skip_levels).min(num_leaves);
     assert!(start < end);
-    let mut cur_len = end - start;
-    let mut offsets = [0usize; SUBTREE_HEIGHT];
-    let mut total = cur_len;
-    let mut w = cur_len;
-    for offset in offsets.iter_mut().take(skip_levels).skip(1) {
-        *offset = total;
-        w = w.div_ceil(2);
-        total += w;
-    }
+    let cur_len = end - start;
+    let (offsets, total) = local_offsets(cur_len, skip_levels);
     let mut nodes = vec![[0u8; 32]; total];
     kernels::hash_rows::<H, F>(cpu.isa(), cpu.profile(), rows, start, scratch, &mut nodes[..cur_len]);
-    for depth in 1..skip_levels {
-        let prev_off = offsets[depth - 1];
-        let next_off = offsets[depth];
-        let next_len = cur_len.div_ceil(2);
-        let (head, tail) = nodes.split_at_mut(next_off);
-        kernels::hash_nodes::<H>(cpu.isa(), &head[prev_off..prev_off + cur_len], &mut tail[..next_len]);
-        cur_len = next_len;
-    }
+    fill_local_levels::<H>(cpu.isa(), &mut nodes, &offsets, cur_len, skip_levels);
     assert!(nodes.len() == total);
     LocalSubtree { nodes, offsets }
+}
+
+fn local_tree_of_leaves<H: Hasher>(
+    isa: Isa,
+    leaves: &[Digest],
+    skip_levels: usize,
+) -> (LocalSubtree, Digest) {
+    assert!((1..=SUBTREE_HEIGHT).contains(&skip_levels));
+    let (offsets, total) = local_offsets(leaves.len(), skip_levels);
+    let mut nodes = vec![[0u8; 32]; total];
+    nodes[..leaves.len()].copy_from_slice(leaves);
+    let top_len = fill_local_levels::<H>(isa, &mut nodes, &offsets, leaves.len(), skip_levels);
+    let top = offsets[skip_levels - 1];
+    let mut root = [[0u8; 32]; 1];
+    kernels::hash_nodes::<H>(isa, &nodes[top..top + top_len], &mut root);
+    assert!(top_len <= 2 && top + top_len == total);
+    (LocalSubtree { nodes, offsets }, root[0])
 }
 
 pub struct MerkleTree {
@@ -350,6 +388,13 @@ fn try_from_rows_gpu<H: Hasher, F: Field>(
     Some(MerkleTree { levels, num_leaves: len, skip_levels })
 }
 
+pub(crate) fn skip_levels_of(len: usize, leaf_len_bytes: usize) -> usize {
+    assert!(len > 0 && leaf_len_bytes >= 8);
+    let skip = if len < SUBTREE_LEAVES * 2 { 0 } else { choose_skip_levels(len, leaf_len_bytes) };
+    assert!(skip <= MERKLE_SKIP_MAX);
+    skip
+}
+
 impl MerkleTree {
     pub fn new<H: Hasher>(cpu: &Cpu, leaves: Vec<Digest>) -> Self {
         assert!(!leaves.is_empty());
@@ -358,6 +403,24 @@ impl MerkleTree {
         finish_levels::<H>(cpu.isa(), &mut levels);
         assert!(levels[0].len() == num_leaves);
         Self { levels, num_leaves, skip_levels: 0 }
+    }
+
+    pub(crate) fn from_block_roots<H: Hasher>(
+        cpu: &Cpu,
+        roots: Vec<Digest>,
+        num_leaves: usize,
+        skip_levels: usize,
+    ) -> Self {
+        assert!(num_leaves > 0 && skip_levels <= SUBTREE_HEIGHT);
+        assert_eq!(roots.len(), num_leaves.div_ceil(1 << skip_levels));
+        let mut levels = vec![roots];
+        finish_levels::<H>(cpu.isa(), &mut levels);
+        Self { levels, num_leaves, skip_levels }
+    }
+
+    pub(crate) fn skip_levels(&self) -> usize {
+        assert!(self.skip_levels <= SUBTREE_HEIGHT);
+        self.skip_levels
     }
 
     pub(crate) fn from_rows_with_gpu<H: Hasher, F: Field>(
@@ -469,6 +532,53 @@ impl MerkleTree {
                 .map(|&block| build_local_tree::<H, F>(cpu, rows, block, k, self.num_leaves, &mut scratch))
                 .collect()
         };
+        self.open_pruned(positions, &blocks, &local_trees)
+    }
+
+    pub(crate) fn open_with_leaves<H: Hasher>(
+        &self,
+        cpu: &Cpu,
+        positions: &[usize],
+        block_leaves: &[Vec<Digest>],
+    ) -> Option<Vec<Digest>> {
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(positions.last().is_none_or(|&last| last < self.num_leaves));
+        let k = self.skip_levels;
+        let mut blocks: Vec<usize> = positions.iter().map(|&p| p >> k).collect();
+        blocks.dedup();
+        assert_eq!(blocks.len(), block_leaves.len());
+        if positions.is_empty() {
+            return Some(Vec::new());
+        }
+        if k == 0 {
+            let leaves = &self.levels[0];
+            let agree = blocks.iter().zip(block_leaves).all(|(&block, found)| found[..] == [leaves[block]]);
+            return agree.then(|| self.open(positions));
+        }
+        let mut local_trees = Vec::with_capacity(blocks.len());
+        for (&block, leaves) in blocks.iter().zip(block_leaves) {
+            let expected = ((block + 1) << k).min(self.num_leaves) - (block << k);
+            if leaves.len() != expected {
+                return None;
+            }
+            let (tree, root) = local_tree_of_leaves::<H>(cpu.isa(), leaves, k);
+            if root != self.levels[0][block] {
+                return None;
+            }
+            local_trees.push(tree);
+        }
+        Some(self.open_pruned(positions, &blocks, &local_trees))
+    }
+
+    fn open_pruned(
+        &self,
+        positions: &[usize],
+        blocks: &[usize],
+        local_trees: &[LocalSubtree],
+    ) -> Vec<Digest> {
+        let k = self.skip_levels;
+        assert!(k >= 1 && blocks.len() == local_trees.len());
+        assert!(positions.len() >= blocks.len() && !blocks.is_empty());
         let mut opening = Vec::new();
         let mut known = positions.to_vec();
         let mut width = self.num_leaves;

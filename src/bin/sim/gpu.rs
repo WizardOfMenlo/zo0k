@@ -63,8 +63,22 @@ const SELF_TEST_ANSWERS: [[u64; 2]; limits::HASHES] = [[76, 4_294_967_330], [486
 const SELF_TEST_LOW_WORD_START: u64 = LOW_WORD_NONCES - (1 << 19);
 const SELF_TEST_LOW_WORD_ANSWERS: [u64; limits::HASHES] = [4_294_443_125, 4_294_443_025];
 const LIMITS_RECORDED: [(Class, limits::Limits); 2] = [
-    (Class::Unified, limits::Limits { pow_bits_min: [Some(22); 2], merkle_bytes_min: [Some(8 << 20); 2] }),
-    (Class::Discrete, limits::Limits { pow_bits_min: [Some(16); 2], merkle_bytes_min: [None; 2] }),
+    (
+        Class::Unified,
+        limits::Limits {
+            pow_bits_min: [Some(22); 2],
+            merkle_bytes_min: [Some(8 << 20); 2],
+            commit_bytes_min: [None; 2],
+        },
+    ),
+    (
+        Class::Discrete,
+        limits::Limits {
+            pow_bits_min: [Some(16); 2],
+            merkle_bytes_min: [None; 2],
+            commit_bytes_min: [Some(4 << 20), None],
+        },
+    ),
 ];
 const BACKEND_CLASSES: [(&str, Class); 2] = [("metal", Class::Unified), ("opencl", Class::Discrete)];
 
@@ -75,7 +89,10 @@ pub fn device() -> Option<&'static Gpu> {
 }
 
 pub fn describe() -> String {
-    device().map_or_else(|| "no gpu".to_string(), |gpu| format!("gpu {} [{}]", gpu.name(), gpu.backend()))
+    device().map_or_else(
+        || "no gpu".to_string(),
+        |gpu| format!("gpu {} [{}], {}", gpu.name(), gpu.backend(), crate::gpu_commit::describe()),
+    )
 }
 
 pub fn pow_bits_min<H: Hasher>(gpu: &Gpu) -> Option<u32> {
@@ -696,6 +713,10 @@ fn limit_floors_hold(found: limits::Limits, tag: &str) -> Result<(), String> {
         ensure(bytes.is_none_or(|bytes| bytes >= limits::MERKLE_BYTES_FLOOR), || {
             format!("{tag}: a merkle minimum of {bytes:?} bytes for hash {hash}")
         })?;
+        let bytes = found.commit_bytes_min[hash];
+        ensure(bytes.is_none_or(|bytes| bytes >= limits::COMMIT_BYTES_FLOOR), || {
+            format!("{tag}: a device commit minimum of {bytes:?} bytes for hash {hash}")
+        })?;
     }
     Ok(())
 }
@@ -706,6 +727,11 @@ fn limits_are_present(class: Class, found: limits::Limits, tag: &str) -> Result<
     let bytes = found.merkle_bytes_min;
     ensure(class != Class::Unified || bytes.iter().all(Option::is_some), || {
         format!("{tag}: merkle minimums of {bytes:?}")
+    })?;
+    let commit = found.commit_bytes_min;
+    let wanted = [class == Class::Discrete, false];
+    ensure(commit.map(|entry| entry.is_some()) == wanted, || {
+        format!("{tag}: device commit minimums of {commit:?}")
     })
 }
 
@@ -731,6 +757,23 @@ fn limit_accessors_agree(gpu: &Gpu, isa: Isa, threads: usize, tag: &str) -> Resu
     let custom_bytes = gpu.merkle_bytes_min::<CustomHasher>(isa, threads);
     ensure(custom_bits.is_none() && custom_bytes.is_none(), || {
         format!("{tag}: a hash without a kernel has minimums {custom_bits:?} and {custom_bytes:?}")
+    })?;
+    let commit = [
+        gpu.commit_bytes_min::<Blake3, Gf2_128>(isa, threads),
+        gpu.commit_bytes_min::<Blake3, Gf2_256>(isa, threads),
+    ];
+    let commit_wanted = table.commit_bytes_min[limits::BLAKE3]
+        .filter(|_| live)
+        .map(|bytes| bytes.max(limits::COMMIT_BYTES_FLOOR));
+    ensure(commit == [commit_wanted; 2], || {
+        format!("{tag}: the gpu reports device commit minimums {commit:?} for {commit_wanted:?}")
+    })?;
+    let other = [
+        gpu.commit_bytes_min::<Keccak256, Gf2_256>(isa, threads),
+        gpu.commit_bytes_min::<CustomHasher, Gf2_256>(isa, threads),
+    ];
+    ensure(other == [None; 2] && table.commit_bytes_min[limits::KECCAK256].is_none(), || {
+        format!("{tag}: a hash without a device commit has minimums {other:?}")
     })
 }
 

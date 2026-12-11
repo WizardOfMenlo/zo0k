@@ -8,7 +8,10 @@ mod fields;
 mod fixed;
 mod fixed_protocol;
 mod gpu;
+mod gpu_commit;
+mod gpu_commit_model;
 mod gpu_faults;
+mod gpu_prover;
 mod gpu_text;
 mod growth;
 mod guard;
@@ -43,7 +46,7 @@ const WASM_FRESH_SEEDS: usize = 200;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
-const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --gpu-lost | sim --wasm [--fresh N] | sim --growth | sim --trap main|worker";
+const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --gpu-ptx MODULE | sim --gpu-lost | sim --gpu-lost-prover N | sim --gpu-refused-warm | sim --wasm [--fresh N] | sim --growth | sim --trap main|worker";
 const TRAP_MESSAGE: &str = "sim --trap asks for this panic";
 const UNKNOWN_ISA: &str = "x86_64-avx99";
 const FORCED_CHILD_SEED: u64 = 0xa;
@@ -127,6 +130,23 @@ fn one_off_checks() -> Vec<OneOff> {
         ("gpu_faults_fall_back_to_cpu", gpu_faults::faults_fall_back_to_cpu),
         ("gpu_lies_are_caught", gpu_faults::lies_are_caught),
         ("gpu_kernel_build_failure_falls_back", gpu_faults::kernel_build_failure_falls_back),
+        ("gpu_commit_schedule_matches_cpu", gpu_commit_model::schedule_matches_cpu),
+        ("gpu_commit_self_test_runs_every_entry", gpu_commit_model::self_test_covers_every_entry),
+        ("gpu_commit_ptx_text_is_proven", gpu_text::ptx_text_is_proven),
+        ("gpu_commit_encode_matches_cpu", gpu_commit::encode_matches_cpu),
+        ("gpu_commit_merkle_and_blocks_match_cpu", gpu_commit::merkle_matches_cpu),
+        ("gpu_commit_offsets_above_4_gib_match_cpu", gpu_commit::far_offsets_match_cpu),
+        ("gpu_commit_faults_are_refused", gpu_commit::faults_are_refused),
+        ("gpu_commit_device_choice_names_its_reason", gpu_commit::device_choice_names_its_reason),
+        ("gpu_commit_limit_seam_only_lowers", gpu_prover::seam_only_lowers),
+        ("gpu_prover_commits_above_the_limit", gpu_prover::commits_above_the_limit),
+        ("gpu_prover_dispatch_failures_fall_back", gpu_prover::dispatch_failures_fall_back),
+        ("gpu_prover_lying_gather_is_caught", gpu_prover::lying_gather_is_caught),
+        ("gpu_prover_wrong_codeword_is_an_error", gpu_prover::wrong_codeword_is_an_error),
+        ("gpu_prover_wrong_codeword_is_not_released", gpu_prover::wrong_codeword_is_not_released),
+        ("gpu_prover_memory_refusals_fall_back", gpu_prover::memory_refusals_fall_back),
+        ("gpu_prover_refused_warm_up_tries_again", gpu_prover::refused_warm_up_tries_again),
+        ("gpu_prover_survives_device_loss", gpu_prover::device_loss_is_survived),
         ("cli_gpu_hidden_device", cli::gpu_hidden_device),
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),
@@ -158,7 +178,10 @@ enum Mode {
     Seed(u64),
     Hunt { seconds: u64 },
     GpuText(Kernel, Dialect),
+    GpuPtx(zo0k::gpu::cuda::Module),
     GpuLost,
+    GpuLostProver(u64),
+    GpuRefusedWarm,
     Guard(guard::Stage),
     Wasm { fresh: usize },
     Growth,
@@ -192,7 +215,10 @@ fn parse_mode(words: &[&str]) -> Result<Mode, String> {
         ["--gpu-text", kernel, dialect] => {
             gpu_text::parse_text(kernel, dialect).map(|(kernel, dialect)| Mode::GpuText(kernel, dialect))
         }
+        ["--gpu-ptx", module] => gpu_text::parse_ptx(module).map(Mode::GpuPtx),
         ["--gpu-lost"] => Ok(Mode::GpuLost),
+        ["--gpu-lost-prover", after] => Ok(Mode::GpuLostProver(number(after)?)),
+        ["--gpu-refused-warm"] => Ok(Mode::GpuRefusedWarm),
         ["--guard", stage] => guard::Stage::from_name(stage).map(Mode::Guard),
         ["--wasm"] => Ok(Mode::Wasm { fresh: WASM_FRESH_SEEDS }),
         ["--wasm", "--fresh", count] => Ok(Mode::Wasm { fresh: number(count)? as usize }),
@@ -266,7 +292,7 @@ fn entropy_seed() -> u64 {
 
 pub fn run_scenario(seed: u64, verbose: bool, forced: Option<Isa>) -> Result<usize, Failure> {
     type Module = fn(&mut Ctx) -> Result<(), Failure>;
-    let modules: [(u64, Module); 12] = [
+    let modules: [(u64, Module); 14] = [
         (1, fields::scenario),
         (2, primitives::scenario),
         (3, algebra::scenario),
@@ -279,6 +305,8 @@ pub fn run_scenario(seed: u64, verbose: bool, forced: Option<Isa>) -> Result<usi
         (10, r1cs_protocol::scenario),
         (11, isa::scenario),
         (12, gpu::scenario),
+        (13, gpu_commit::scenario),
+        (14, gpu_prover::scenario),
     ];
     let mut checks = 0;
     for (stream, module) in modules {
@@ -393,8 +421,11 @@ fn corpus_tokens() -> Result<(), String> {
 fn argument_forms() -> Result<(), String> {
     const { assert!(GATE_FRESH_SEEDS != 50 && HUNT_SECONDS_DEFAULT != 20 && WASM_FRESH_SEEDS != 50) };
     let portable = Some(Isa::Portable);
-    let accepted: [(&[&str], Mode, Option<Isa>); 12] = [
+    let accepted: [(&[&str], Mode, Option<Isa>); 15] = [
         (&["--gpu-lost"], Mode::GpuLost, None),
+        (&["--gpu-lost-prover", "7"], Mode::GpuLostProver(7), None),
+        (&["--gpu-refused-warm"], Mode::GpuRefusedWarm, None),
+        (&["--gpu-ptx", "common"], Mode::GpuPtx(zo0k::gpu::cuda::Module::Common), None),
         (&["--wasm"], Mode::Wasm { fresh: WASM_FRESH_SEEDS }, None),
         (&["--growth"], Mode::Growth, None),
         (&["--trap", "main"], Mode::Trap(TrapSite::Main), None),
@@ -407,8 +438,14 @@ fn argument_forms() -> Result<(), String> {
         (&["--hunt", "--isa", "portable"], Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }, portable),
         (&["--hunt", "--seconds", "20", "--isa", "portable"], Mode::Hunt { seconds: 20 }, portable),
     ];
-    let rejected: [&[&str]; 14] = [
+    let rejected: [&[&str]; 20] = [
         &["--gpu-lost", "50"],
+        &["--gpu-lost-prover"],
+        &["--gpu-lost-prover", "soon"],
+        &["--gpu-lost-prover", "7", "8"],
+        &["--gpu-refused-warm", "7"],
+        &["--gpu-ptx"],
+        &["--gpu-ptx", "bogus"],
         &["--wasm", "50"],
         &["--isa", "portable", "--wasm"],
         &["--growth", "50"],
@@ -703,7 +740,10 @@ fn main() -> ExitCode {
         Mode::Seed(seed) => run_single(seed, forced),
         Mode::Hunt { seconds } => run_hunt(seconds, forced),
         Mode::GpuText(kernel, dialect) => gpu_text::print_text(kernel, dialect),
+        Mode::GpuPtx(module) => gpu_text::print_ptx(module),
         Mode::GpuLost => return gpu_faults::lost_device_child(),
+        Mode::GpuLostProver(after) => return gpu_prover::lost_child(after),
+        Mode::GpuRefusedWarm => return gpu_prover::refused_warm_child(),
         Mode::Guard(stage) => return guard::run_child(stage),
         Mode::Wasm { fresh } => run_wasm(fresh),
         Mode::Growth => growth::run(),

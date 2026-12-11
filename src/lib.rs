@@ -46,13 +46,54 @@ use claim::{EqFactor, LinearForm, ProverClaim, VerifierClaim};
 use code_switch::CodeSwitch;
 use std::marker::PhantomData;
 use transcript::{ProverTranscript, VerifierTranscript};
-use witness::Message;
+use witness::{Committed, Message};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Commitment(pub Digest);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proof(pub Vec<u8>);
+
+pub(crate) struct Finished {
+    proof: Proof,
+    devices: Vec<Gpu>,
+}
+
+impl Finished {
+    fn new(proof: Proof, device: Option<Gpu>) -> Self {
+        assert!(!proof.0.is_empty());
+        let finished = Self { proof, devices: Vec::new() }.held_by(device);
+        assert!(finished.devices.len() <= 1);
+        finished
+    }
+
+    fn held_by(mut self, device: Option<Gpu>) -> Self {
+        let before = self.devices.len();
+        if let Some(gpu) = device
+            && !self.devices.iter().any(|known| known.is_same(&gpu))
+        {
+            self.devices.push(gpu);
+        }
+        assert!(self.devices.len() >= before && self.devices.len() <= before + 1);
+        self
+    }
+
+    pub(crate) fn release(self, verify: impl FnOnce(&Proof) -> Result<()>) -> Result<Proof> {
+        let Self { proof, devices } = self;
+        assert!(!proof.0.is_empty());
+        if devices.is_empty() {
+            return Ok(proof);
+        }
+        let Err(error) = verify(&proof) else {
+            return Ok(proof);
+        };
+        for gpu in &devices {
+            gpu.retire();
+        }
+        assert!(devices.iter().all(Gpu::is_retired));
+        Err(Error::Device(format!("the gpu committed to a codeword that the verifier rejects: {error}")))
+    }
+}
 
 pub(crate) struct DeferredLinearCheck<F> {
     pub(crate) folding_challenges: Vec<F>,
@@ -146,15 +187,11 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
             return Err(Error::InvalidInput("the table must have 2^num_variables entries"));
         }
         let first = &self.layout.stages[0];
+        let is_last = self.layout.stages.len() == 1;
+        assert!(first.rows() >= 1 && table.len() == first.rows() * first.main_len);
         let message = Message::new(first, table, Vec::new(), rng);
-        let witness = Witness::commit::<H>(
-            &self.cpu,
-            self.gpu.as_ref(),
-            first,
-            message,
-            self.layout.stages.len() == 1,
-            rng,
-        );
+        let witness = Witness::commit::<H>(&self.cpu, self.gpu.as_ref(), first, message, is_last, rng);
+        assert!(witness.fits(first, is_last));
         Ok((Commitment(witness.oracle.root()), witness))
     }
 
@@ -163,11 +200,11 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         mut transcript: ProverTranscript<H>,
         folded_claim: &claim::EqFoldedClaim<F>,
         row: &witness::Row<F>,
-        mask: Option<&witness::Row<F>>,
-        oracle: &oracle::Oracle<F>,
-        spent_main: Vec<F>,
-    ) -> Proof {
+        committed: &Committed<'_, F>,
+        spent_main: Option<Vec<F>>,
+    ) -> Result<Proof> {
         let first = &self.layout.stages[0];
+        let mask = committed.base_case_mask;
         assert_eq!(self.layout.stages.len(), 1);
         assert_eq!(row.main.len(), first.main_len);
         assert_eq!(mask.is_some(), self.variant().is_zero_knowledge());
@@ -189,19 +226,19 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
                         mask_eval,
                         row,
                         mask,
-                        oracle,
-                    ),
+                        committed,
+                    )?,
                     (None, None) => base_case::prove_baseline(
                         &self.cpu,
                         &mut transcript,
                         &self.parameters,
                         first,
                         row,
-                        oracle,
-                    ),
+                        committed,
+                    )?,
                     _ => unreachable!("mask and mask_eval match"),
                 }
-                Proof(transcript.finish())
+                Ok(Proof(transcript.finish()))
             },
         );
         proof
@@ -218,24 +255,55 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
             return Err(Error::InvalidInput("the point must have num_variables coordinates"));
         }
         let stages = &self.layout.stages;
+        assert!(!stages.is_empty() && stages.len() == self.parameters.stages.len());
         if !witness.fits(&stages[0], stages.len() == 1) || witness.oracle.root() != commitment.0 {
             return Err(Error::InvalidInput(
                 "the witness does not belong to this protocol and this commitment",
             ));
         }
-        let first = &stages[0];
+        let (value, finished) = self.prove_evaluation(commitment, witness, point, rng)?;
+        let proof = finished.release(|proof| self.verify(commitment, point, value, proof))?;
+        assert!(!proof.0.is_empty());
+        Ok((value, proof))
+    }
+
+    fn switch_from(&self, stage_index: usize) -> Option<CodeSwitch<'_>> {
+        let stages = &self.layout.stages;
+        assert!(stage_index < stages.len());
+        assert_eq!(stages.len(), self.parameters.stages.len());
+        let next = stages.get(stage_index + 1)?;
+        Some(CodeSwitch {
+            cpu: &self.cpu,
+            source: &stages[stage_index],
+            next,
+            next_is_last: stage_index + 2 == stages.len(),
+            ood_pow_bits: self.parameters.stages[stage_index].ood_pow_bits,
+            query_pow_bits: self.parameters.pow_bits,
+        })
+    }
+
+    fn prove_evaluation(
+        &self,
+        commitment: &Commitment,
+        witness: Witness<F>,
+        point: &[F],
+        rng: &mut Rng,
+    ) -> Result<(F, Finished)> {
+        let first = &self.layout.stages[0];
+        assert!(point.len() == self.parameters.num_variables && first.folding <= point.len());
         let (prefix, suffix) = point.split_at(first.folding);
         let cpu = &self.cpu;
         let eq_prefix = cpu.eq_table(prefix);
         let eq_suffix = EqFactor::new(cpu, suffix);
         let row_dots =
             sumcheck::row_inner_products_factored(cpu, &witness.message.main, &eq_suffix, first.rows());
+        assert_eq!(row_dots.len(), eq_prefix.len());
         let value = cpu.inner_product(&eq_prefix, &row_dots);
         let mut transcript =
             ProverTranscript::new(&self.statement(commitment, point, value)).with_gpu(self.gpu.clone());
         let Witness { message, oracle, base_case_mask } = witness;
-        let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = self.parameters.stages[0];
-        let (folded_claim, row, challenges, spent_main) = sumcheck::prove_evaluation(
+        let device = oracle.device().cloned();
+        let (folded_claim, row, challenges, message) = sumcheck::prove_evaluation(
             cpu,
             &mut transcript,
             eq_prefix,
@@ -244,40 +312,33 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
             value,
             message,
             first.folding,
-            sumcheck_pow_bits,
+            self.parameters.stages[0].sumcheck_pow_bits,
         );
-        let Some(next) = stages.get(1) else {
-            let proof = self.prove_single_stage(
-                transcript,
-                &folded_claim,
-                &row,
-                base_case_mask.as_ref(),
-                &oracle,
-                spent_main,
-            );
-            return Ok((value, proof));
+        let (spent_main, kept) = message.spent_or_kept(oracle.is_on_device());
+        let committed = Committed {
+            oracle: &oracle,
+            stage: first,
+            message: kept.as_ref(),
+            base_case_mask: base_case_mask.as_ref(),
         };
-        let switch = CodeSwitch {
-            cpu,
-            source: first,
-            next,
-            next_is_last: stages.len() == 2,
-            ood_pow_bits,
-            query_pow_bits: self.parameters.pow_bits,
+        let Some(switch) = self.switch_from(0) else {
+            let proof = self.prove_single_stage(transcript, &folded_claim, &row, &committed, spent_main)?;
+            return Ok((value, Finished::new(proof, device)));
         };
-        let (_, (opened, next_witness)) = parallel::join(
+        let (_, switched) = parallel::join(
             || drop(spent_main),
-            || switch.commit_and_open(self.gpu.as_ref(), &mut transcript, row, &oracle, rng),
+            || switch.commit_and_open(self.gpu.as_ref(), &mut transcript, row, &committed, rng),
         );
-        let (_, proof) = parallel::join(
-            || drop(oracle),
+        let (opened, next_witness) = switched?;
+        let (_, finished) = parallel::join(
+            || drop((oracle, kept)),
             || {
                 let (claim, round0) =
                     switch.finish_from_eq(&folded_claim, &opened, &challenges, &next_witness.message.main);
                 self.prove_remaining(transcript, claim, round0, next_witness, 1, rng)
             },
         );
-        Ok((value, proof))
+        Ok((value, finished?.held_by(device)))
     }
 
     pub(crate) fn prove_linear_in_transcript(
@@ -287,7 +348,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         coeffs: Vec<F>,
         target: F,
         rng: &mut Rng,
-    ) -> Result<Proof> {
+    ) -> Result<Finished> {
         let stages = &self.layout.stages;
         if coeffs.len() != 1 << self.parameters.num_variables {
             return Err(Error::InvalidInput("the linear form must have 2^num_variables entries"));
@@ -299,10 +360,9 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         assert!(witness.message.aux.is_empty());
         let round0 = self.cpu.round_coefficients(&coeffs, &witness.message.main);
         let claim = ProverClaim { main: coeffs, aux: Vec::new(), target };
-        Ok(self.prove_remaining(transcript, claim, round0, witness, 0, rng))
+        self.prove_remaining(transcript, claim, round0, witness, 0, rng)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prove_final_stage(
         &self,
         mut transcript: ProverTranscript<H>,
@@ -310,9 +370,9 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         folded_claim: claim::ProverFoldedClaim<F>,
         main_scale: F,
         row: &witness::Row<F>,
-        base_case_mask: Option<&witness::Row<F>>,
-        oracle: &oracle::Oracle<F>,
-    ) -> Proof {
+        committed: &Committed<'_, F>,
+    ) -> Result<Proof> {
+        let base_case_mask = committed.base_case_mask;
         assert_eq!(base_case_mask.is_some(), self.variant().is_zero_knowledge());
         assert_eq!(row.main.len(), stage.main_len);
         let mask_eval = base_case_mask.map(|mask| {
@@ -334,19 +394,19 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
                         mask_eval,
                         row,
                         mask,
-                        oracle,
-                    ),
+                        committed,
+                    )?,
                     (None, None) => base_case::prove_baseline(
                         &self.cpu,
                         &mut transcript,
                         &self.parameters,
                         stage,
                         row,
-                        oracle,
-                    ),
+                        committed,
+                    )?,
                     _ => unreachable!("mask and mask_eval match"),
                 }
-                Proof(transcript.finish())
+                Ok(Proof(transcript.finish()))
             },
         );
         proof
@@ -360,43 +420,41 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         witness: Witness<F>,
         stage_index: usize,
         rng: &mut Rng,
-    ) -> Proof {
+    ) -> Result<Finished> {
         let parameters = &self.parameters;
         let stages = &self.layout.stages;
         assert!(stage_index < stages.len());
         assert_eq!(stages.len(), parameters.stages.len());
         let stage = &stages[stage_index];
         let Witness { message, oracle, base_case_mask } = witness;
-        let StageParameters { sumcheck_pow_bits, ood_pow_bits, .. } = parameters.stages[stage_index];
+        let device = oracle.device().cloned();
         let cpu = &self.cpu;
+        let kept = oracle.is_on_device().then(|| message.copy_before_fold());
         let (folded_claim, main_scale, row, challenges) = sumcheck::prove_inner(
             cpu,
             &mut transcript,
             claim,
             message,
             stage.folding,
-            sumcheck_pow_bits,
+            parameters.stages[stage_index].sumcheck_pow_bits,
             Some(round0),
             false,
         );
-        let Some(next) = stages.get(stage_index + 1) else {
-            return self.prove_final_stage(
-                transcript,
-                stage,
-                folded_claim,
-                main_scale,
-                &row,
-                base_case_mask.as_ref(),
-                &oracle,
-            );
+        let committed = Committed {
+            oracle: &oracle,
+            stage,
+            message: kept.as_ref(),
+            base_case_mask: base_case_mask.as_ref(),
         };
-        let next_is_last = stage_index + 2 == stages.len();
-        let query_pow_bits = parameters.pow_bits;
-        let switch = CodeSwitch { cpu, source: stage, next, next_is_last, ood_pow_bits, query_pow_bits };
+        let Some(switch) = self.switch_from(stage_index) else {
+            let proof =
+                self.prove_final_stage(transcript, stage, folded_claim, main_scale, &row, &committed)?;
+            return Ok(Finished::new(proof, device));
+        };
         let (opened, next_witness) =
-            switch.commit_and_open(self.gpu.as_ref(), &mut transcript, row, &oracle, rng);
-        let (_, proof) = parallel::join(
-            || drop(oracle),
+            switch.commit_and_open(self.gpu.as_ref(), &mut transcript, row, &committed, rng)?;
+        let (_, finished) = parallel::join(
+            || drop((oracle, kept)),
             || {
                 let (next_claim, next_round0) = switch.finish_from_dense(
                     folded_claim,
@@ -408,7 +466,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
                 self.prove_remaining(transcript, next_claim, next_round0, next_witness, stage_index + 1, rng)
             },
         );
-        proof
+        Ok(finished?.held_by(device))
     }
 
     pub fn verify(&self, commitment: &Commitment, point: &[F], value: F, proof: &Proof) -> Result<()> {

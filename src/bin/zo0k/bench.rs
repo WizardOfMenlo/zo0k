@@ -201,9 +201,10 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
     let parameters = arguments.source.parameters(variant, F::SIZE)?;
     let analysis = Analysis::new(&parameters, variant, F::SIZE)?;
     let cpu = arguments.cpu()?;
-    let gpu = crate::GpuStart::new::<H>(arguments.gpu)?;
+    let mut gpu = crate::GpuStart::new::<H>(arguments.gpu)?;
     let protocol = Protocol::<F, H>::with_variant(parameters.clone(), variant)?;
     let protocol = crate::on_backend(protocol, cpu, gpu.device.as_ref());
+    gpu.warm_commit::<F, H>(protocol.cpu());
     protocol.check_address_space()?;
     if arguments.repeats == 0 {
         return Err("--repeats must be positive".into());
@@ -279,6 +280,8 @@ fn report<F: RsField, H: Hasher>(
         ("profile", protocol.cpu().profile().name.to_json()),
         ("gpu", gpu.name().to_json()),
         ("gpu_dispatches", gpu.proof_dispatches().to_json()),
+        ("gpu_commits", gpu.commits().to_json()),
+        ("gpu_commit_tier", gpu.commit_tier::<F>().to_json()),
         ("gpu_detect_seconds", gpu.detect_seconds.to_json()),
         ("gpu_warm_seconds", gpu.warm_seconds.to_json()),
         ("repeats", arguments.repeats.to_json()),

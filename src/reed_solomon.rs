@@ -207,7 +207,7 @@ const fn build_novel_offsets() -> [([usize; BASIS_SIZE], usize); BASIS_SIZE] {
 const NOVEL_OFFSETS: [([usize; BASIS_SIZE], usize); BASIS_SIZE] = build_novel_offsets();
 
 #[inline(always)]
-fn novel_offsets(m: usize) -> &'static [usize] {
+pub(crate) fn novel_offsets(m: usize) -> &'static [usize] {
     debug_assert!(m < BASIS_SIZE);
     let (ref arr, len) = NOVEL_OFFSETS[m];
     &arr[..len]
@@ -295,6 +295,12 @@ impl Domain {
         ];
         (pairs, w4 == 0 && w2_0 == 0 && w1_0 == 0)
     }
+}
+
+pub(crate) fn point_byte_tables() -> &'static [[u128; 256]; BASIS_SIZE / 8] {
+    let tables: &'static [[u128; 256]; BASIS_SIZE / 8] = &Domain::get().byte_tables;
+    assert!(tables[0][0] == 0 && tables[0][1] != 0);
+    tables
 }
 
 fn copy_to_uninit<T: Copy>(dst: &mut [MaybeUninit<T>], src: &[T]) {
@@ -614,7 +620,7 @@ fn evaluate_half_from_novel<F: BinaryField>(
 }
 
 #[inline(always)]
-fn split_p(k: usize) -> usize {
+pub(crate) fn split_p(k: usize) -> usize {
     assert!(k >= 4);
     let p = 1usize << (usize::BITS - 1 - (k - 1).leading_zeros());
     assert!(p < k && p.is_power_of_two());
@@ -854,6 +860,56 @@ fn to_novel_8<F: Field>(c: &mut [F; 8], isa: Isa) {
     c[5] += c[6];
 }
 
+fn to_novel_16<F: Field>(c: &mut [F; 16]) {
+    for i in 4..10 {
+        c[i] += c[i + 6];
+    }
+    for i in 2..4 {
+        c[i] += c[i + 6];
+    }
+    for i in 2..5 {
+        c[i] += c[i + 3];
+        c[i + 8] += c[i + 11];
+    }
+    c[1] += c[4];
+    c[9] += c[12];
+    for i in 8..12 {
+        c[i] += c[i + 4];
+    }
+    for i in 4..8 {
+        c[i] += c[i + 4];
+    }
+    for quad in c.as_chunks_mut::<4>().0 {
+        quad[2] += quad[3];
+        quad[1] += quad[2];
+    }
+}
+
+fn to_novel_16_transpose<F: Field>(c: &mut [F; 16]) {
+    for quad in c.as_chunks_mut::<4>().0 {
+        quad[2] += quad[1];
+        quad[3] += quad[2];
+    }
+    for i in 8..12 {
+        c[i] += c[i - 4];
+    }
+    for i in 12..16 {
+        c[i] += c[i - 4];
+    }
+    c[12] += c[9];
+    c[4] += c[1];
+    for i in 2..5 {
+        c[i + 11] += c[i + 8];
+        c[i + 3] += c[i];
+    }
+    for i in 8..10 {
+        c[i] += c[i - 6];
+    }
+    for i in 10..16 {
+        c[i] += c[i - 6];
+    }
+}
+
 #[inline(always)]
 fn to_novel_8_transpose<F: Field>(c: &mut [F; 8], isa: Isa) {
     c[6] += c[5];
@@ -900,6 +956,11 @@ fn to_novel_basis_pow2<F: Field>(c: &mut [F], allow_parallel: bool, exec: RsExec
         to_novel_8(arr, exec.isa);
         return;
     }
+    if n == 16 {
+        let arr: &mut [F; 16] = c.try_into().expect("sixteen elements");
+        to_novel_16(arr);
+        return;
+    }
     let b = to_novel_pow2_top(c, allow_parallel, exec);
     if allow_parallel && n >= 2 * PARALLEL_THRESHOLD {
         parallel::for_each_chunk_mut(c, b, b, |_, chunk| {
@@ -926,6 +987,11 @@ fn to_novel_basis_pow2_transpose<F: Field>(c: &mut [F], allow_parallel: bool, ex
     if n == 8 {
         let arr: &mut [F; 8] = c.try_into().expect("eight elements");
         to_novel_8_transpose(arr, exec.isa);
+        return;
+    }
+    if n == 16 {
+        let arr: &mut [F; 16] = c.try_into().expect("sixteen elements");
+        to_novel_16_transpose(arr);
         return;
     }
     let k = n.trailing_zeros() as usize;
@@ -1035,7 +1101,7 @@ fn to_novel_basis_slice<F: Field>(coefficients: &mut [F], block: usize, allow_pa
     }
 }
 
-fn encoding_half(count: usize, len: usize) -> usize {
+pub(crate) fn encoding_half(count: usize, len: usize) -> usize {
     assert!(count >= 2 && count <= len);
     let half = if count.is_power_of_two() && count < len { count } else { count.next_power_of_two() / 2 };
     assert!(half >= 1 && half.is_power_of_two());

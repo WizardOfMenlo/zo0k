@@ -3,13 +3,15 @@ use crate::arch::{Isa, kernels};
 use crate::error::{Error, Result};
 use crate::field::{Field, Gf2_128, Gf2_256};
 use crate::hash::{Blake3, Digest, Domain, Hasher, Keccak256};
+use crate::reed_solomon::RsField;
 use std::any::TypeId;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))))]
 mod absent;
+pub mod cuda;
 pub mod limits;
 #[cfg(target_os = "macos")]
 mod metal;
@@ -50,6 +52,10 @@ const SELF_TEST_DEEP: [(u8, u64, u32); limits::HASHES] = [(0, 2_013_919_052, 33)
 const SELF_TEST_DEEP_BEFORE: u64 = 5;
 const SELF_TEST_DEEP_NONCES: u64 = 8;
 const SELF_TEST_FAILS: &str = "the gpu proof-of-work kernel fails its self-test";
+const RETIRED: &str = "the gpu is retired";
+const NO_COMMIT_FIELD: &str = "the gpu has no device commit for this field";
+const NO_COMMIT_HASH: &str = "the gpu device commit has no merkle kernel for this hash";
+const OTHER_FIELD: &str = "the device rows hold another field";
 
 pub(crate) const fn interleave_u64(x: u64) -> [u32; 2] {
     const fn compact(mut v: u32) -> u32 {
@@ -309,7 +315,11 @@ pub enum Fault {
     Lose { from_dispatch: u64 },
     LieNonce { from_dispatch: u64 },
     LieWindow { from_dispatch: u64 },
+    LieBlocks { from_dispatch: u64 },
+    Refuse { from_request: u64 },
     Build,
+    Corrupt,
+    CorruptRow,
 }
 
 pub(crate) struct Meter {
@@ -318,8 +328,16 @@ pub(crate) struct Meter {
     lose_from: AtomicU64,
     lie_nonce_from: AtomicU64,
     lie_window_from: AtomicU64,
+    lie_blocks_from: AtomicU64,
+    requests: AtomicU64,
+    refuse_from: AtomicU64,
+    refusals: AtomicU64,
     poison_build: AtomicBool,
+    corrupt: AtomicBool,
+    corrupt_row: AtomicBool,
     retired: AtomicBool,
+    commit_bytes_seam: AtomicUsize,
+    commits: AtomicU64,
     pow_proven: [OnceLock<std::result::Result<(), String>>; limits::HASHES],
 }
 
@@ -332,19 +350,49 @@ impl Meter {
             lose_from: AtomicU64::new(FAULT_NEVER),
             lie_nonce_from: AtomicU64::new(FAULT_NEVER),
             lie_window_from: AtomicU64::new(FAULT_NEVER),
+            lie_blocks_from: AtomicU64::new(FAULT_NEVER),
+            requests: AtomicU64::new(0),
+            refuse_from: AtomicU64::new(FAULT_NEVER),
+            refusals: AtomicU64::new(0),
             poison_build: AtomicBool::new(false),
+            corrupt: AtomicBool::new(false),
+            corrupt_row: AtomicBool::new(false),
             retired: AtomicBool::new(false),
+            commit_bytes_seam: AtomicUsize::new(usize::MAX),
+            commits: AtomicU64::new(0),
             pow_proven: [const { OnceLock::new() }; limits::HASHES],
         };
         assert!(meter.dispatches() == 0 && !meter.is_retired());
+        assert!(meter.requests() == 0 && meter.refusals() == 0);
         meter
+    }
+
+    pub(crate) fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn refusals(&self) -> u64 {
+        self.refusals.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn admits(&self) -> bool {
+        let index = self.requests.fetch_add(1, Ordering::Relaxed);
+        assert!(index < u64::MAX);
+        index < self.refuse_from.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn starve(&self) {
+        let before = self.refusals.fetch_add(1, Ordering::Relaxed);
+        assert!(before < u64::MAX && self.refusals() > 0);
     }
 
     pub(crate) fn dispatches(&self) -> u64 {
         self.dispatches.load(Ordering::Relaxed)
     }
 
-    fn is_retired(&self) -> bool {
+    pub(crate) fn is_retired(&self) -> bool {
         self.retired.load(Ordering::Relaxed)
     }
 
@@ -384,6 +432,16 @@ impl Meter {
         self.poison_build.load(Ordering::Relaxed)
     }
 
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn corrupts(&self) -> bool {
+        self.corrupt.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn corrupts_row(&self) -> bool {
+        self.corrupt_row.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn loses(&self) -> bool {
         self.dispatches() >= self.lose_from.load(Ordering::Relaxed)
     }
@@ -394,6 +452,10 @@ impl Meter {
 
     fn window_lies(&self) -> bool {
         self.dispatches() > self.lie_window_from.load(Ordering::Relaxed)
+    }
+
+    fn blocks_lie(&self) -> bool {
+        self.dispatches() > self.lie_blocks_from.load(Ordering::Relaxed)
     }
 }
 
@@ -411,7 +473,19 @@ pub fn self_test_answer<H: Hasher>(start: u64, answer_from: u64) -> Option<u64> 
 #[derive(Clone)]
 pub struct Gpu {
     device: Arc<Device>,
+    commit: Arc<cuda::Companion>,
 }
+
+pub struct DeviceRows {
+    gpu: Gpu,
+    rows: cuda::Rows,
+    field: TypeId,
+}
+
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    shared::<DeviceRows>();
+};
 
 impl fmt::Debug for Gpu {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -421,7 +495,8 @@ impl fmt::Debug for Gpu {
 
 impl Gpu {
     pub fn detect() -> Option<Self> {
-        Device::detect().map(|device| Self { device: Arc::new(device) })
+        Device::detect()
+            .map(|device| Self { device: Arc::new(device), commit: Arc::new(cuda::Companion::new()) })
     }
 
     pub fn name(&self) -> &str {
@@ -448,6 +523,14 @@ impl Gpu {
         self.device.meter().retire();
     }
 
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.device, &other.device)
+    }
+
+    pub fn memory_requests(&self) -> u64 {
+        self.device.meter().requests()
+    }
+
     pub fn inject(&self, fault: Fault) {
         let meter = self.device.meter();
         match fault {
@@ -457,8 +540,16 @@ impl Gpu {
             Fault::LieWindow { from_dispatch } => {
                 meter.lie_window_from.store(from_dispatch, Ordering::Relaxed);
             }
+            Fault::LieBlocks { from_dispatch } => {
+                meter.lie_blocks_from.store(from_dispatch, Ordering::Relaxed);
+            }
+            Fault::Refuse { from_request } => meter.refuse_from.store(from_request, Ordering::Relaxed),
             Fault::Build => meter.poison_build.store(true, Ordering::Relaxed),
+            Fault::Corrupt => meter.corrupt.store(true, Ordering::Relaxed),
+            Fault::CorruptRow => meter.corrupt_row.store(true, Ordering::Relaxed),
         }
+        assert!(!matches!(fault, Fault::Build) || meter.poisoned());
+        assert!(!matches!(fault, Fault::Corrupt) || meter.corrupts());
     }
 
     pub fn pow_bits_min<H: Hasher>(&self, isa: Isa, threads: usize) -> Option<u32> {
@@ -500,7 +591,7 @@ impl Gpu {
             return Err(Error::InvalidInput("the gpu has no proof-of-work kernel for this hash"));
         };
         if self.is_retired() {
-            return Err(Error::Device("the gpu is retired".into()));
+            return Err(Error::Device(RETIRED.into()));
         }
         self.pow_ready::<H>(kernel)?;
         if self.supports_merkle()
@@ -687,5 +778,189 @@ impl Gpu {
         let raw_rows: Vec<(*const u8, usize)> =
             rows.iter().map(|row| (row.as_ptr().cast::<u8>(), row_bytes)).collect();
         self.device.merkle_blocks(kernel, &template, &raw_rows, start, F::BYTES, skip_levels, out)
+    }
+
+    pub fn has_commit_kernel<H: Hasher, F: Field>() -> bool {
+        TypeId::of::<H>() == TypeId::of::<Blake3>() && cuda::field_words::<F>().is_some()
+    }
+
+    pub fn commit_bytes_min<H: Hasher, F: Field>(&self, isa: Isa, threads: usize) -> Option<usize> {
+        if self.is_retired() || !Self::has_commit_kernel::<H, F>() {
+            return None;
+        }
+        let words = cuda::field_words::<F>()?;
+        assert!(words == 2 || words == 4);
+        let entry = limits::of(self.class(), isa, threads).commit_bytes_min[limits::BLAKE3]?;
+        if self.commit.failed(words) {
+            return None;
+        }
+        let bytes = entry.max(limits::COMMIT_BYTES_FLOOR);
+        assert!(bytes >= limits::COMMIT_BYTES_FLOOR && bytes >= entry);
+        Some(bytes.min(self.device.meter().commit_bytes_seam.load(Ordering::Relaxed)))
+    }
+
+    pub fn lower_commit_bytes_min(&self, bytes: usize) {
+        let seam = &self.device.meter().commit_bytes_seam;
+        let lowered = seam.fetch_min(bytes, Ordering::Relaxed).min(bytes);
+        assert!(lowered <= bytes && seam.load(Ordering::Relaxed) <= lowered);
+    }
+
+    pub fn commits(&self) -> u64 {
+        self.device.meter().commits.load(Ordering::Relaxed)
+    }
+
+    pub fn commit_soft_only(&self) {
+        self.commit.force_soft();
+    }
+
+    pub fn commit_tier<F: Field>(&self) -> Option<cuda::Tier> {
+        let words = cuda::field_words::<F>()?;
+        self.commit.tier(words)
+    }
+
+    pub fn commit_capability(&self) -> Option<(u32, u32)> {
+        if self.is_retired() {
+            return None;
+        }
+        self.commit.capability(self.name(), self.device.meter())
+    }
+
+    pub fn commit_memory_free(&self) -> Option<usize> {
+        if self.is_retired() {
+            return None;
+        }
+        self.commit.memory_free(self.name(), self.device.meter())
+    }
+
+    pub fn load_commit_image<F: Field>(&self, image: &[u8]) -> Result<()> {
+        let Some(words) = cuda::field_words::<F>() else {
+            return Err(Error::InvalidInput(NO_COMMIT_FIELD));
+        };
+        if self.is_retired() {
+            return Err(Error::Device(RETIRED.into()));
+        }
+        self.commit.load_image(self.name(), self.device.meter(), words, image)
+    }
+
+    pub fn warm_commit<F: Field>(&self) -> Result<()> {
+        let Some(words) = cuda::field_words::<F>() else {
+            return Err(Error::InvalidInput(NO_COMMIT_FIELD));
+        };
+        if self.is_retired() {
+            return Err(Error::Device(RETIRED.into()));
+        }
+        self.commit.warm(self.name(), self.device.meter(), words)
+    }
+
+    pub fn encode_rows<F: RsField, const P: usize>(
+        &self,
+        parts: &[[&[F]; P]],
+        len: usize,
+    ) -> Result<DeviceRows> {
+        let Some(words) = cuda::field_words::<F>() else {
+            return Err(Error::InvalidInput(NO_COMMIT_FIELD));
+        };
+        if self.is_retired() {
+            return Err(Error::Device(RETIRED.into()));
+        }
+        let flat: Vec<&[u8]> = parts.iter().flatten().map(|part| cuda::bytes_of(part)).collect();
+        assert!(flat.len() == parts.len() * P && (words == 2 || words == 4));
+        let input = cuda::Input { parts: &flat, per_row: P, len };
+        let rows = self.commit.encode(self.name(), self.device.meter(), words, &input)?;
+        assert!(rows.shape() == (parts.len(), len) && rows.words() == words);
+        Ok(DeviceRows { gpu: self.clone(), rows, field: TypeId::of::<F>() })
+    }
+}
+
+impl fmt::Debug for DeviceRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DeviceRows").field(&self.rows.shape()).finish()
+    }
+}
+
+impl DeviceRows {
+    pub fn shape(&self) -> (usize, usize) {
+        let (rows, len) = self.rows.shape();
+        assert!(rows >= 1 && len >= 2);
+        (rows, len)
+    }
+
+    pub(crate) fn committed(&self) {
+        let commits = &self.gpu.device.meter().commits;
+        let before = commits.fetch_add(1, Ordering::Relaxed);
+        assert!(before < u64::MAX && self.gpu.commits() > 0);
+    }
+
+    pub(crate) fn distrust(&self) {
+        self.gpu.retire();
+        assert!(self.gpu.is_retired());
+    }
+
+    pub(crate) fn gpu(&self) -> &Gpu {
+        &self.gpu
+    }
+
+    pub(crate) fn holds<F: Field>(&self) -> Result<()> {
+        assert!(self.rows.words() == 2 || self.rows.words() == 4);
+        if TypeId::of::<F>() != self.field || cuda::field_words::<F>() != Some(self.rows.words()) {
+            return Err(Error::InvalidInput(OTHER_FIELD));
+        }
+        Ok(())
+    }
+
+    pub fn block_roots<H: Hasher>(&self, skip_levels: usize) -> Result<Vec<Digest>> {
+        if TypeId::of::<H>() != TypeId::of::<Blake3>() {
+            return Err(Error::InvalidInput(NO_COMMIT_HASH));
+        }
+        if skip_levels > MERKLE_SKIP_MAX {
+            return Err(Error::InvalidInput("the skip level exceeds the gpu merkle limit"));
+        }
+        let roots = self.rows.roots(self.gpu.device.meter(), skip_levels)?;
+        assert_eq!(roots.len(), self.shape().1.div_ceil(1 << skip_levels));
+        Ok(roots)
+    }
+
+    pub fn read_blocks<F: Field>(&self, blocks: &[usize], skip_levels: usize) -> Result<Vec<Vec<F>>> {
+        self.holds::<F>()?;
+        if skip_levels > MERKLE_SKIP_MAX {
+            return Err(Error::InvalidInput("the skip level exceeds the gpu merkle limit"));
+        }
+        let (rows, len) = self.shape();
+        let block_len = 1usize << skip_levels;
+        if blocks.iter().any(|&block| block >= len.div_ceil(block_len)) {
+            return Err(Error::InvalidInput("a block lies outside the device rows"));
+        }
+        let Some(staging_len) = blocks.len().checked_mul(block_len * rows) else {
+            return Err(Error::InvalidInput("the blocks exceed the address space"));
+        };
+        let mut staging = vec![F::ZERO; staging_len];
+        let meter = self.gpu.device.meter();
+        assert!(rows >= 1 && staging.len() == blocks.len() * block_len * rows);
+        self.rows.blocks(meter, blocks, skip_levels, cuda::bytes_of_mut(&mut staging))?;
+        if meter.blocks_lie()
+            && let Some(byte) = cuda::bytes_of_mut(&mut staging).first_mut()
+        {
+            *byte ^= 1;
+        }
+        let read: Vec<Vec<F>> = blocks
+            .iter()
+            .enumerate()
+            .map(|(slot, &block)| {
+                let positions = ((block + 1) * block_len).min(len) - block * block_len;
+                staging[slot * block_len * rows..][..positions * rows].to_vec()
+            })
+            .collect();
+        assert_eq!(read.len(), blocks.len());
+        Ok(read)
+    }
+
+    pub fn download<F: Field>(&self) -> Result<Vec<Vec<F>>> {
+        self.holds::<F>()?;
+        let (rows, len) = self.shape();
+        let mut code = vec![vec![F::ZERO; len]; rows];
+        let mut views: Vec<&mut [u8]> = code.iter_mut().map(|row| cuda::bytes_of_mut(row)).collect();
+        self.rows.download(self.gpu.device.meter(), &mut views)?;
+        assert!(code.len() == rows && code.iter().all(|row| row.len() == len));
+        Ok(code)
     }
 }

@@ -191,10 +191,11 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
         return Err(format!("{} exists already", path.display()).into());
     }
     let system = instance::<F>(&matches.path("instance").ok_or("missing instance")?)?;
-    let gpu = crate::GpuStart::new::<H>(matches.flag("gpu"))?;
+    let mut gpu = crate::GpuStart::new::<H>(matches.flag("gpu"))?;
     let protocol = protocol::<F, H>(&system, matches)?;
     let cpu = *protocol.cpu();
     let protocol = crate::on_backend(protocol, cpu, gpu.device.as_ref());
+    gpu.warm_commit::<F, H>(&cpu);
     protocol.check_address_space()?;
     let witness =
         elements::<F>(&json::parse(&fs::read(matches.path("witness").ok_or("missing witness")?)?)?)?;
@@ -230,6 +231,8 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
         ("isa", protocol.cpu().isa().name().to_json()),
         ("gpu", gpu.name().to_json()),
         ("gpu_dispatches", gpu.proof_dispatches().to_json()),
+        ("gpu_commits", gpu.commits().to_json()),
+        ("gpu_commit_tier", gpu.commit_tier::<F>().to_json()),
         ("gpu_detect_seconds", gpu.detect_seconds.to_json()),
         ("gpu_warm_seconds", gpu.warm_seconds.to_json()),
         ("committed_variables", system.num_variables_for(protocol.variant()).to_json()),

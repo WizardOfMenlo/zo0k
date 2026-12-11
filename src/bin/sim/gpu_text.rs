@@ -1,6 +1,7 @@
 use crate::report::ensure;
 use std::io::Write;
 use zo0k::gpu::Kernel;
+use zo0k::gpu::cuda::{self, Module};
 use zo0k::gpu::shaders::{self, Dialect};
 
 const SOURCE_BYTES_MAX: usize = 1 << 18;
@@ -25,6 +26,33 @@ const OPENCL_PROVEN: [(Kernel, usize, &str); 2] = [
     (Kernel::PowBlake3, 4656, "53aa87c245320d344cd8c37a22c39baf52f09602c651f827e020e69fe698d48f"),
     (Kernel::PowKeccak256, 8623, "42e3eecb65ff5ca43a987855d85bdcad5d483489a45dba57ac1e9662def654c0"),
 ];
+const PTX_PROVEN_ON: &str = "NVIDIA GeForce RTX 4090";
+const PTX_PROVEN: [(Module, usize, &str); 5] = [
+    (Module::Common, 119325, "620dfcb9c4cff2dff893800cebcf3d75f8087bd3364f339c8817e2e7ae93bcb0"),
+    (
+        Module::Field { tier: cuda::Tier::Soft, words: 2 },
+        99381,
+        "5b81d86d8f6ce49d77d1664ca3e16b58818266823eb865301b816e8c40067912",
+    ),
+    (
+        Module::Field { tier: cuda::Tier::Soft, words: 4 },
+        186757,
+        "4c7cc187c7a94f32ac643f4c0d88c342861893b334d156d9b04444734c96cb05",
+    ),
+    (
+        Module::Field { tier: cuda::Tier::Clmad, words: 2 },
+        59974,
+        "a4afb84999b4e182cdbad8fe850b5f2e5f888a805ea6ce31bc7bf40fa5286577",
+    ),
+    (
+        Module::Field { tier: cuda::Tier::Clmad, words: 4 },
+        104113,
+        "fc2b69f519b397198003860e6237573e99b85f9f2768c118567c4d1cf0191d78",
+    ),
+];
+const PTX_BYTES_MAX: usize = 1 << 22;
+const PTX_HEADERS: [&str; 2] =
+    [".version 6.0\n.target sm_50\n.address_size 64\n", ".version 9.3\n.target sm_80\n.address_size 64\n"];
 const POW_ENTRY_SUFFIX: &str = "_pow";
 const TOKENS_SAMPLE: &str = "thread_nonces threadgroup thread uint2 v = uint2 (1u, 0x2fu); p.uint4(0u)";
 const TOKENS_EXPECTED: [(&str, bool); 8] = [
@@ -220,6 +248,83 @@ pub fn print_text(kernel: Kernel, dialect: Dialect) -> usize {
     let written = std::io::stdout().lock().write_all(source.as_bytes());
     if let Err(error) = &written {
         eprintln!("error: cannot print the kernel text: {error}");
+    }
+    usize::from(written.is_err())
+}
+
+fn ptx_text_is_clean(module: Module) -> Result<(), String> {
+    let (name, source) = (module.name(), cuda::source(module));
+    assert!(!source.is_empty() && source.len() <= PTX_BYTES_MAX);
+    ensure(source.is_ascii() && source.ends_with("}\n\n"), || format!("{name}: the ptx text is not ascii"))?;
+    for marker in COMMENT_MARKERS {
+        let line = source.lines().position(|line| line.contains(marker));
+        ensure(line.is_none(), || {
+            format!("{name}: a comment marker {marker} in line {} of the ptx text", line.unwrap_or(0) + 1)
+        })?;
+    }
+    let header = PTX_HEADERS[usize::from(matches!(module, Module::Field { tier: cuda::Tier::Clmad, .. }))];
+    ensure(source.starts_with(header), || format!("{name}: the ptx text does not start with {header:?}"))?;
+    let uses_clmad = source.contains("clmad.");
+    ensure(uses_clmad == (header == PTX_HEADERS[1]), || {
+        format!("{name}: the ptx text under {header:?} uses the clmad instruction: {uses_clmad}")
+    })?;
+    let entries = cuda::entries(module);
+    let found = source.matches(".visible .entry ").count();
+    ensure(found == entries.len(), || {
+        format!("{name}: {found} entries in the ptx text, not {}", entries.len())
+    })?;
+    for entry in entries {
+        let count = source.matches(&format!(".visible .entry {entry}(\n")).count();
+        ensure(count == 1, || format!("{name}: {count} entries {entry} in the ptx text"))?;
+    }
+    Ok(())
+}
+
+pub fn ptx_text_is_proven() -> Result<(), String> {
+    assert!(!PTX_PROVEN_ON.is_empty() && PTX_PROVEN.len() == Module::ALL.len());
+    ensure(!COMMENT_MARKERS.iter().any(|marker| cuda::POISON.contains(marker)), || {
+        format!("the poison text {:?} holds a comment marker", cuda::POISON)
+    })?;
+    for module in Module::ALL {
+        ptx_text_is_clean(module)?;
+        let name = module.name();
+        let stamps: Vec<(usize, &str)> = PTX_PROVEN
+            .iter()
+            .filter(|(proven, _, _)| *proven == module)
+            .map(|&(_, len, digest)| (len, digest))
+            .collect();
+        let [(len_bytes, recorded)] = stamps[..] else {
+            return Err(format!("{name}: {} stamps of its ptx text, not one", stamps.len()));
+        };
+        let source = cuda::source(module);
+        let digest: String =
+            zo0k::keccak::keccak256(source.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(digest.len() == 64);
+        ensure(source.len() == len_bytes && digest == recorded, || {
+            format!(
+                "{name}: the ptx text has {} bytes and the keccak-256 digest {digest}, and the simulator last passed on an {PTX_PROVEN_ON} with a text of {len_bytes} bytes and the digest {recorded}: pass the simulator on a machine with an NVIDIA gpu with this as its only failure, then record the new text in PTX_PROVEN",
+                source.len()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+pub fn parse_ptx(name: &str) -> Result<Module, String> {
+    let names = Module::ALL.map(Module::name);
+    assert!(names.iter().all(|known| !known.is_empty()));
+    match names.iter().position(|&known| known == name) {
+        Some(at) => Ok(Module::ALL[at]),
+        None => Err(format!("unknown ptx module {name:?}: the modules are {}", names.join(", "))),
+    }
+}
+
+pub fn print_ptx(module: Module) -> usize {
+    let source = cuda::source(module);
+    assert!(!source.is_empty() && source.ends_with('\n'));
+    let written = std::io::stdout().lock().write_all(source.as_bytes());
+    if let Err(error) = &written {
+        eprintln!("error: cannot print the ptx text: {error}");
     }
     usize::from(written.is_err())
 }

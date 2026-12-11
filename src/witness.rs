@@ -1,13 +1,17 @@
 use crate::arch::kernels;
 use crate::backend::Cpu;
+use crate::error::{Error, Result};
 use crate::field::Field;
-use crate::gpu::Gpu;
+use crate::gpu::{DeviceRows, Gpu, MERKLE_ROWS_MAX};
 use crate::hash::Hasher;
 use crate::mask::Mask;
-use crate::oracle::Oracle;
+use crate::oracle::{Opening, Oracle};
+use crate::pages;
+use crate::parallel;
 use crate::parameters::{MASK_LEN, Stage};
 use crate::reed_solomon::RsField;
 use crate::rng::Rng;
+use crate::transcript::ProverTranscript;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row<F> {
@@ -84,6 +88,55 @@ pub struct Message<F> {
     pub seeds: Vec<F>,
 }
 
+const COPY_PIECE_LEN_MIN: usize = 1 << 12;
+
+fn copied<F: Field>(source: &[F]) -> Vec<F> {
+    let len = source.len();
+    let mut copy: Vec<F> = pages::vec_with_capacity(len);
+    assert!(copy.is_empty() && copy.capacity() >= len);
+    let spare = &mut copy.spare_capacity_mut()[..len];
+    parallel::for_each_piece_mut(spare, COPY_PIECE_LEN_MIN, |start, piece| {
+        for (slot, value) in piece.iter_mut().zip(&source[start..]) {
+            slot.write(*value);
+        }
+    });
+    unsafe { copy.set_len(len) };
+    assert_eq!(copy.len(), len);
+    copy
+}
+
+trait Encoder<F: RsField> {
+    type Code;
+
+    fn encode<const P: usize>(self, parts: &[[&[F]; P]], len: usize) -> Self::Code;
+}
+
+struct OnCpu<'a>(&'a Cpu);
+
+struct OnDevice<'a>(&'a Gpu);
+
+impl<F: RsField> Encoder<F> for OnCpu<'_> {
+    type Code = Vec<Vec<F>>;
+
+    fn encode<const P: usize>(self, parts: &[[&[F]; P]], len: usize) -> Vec<Vec<F>> {
+        assert!(!parts.is_empty() && P >= 1);
+        let encoded = kernels::encode_batch(self.0.isa(), self.0.profile(), parts, len);
+        assert_eq!(encoded.len(), parts.len());
+        encoded
+    }
+}
+
+impl<F: RsField> Encoder<F> for OnDevice<'_> {
+    type Code = Result<DeviceRows>;
+
+    fn encode<const P: usize>(self, parts: &[[&[F]; P]], len: usize) -> Result<DeviceRows> {
+        assert!(!parts.is_empty() && P >= 1);
+        let held = self.0.encode_rows(parts, len)?;
+        assert!(held.shape() == (parts.len(), len));
+        Ok(held)
+    }
+}
+
 impl<F: RsField> Message<F> {
     pub fn new(stage: &Stage, main: Vec<F>, aux: Vec<F>, rng: &mut Rng) -> Self {
         assert_eq!(main.len(), stage.rows() * stage.main_len);
@@ -98,6 +151,14 @@ impl<F: RsField> Message<F> {
     }
 
     pub fn encode(&self, cpu: &Cpu, stage: &Stage, extra_row: Option<&Row<F>>) -> Vec<Vec<F>> {
+        let total_rows = stage.rows() + usize::from(extra_row.is_some());
+        let encoded = self.encode_with(stage, extra_row, OnCpu(cpu));
+        assert_eq!(encoded.len(), total_rows);
+        assert!(encoded.iter().all(|row| row.len() == stage.domain_size));
+        encoded
+    }
+
+    fn encode_with<E: Encoder<F>>(&self, stage: &Stage, extra_row: Option<&Row<F>>, encoder: E) -> E::Code {
         let rows = stage.rows();
         let total_rows = rows + usize::from(extra_row.is_some());
         assert!(rows >= 1 && total_rows >= rows);
@@ -108,9 +169,7 @@ impl<F: RsField> Message<F> {
             let width = stage.main_len;
             let row_parts: Vec<[&[F]; 1]> =
                 (0..rows).map(|row| [&self.main[row * width..(row + 1) * width]]).collect();
-            let encoded = kernels::encode_batch(cpu.isa(), cpu.profile(), &row_parts, stage.domain_size);
-            assert_eq!(encoded.len(), rows);
-            return encoded;
+            return encoder.encode(&row_parts, stage.domain_size);
         };
         let masks = mask.rows();
         fn of_row<F>(table: &[F], rows: usize, row: usize) -> &[F] {
@@ -130,9 +189,50 @@ impl<F: RsField> Message<F> {
             let extra_mask = extra.mask.as_ref().expect("zero-knowledge extra row carries a mask");
             row_parts.push([&extra.seed[..], &extra_mask[..], &extra.main[..], &extra.aux[..]]);
         }
-        let encoded = kernels::encode_batch(cpu.isa(), cpu.profile(), &row_parts, stage.domain_size);
-        assert_eq!(encoded.len(), total_rows);
-        encoded
+        assert_eq!(row_parts.len(), total_rows);
+        encoder.encode(&row_parts, stage.domain_size)
+    }
+
+    pub(crate) fn copy_before_fold(&self) -> Self {
+        let copy = Self {
+            main: copied(&self.main),
+            aux: copied(&self.aux),
+            mask: self.mask.clone(),
+            seeds: self.seeds.clone(),
+        };
+        assert!(copy.main.len() == self.main.len() && copy.aux.len() == self.aux.len());
+        assert!(copy.seeds.len() == self.seeds.len() && copy.mask.is_some() == self.mask.is_some());
+        copy
+    }
+
+    pub(crate) fn spent_or_kept(self, on_device: bool) -> (Option<Vec<F>>, Option<Self>) {
+        assert!(!self.main.is_empty());
+        assert!(self.mask.is_some() || self.seeds.is_empty());
+        if on_device {
+            return (None, Some(self));
+        }
+        let Self { main, .. } = self;
+        (Some(main), None)
+    }
+
+    fn commit_on_device<H: Hasher>(
+        &self,
+        cpu: &Cpu,
+        gpu: &Gpu,
+        stage: &Stage,
+        extra_row: Option<&Row<F>>,
+    ) -> Option<Oracle<F>> {
+        let rows = stage.rows() + usize::from(extra_row.is_some());
+        assert!(rows >= 1 && stage.domain_size >= 1);
+        let bytes_min = gpu.commit_bytes_min::<H, F>(cpu.isa(), parallel::threads())?;
+        let bytes = rows.checked_mul(stage.domain_size)?.checked_mul(F::BYTES)?;
+        if bytes < bytes_min || rows > MERKLE_ROWS_MAX {
+            return None;
+        }
+        let held = self.encode_with(stage, extra_row, OnDevice(gpu)).ok()?;
+        let oracle = Oracle::commit_device::<H>(cpu, held).ok()?;
+        assert!(oracle.is_on_device() && oracle.shape() == (rows, stage.domain_size));
+        Some(oracle)
     }
 }
 
@@ -164,9 +264,55 @@ impl<F: RsField> Witness<F> {
         rng: &mut Rng,
     ) -> Self {
         let has_mask = is_last && stage.is_zero_knowledge();
+        assert!(message.main.len() == stage.rows() * stage.main_len && stage.domain_size >= 1);
         let base_case_mask = has_mask.then(|| Row::sample(stage, rng));
-        let rows = message.encode(cpu, stage, base_case_mask.as_ref());
-        assert_eq!(rows.len(), stage.rows() + usize::from(has_mask));
-        Self { oracle: Oracle::commit_with_gpu::<H>(cpu, gpu, rows), message, base_case_mask }
+        let on_device =
+            gpu.and_then(|gpu| message.commit_on_device::<H>(cpu, gpu, stage, base_case_mask.as_ref()));
+        let oracle = match on_device {
+            Some(oracle) => oracle,
+            None => {
+                let rows = message.encode(cpu, stage, base_case_mask.as_ref());
+                assert_eq!(rows.len(), stage.rows() + usize::from(has_mask));
+                Oracle::commit_with_gpu::<H>(cpu, gpu, rows)
+            }
+        };
+        assert!(oracle.shape() == (stage.rows() + usize::from(has_mask), stage.domain_size));
+        Self { oracle, message, base_case_mask }
+    }
+}
+
+pub(crate) struct Committed<'a, F> {
+    pub(crate) oracle: &'a Oracle<F>,
+    pub(crate) stage: &'a Stage,
+    pub(crate) message: Option<&'a Message<F>>,
+    pub(crate) base_case_mask: Option<&'a Row<F>>,
+}
+
+impl<F: RsField> Committed<'_, F> {
+    pub(crate) fn open<H: Hasher>(
+        &self,
+        cpu: &Cpu,
+        transcript: &mut ProverTranscript<H>,
+        positions: &[usize],
+        width: usize,
+    ) -> Result<Opening<F>> {
+        assert!(self.message.is_some() || !self.oracle.is_on_device());
+        let error = match self.oracle.try_open(cpu, transcript, positions, width) {
+            Ok(opening) => return Ok(opening),
+            Err(error) => error,
+        };
+        let Some(message) = self.message else {
+            return Err(error);
+        };
+        let rows = message.encode(cpu, self.stage, self.base_case_mask);
+        let rebuilt = Oracle::commit::<H>(cpu, rows);
+        if rebuilt.root() != self.oracle.root() {
+            self.oracle.distrust();
+            return Err(Error::Device(format!(
+                "the gpu failed after it committed to a codeword that the cpu does not reproduce: {error}"
+            )));
+        }
+        assert!(rebuilt.shape() == self.oracle.shape() && !rebuilt.is_on_device());
+        Ok(rebuilt.open(cpu, transcript, positions, width))
     }
 }

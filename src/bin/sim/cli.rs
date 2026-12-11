@@ -400,10 +400,30 @@ const PARAMS_WITHOUT_POW: &str = "{\"num_variables\":8,\"stages\":[{\"folding\":
 const R1CS_PARAMS_WITHOUT_POW: &str = "{\"num_variables\":5,\"stages\":[{\"folding\":2,\"domain_size\":1024,\
      \"queries\":100}],\"security_bits\":24,\"pow_bits\":0,\"johnson_slack\":0.0002}";
 
+fn gpu_commits(report: &Json, run: &str) -> Result<(f64, String), String> {
+    let commits = report.number(&["gpu_commits"])?;
+    let tier = report.text(&["gpu_commit_tier"])?.to_string();
+    let known = ["none", "soft", "clmad"].contains(&tier.as_str());
+    ensure(commits >= 0.0 && commits.fract() == 0.0 && known && (commits == 0.0 || tier != "none"), || {
+        format!("{run} reports {commits} device commits on the multiply tier {tier:?}")
+    })?;
+    Ok((commits, tier))
+}
+
+fn gpu_commit_tier() -> Result<&'static str, String> {
+    let tier = crate::gpu_commit::variants()?.first().map_or("none", |variant| variant.tier.name());
+    assert!(!tier.is_empty());
+    Ok(tier)
+}
+
 fn gpu_start(report: &Json, run: &str, on_gpu: bool) -> Result<(), String> {
     let detect_seconds = report.number(&["gpu_detect_seconds"])?;
     let warm_seconds = report.number(&["gpu_warm_seconds"])?;
     if !on_gpu {
+        let (commits, tier) = gpu_commits(report, run)?;
+        ensure(commits == 0.0 && tier == "none", || {
+            format!("{run} without --gpu reports {commits} device commits on the multiply tier {tier:?}")
+        })?;
         return ensure(detect_seconds == 0.0 && warm_seconds == 0.0, || {
             format!(
                 "{run} without --gpu reports {detect_seconds} s to detect a gpu and {warm_seconds} s to warm it"
@@ -434,13 +454,27 @@ fn gpu_dispatches_are_of_proofs(r1cs: &[&str]) -> Result<(), String> {
         ensure(dispatches == 0.0, || {
             format!("{run} --gpu reports {dispatches} gpu dispatches for proofs that have no work for a gpu")
         })?;
+        let (commits, tier) = gpu_commits(&report, run)?;
+        ensure(commits == 0.0 && tier == gpu_commit_tier()?, || {
+            format!("{run} --gpu reports {commits} device commits of small proofs on the tier {tier:?}")
+        })?;
     }
     let seeded = ["bench", "--paper", "sublinear-16", "--seed", "0x4", "--gpu", "--repeats"];
-    let once = document(&succeeds(&[&seeded[..], &["1"]].concat())?)?.number(&["gpu_dispatches"])?;
-    let twice = document(&succeeds(&[&seeded[..], &["2"]].concat())?)?.number(&["gpu_dispatches"])?;
+    let (first, second) = (
+        document(&succeeds(&[&seeded[..], &["1"]].concat())?)?,
+        document(&succeeds(&[&seeded[..], &["2"]].concat())?)?,
+    );
+    let (once, twice) = (first.number(&["gpu_dispatches"])?, second.number(&["gpu_dispatches"])?);
     ensure(once > 0.0 && twice == 2.0 * once, || {
         format!(
             "bench --gpu reports {once} gpu dispatches for one proof and {twice} for the same proof twice"
+        )
+    })?;
+    let ((once, tier), (twice, _)) = (gpu_commits(&first, "bench")?, gpu_commits(&second, "bench")?);
+    let offered = gpu_commit_tier()? != "none";
+    ensure((once >= 1.0) == offered && twice == 2.0 * once && tier == gpu_commit_tier()?, || {
+        format!(
+            "bench --gpu reports {once} device commits for one proof and {twice} for two on the tier {tier:?}"
         )
     })
 }

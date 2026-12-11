@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SKIPPED: [&str; 3] = ["target", ".git", ".worktrees"];
+const SKIPPED: [&str; 4] = ["target", ".git", ".worktrees", ".claude"];
 const RUNNER: &str = "wasm/run.mjs";
 const SCRIPT_PACKAGES: &str = "node_modules";
 const LISTED: [&str; 15] = [

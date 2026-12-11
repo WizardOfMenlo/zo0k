@@ -27,7 +27,7 @@ cargo run --release -- bench --paper polylog-20        # a row of the paper's ta
 cargo run --release -- bench --paper polylog-20 --no-zk # non-ZK baseline comparison
 cargo run --release -- bench --paper polylog-20 --seed 0x1 # the same proof on every run and machine (not zero-knowledge)
 cargo run --release -- bench --num-variables 20 --field gf2_128
-cargo run --release -- bench --paper polylog-20 --gpu   # PoW and Merkle trees on the GPU (macOS)
+cargo run --release -- bench --paper polylog-20 --gpu   # proofs of work and commitments on the GPU
 cargo run --release -- analyze --paper polylog-20      # layout, errors, sizes
 cargo run --release -- search --num-variables 20       # find a schedule
 cargo run --release --example evaluation               # a short program on the library
@@ -95,9 +95,11 @@ is first used, which takes about 0.1 s the first time and a few milliseconds
 once the system has cached the kernel.
 
 On Linux on x86-64 with an NVIDIA GPU the same `--gpu` and `Gpu::detect()`
-offload proofs of work of at least 16 bits, through OpenCL. Merkle trees stay
-on the CPU there: a discrete GPU would have to copy the leaves over the bus,
-and the wide hash kernels of the CPU are done first.
+offload proofs of work of at least 16 bits, through OpenCL, and BLAKE3
+commitments to codewords of at least 4 MiB, through CUDA, as described below.
+A Merkle tree over rows that the CPU encoded stays on the CPU there: a
+discrete GPU would have to copy the leaves over the bus, and the wide hash
+kernels of the CPU are done first.
 zo0k loads the OpenCL library of the NVIDIA driver (`libnvidia-opencl.so.1`)
 at run time, when a GPU is first asked for, and needs no OpenCL loader and no
 CUDA toolkit. The OpenCL context, queue, buffer and kernels are created once
@@ -113,9 +115,82 @@ smallest one, which the equal proof bytes need, rests on those known answers
 and on the simulator's run on a machine with the GPU. On other systems
 `Gpu::detect` returns `None`.
 
-In `bench` on such a machine the commit of a small instance can read slower
-with `--gpu` (about 58 ms against 42 ms for `polylog-20` on 13 threads of an
-EPYC 7452) although it runs the same code on the CPU: grinding on the CPU
+On the same machines the prover also encodes and commits on the GPU. A stage
+with a BLAKE3 Merkle tree and a codeword of at least 4 MiB uploads its
+message rows. The device converts and Reed–Solomon encodes them, keeps the
+codeword, hashes the Merkle leaves and the lower levels of the tree and
+returns the block roots, and the CPU builds the levels above. When the
+queries are known, the prover reads the opened blocks back, hashes them on
+the CPU, requires the block roots of its commitment and only then writes the
+columns into the proof. Commitments and proofs stay byte for byte those of
+the CPU prover. The path goes through the CUDA driver library
+(`libcuda.so.1`, loaded at the first device commit, with no CUDA toolkit),
+and a GPU has to reproduce the CPU on a few small inputs before its first
+encode. Commitments with Keccak-256 stay on the CPU. The library offers the
+same steps on their own: `Gpu::encode_rows`, `DeviceRows::block_roots` and
+`DeviceRows::read_blocks`.
+
+A device that fails does not fail the proof. An error before the root is
+known gives the commitment of the CPU. After that the codeword exists on the
+device only, so the prover keeps the message of such a stage until the stage
+is opened. If the device has failed by then, the prover encodes and commits the
+message on the CPU, requires the root that it has already sent, and opens
+the rows on the host. The first message of an evaluation proof is kept as it
+is. A later stage, and the first stage of an R1CS proof, folds its message in
+place and takes a copy first: about 3 ms for 32 MiB, and 21 ms for the
+512 MiB of an R1CS witness of 2^24 elements of GF(2^256), under 1% of the
+time of that proof. A commitment on the CPU keeps nothing and copies nothing.
+One failure is an error: when the CPU gets another root, the device had
+committed to a codeword that the CPU does not reproduce, that root is
+already in the transcript, and `Protocol::prove` returns `Error::Device` and
+uses the GPU no more.
+
+The prover verifies its own proof when a stage of it was committed on the
+device, in `Protocol::prove` and in `r1cs::prove`, before it returns the
+proof. The check of the opened blocks compares the device with itself, so it
+does not see a device that commits to a wrong codeword and never fails. The
+verifier does, for every column that is opened: the wrong column is fixed
+before the fold weights are drawn, so it fails the verifier's check except
+with negligible probability. That proof is not returned: the call gives
+`Error::Device` and the GPU is used no more. A proof that is returned
+therefore discloses only columns that the honest prover would disclose. What
+remains is wrong data at positions that no query opens. The root is then not
+the one of the CPU and the proof is not byte for byte that of the CPU. It
+verifies and holds no wrong column, but the hashes on its Merkle paths are
+hashes of what the device held at those positions. Only the self-test of the
+device and the simulator's run on a machine with the GPU stand against that.
+The verification costs its own time: on the machine of the GPU table below
+0.9 ms for `polylog-20` and `polylog-24`, inside the spread of their
+proving times, and 1.6 ms for `sublinear-20`, which proves in 12.6 ms
+instead of 11.1 ms. On the R1CS path the verifier also evaluates the
+matrices, and that run has not been timed. A proof with every stage on the
+CPU is not verified by the prover and costs what it did.
+
+A device without free memory is not a failed device. The stage is committed
+on the CPU, the GPU stays in use and the next stage asks again, also when the
+memory runs out during the first commit of the process. When the CUDA side
+cannot start, the warning of `--gpu` names the cause: the driver library
+that does not load, `cuInit` that fails, or no device or two devices with the
+name of the OpenCL device. As with OpenCL, a driver that does not return hangs
+every prover of the process: the device commit waits without a deadline, and
+one lock serves the process. zo0k frees device memory without clearing it, so
+a message and its codeword stay in the memory of the GPU until it is used
+again. On a device that is nearly full, whether a stage commits on the device
+can depend on when the codeword of the stage before is freed; the bytes of
+the proof do not.
+
+The device multiplies in the field in one of two ways. One uses the
+carry-less multiply instruction of PTX (`clmad`), which the driver builds
+from CUDA 13.3 on. The other uses integer instructions only and loads on
+every driver. A `Gpu` takes the first when its driver builds it. The reports
+of `bench` and `r1cs-bench` carry `gpu_commits`, the commitments of the
+timed proofs that ran on the device, and `gpu_commit_tier`: `clmad`, `soft`,
+or `none` when the device commits to nothing.
+
+In `bench` on such a machine a commit that stays on the CPU (a codeword
+below 4 MiB, or Keccak-256) can read slower with `--gpu` (about 94 ms
+against 61 ms for `polylog-20` with Keccak-256 on 13 threads of an EPYC
+7452) although it runs the same code on the CPU: grinding on the CPU
 leaves the cores at full clock for the commit of the next repeat, and with the
 proofs of work on the GPU a governor that follows the load (`schedutil`) keeps
 them near 2 GHz instead of 3 GHz.
@@ -360,19 +435,54 @@ through a copy of today's `bench`, which takes `--seed`. That build is not in
 the repository: the gains are not gated and not reproducible from the
 repository alone.
 
-With `--gpu` the NVIDIA GeForce RTX 4090 of the EPYC 7452 machine takes the
-proofs of work. Median commit and proving times on 13 threads, with identical
-commitments and proofs, and the seed 0xa for `polylog-20` with both hashes:
+With `--gpu` an NVIDIA GeForce RTX 4090 takes the proofs of work and, with
+BLAKE3, the commitments. Commit and proving times with BLAKE3 on 7 threads of
+an AMD EPYC 7402 (Zen 2, `x86_64-avx2-pclmul`) with that GPU, each the median
+of five proofs in one process, with identical commitments and proofs. The
+seeds are those above, and 0x4 for `bench --num-variables N --field gf2_128`.
+The middle column is the library before it committed on the device, when the
+GPU took the proofs of work only. Commit / prove:
+
+| Row | CPU | `--gpu`, proofs of work only | `--gpu` |
+|---|---|---|---|
+| `polylog-24` | 0.888 s / 0.493 s | 0.890 s / 0.361 s | 0.118 s / 0.210 s |
+| `polylog-20` | 0.050 s / 0.168 s | 0.052 s / 0.041 s | 0.0082 s / 0.046 s |
+| `sublinear-20` | 0.053 s / 0.044 s | 0.066 s / 0.019 s | 0.013 s / 0.013 s |
+| `2^24` entries of `GF(2^128)` | 0.910 s / 0.322 s | 0.909 s / 0.133 s | 0.089 s / 0.118 s |
+| `2^20` entries of `GF(2^128)` | 0.049 s / 0.045 s | 0.049 s / 0.012 s | 0.0068 s / 0.017 s |
+
+The last column is with the multiply in integer instructions: the driver of
+that machine (595.112) does not build `clmad`. With the PTX compiler library
+of driver 620.73 in the place of the installed one the same GPU builds it,
+and `polylog-24` commits in 0.099 s and proves in 0.208 s, and `2^24`
+entries of `GF(2^128)` in 0.072 s and 0.118 s. The three small rows commit
+0.5 to 0.7 ms faster and prove as before.
+
+`polylog-20` and `2^20` entries of `GF(2^128)` prove 5 ms slower in the
+last column than in the middle one. The reason is the one given in the quick
+start: the commit no longer keeps the cores busy, and they have clocked down
+when the proof starts. In a build that keeps every thread busy for 45 ms
+between the commit and the proof, the two rows prove in 0.030 s and 0.012 s.
+
+A process pays for the device once, outside these times
+(`gpu_detect_seconds`, `gpu_warm_seconds`). With the kernels in the cache of
+the driver, opening the GPU takes about 0.18 s and making the kernels ready
+0.15 s. Of these, 0.14 s are for the device commit: the CUDA library, its
+context, the kernels and the self-test. With that cache off
+(`CUDA_CACHE_DISABLE=1`, as in the table) the two steps take 0.95 s and 0.6
+to 0.8 s, and the second took 0.14 s before the device commit.
+
+With Keccak-256 the commitment stays on the CPU and the GPU takes the proofs
+of work. Median commit and proving times on 13 threads of an EPYC 7452 with
+an RTX 4090, with identical commitments and proofs, and the seed 0xa for
+`polylog-20`:
 
 | Row | Hash | CPU (Commit / Prove) | With the GPU (Commit / Prove) |
 |---|---|---|---|
-| `polylog-20` | BLAKE3 | 0.040 s / 0.111 s | 0.054 s / 0.041 s |
-| `polylog-24` | BLAKE3 | 0.808 s / 0.343 s | 0.806 s / 0.246 s |
 | `polylog-20` | Keccak-256 | 0.061 s / 1.583 s | 0.094 s / 0.077 s |
 | `polylog-24` | Keccak-256 | 1.091 s / 1.316 s | 1.093 s / 0.356 s |
-| `2^24` entries of `GF(2^128)`, seed 0x4 | BLAKE3 | 0.698 s / 0.213 s | 0.687 s / 0.100 s |
 
-The commit of the small rows reads slower with `--gpu` for the reason given
+The commit of the small row reads slower with `--gpu` for the reason given
 in the quick start: the cores clock down when the grinding leaves the CPU.
 
 ### `GF(2^128)`
@@ -655,7 +765,7 @@ no WASI 0.2.
 | Fields: the `Field` trait, `GF(2^128)`, `GF(2^256)` | `field` |
 | Hash functions: the `Hasher` trait, BLAKE3, Keccak-256 | `hash`, `blake3`, `keccak` |
 | Instruction-set tiers, cache profiles, the CPU of a protocol | `arch`, `backend` |
-| Proof-of-work and Merkle kernels on the GPU (Metal, OpenCL on NVIDIA) | `gpu` |
+| Proof-of-work and Merkle kernels on the GPU (Metal, OpenCL on NVIDIA), encode and commit on an NVIDIA GPU (CUDA) | `gpu` |
 | Threads, JSON, operating-system entropy, huge pages | `parallel`, `json`, `entropy`, `pages` |
 
 `lib.rs` composes the stages into `Protocol::commit`, `prove` and `verify`.

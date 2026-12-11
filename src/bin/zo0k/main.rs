@@ -210,8 +210,39 @@ impl GpuStart {
         Ok(Self { device: Some(device), detect_seconds, warm_seconds, warm_dispatches })
     }
 
+    fn warm_commit<F: zo0k::Field, H: Hasher>(&mut self, cpu: &Cpu) {
+        let Some(device) = &self.device else {
+            assert!(self.warm_dispatches == 0);
+            return;
+        };
+        assert!(device.commits() == 0);
+        if device.commit_bytes_min::<H, F>(cpu.isa(), zo0k::parallel::threads()).is_none() {
+            return;
+        }
+        let start = Instant::now();
+        if let Err(error) = device.warm_commit::<F>() {
+            eprintln!("warning: the gpu commits to no codeword over {}: {error}", F::NAME);
+        }
+        self.warm_seconds += start.elapsed().as_secs_f64();
+        self.warm_dispatches = device.dispatches();
+        assert!(self.warm_seconds.is_finite() && self.warm_seconds >= 0.0);
+    }
+
     fn name(&self) -> &str {
         self.device.as_ref().map_or("none", Gpu::name)
+    }
+
+    fn commits(&self) -> u64 {
+        let commits = self.device.as_ref().map_or(0, Gpu::commits);
+        assert!(commits == 0 || self.device.is_some());
+        assert!(commits <= self.proof_dispatches());
+        commits
+    }
+
+    fn commit_tier<F: zo0k::Field>(&self) -> &'static str {
+        let tier = self.device.as_ref().and_then(Gpu::commit_tier::<F>);
+        assert!(tier.is_none() || self.device.is_some());
+        tier.map_or("none", zo0k::gpu::cuda::Tier::name)
     }
 
     fn proof_dispatches(&self) -> u64 {

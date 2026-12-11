@@ -7,8 +7,8 @@ use crate::parallel;
 use crate::parameters::MAX_NUM_VARIABLES;
 use crate::transcript::{Challenges, ProverTranscript, VerifierTranscript};
 use crate::{
-    Blake3, Commitment, Cpu, Digest, Error, Field, Hasher, Keccak256, Proof, Protocol, Result, Rng, RsField,
-    Variant,
+    Blake3, Commitment, Cpu, Digest, Error, Field, Finished, Hasher, Keccak256, Proof, Protocol, Result, Rng,
+    RsField, Variant,
 };
 
 const DEGREE: usize = 6;
@@ -1136,6 +1136,19 @@ pub fn prove<F: RsField, H: Hasher>(
     witness: &[F],
     rng: &mut Rng,
 ) -> Result<Proof> {
+    assert!(instance.rounds >= 1);
+    let finished = prove_unreleased(instance, protocol, witness, rng)?;
+    let proof = finished.release(|proof| verify(instance, protocol, proof))?;
+    assert!(!proof.0.is_empty());
+    Ok(proof)
+}
+
+fn prove_unreleased<F: RsField, H: Hasher>(
+    instance: &R1cs<F>,
+    protocol: &Protocol<F, H>,
+    witness: &[F],
+    rng: &mut Rng,
+) -> Result<Finished> {
     let statement = statement(instance, protocol)?;
     let products = instance.products(witness)?;
     let variant = protocol.variant();

@@ -26,14 +26,14 @@ const MATRIX_COUNT: usize = 3;
 const PROTOCOL_LABEL: &[u8] = b"zo0k/r1cs/degree-6/v2";
 const BASELINE_PROTOCOL_LABEL: &[u8] = b"zo0k/r1cs/baseline/degree-4/v1";
 
-struct SampledR1cs<F> {
+pub struct SampledR1cs<F> {
     rows: usize,
     public: Vec<F>,
-    witness: Vec<F>,
+    pub witness: Vec<F>,
     a: Vec<SparseEntry<F>>,
     b: Vec<SparseEntry<F>>,
     c: Vec<SparseEntry<F>>,
-    instance: R1cs<F>,
+    pub instance: R1cs<F>,
     equivalent: R1cs<F>,
 }
 
@@ -103,7 +103,7 @@ fn scramble_entries<F: Field>(
     out
 }
 
-fn sample_r1cs<F: Field>(prng: &mut Prng) -> Result<SampledR1cs<F>, String> {
+pub fn sample_r1cs<F: Field>(prng: &mut Prng) -> Result<SampledR1cs<F>, String> {
     let rows = match prng.below(10) {
         0 => 0,
         1 => 1,
@@ -155,7 +155,7 @@ fn sample_r1cs<F: Field>(prng: &mut Prng) -> Result<SampledR1cs<F>, String> {
     Ok(SampledR1cs { rows, public, witness, a, b, c, instance, equivalent })
 }
 
-fn generate_r1cs_parameters<F: RsField>(
+pub fn generate_r1cs_parameters<F: RsField>(
     prng: &mut Prng,
     num_variables: usize,
     variant: Variant,

@@ -8,9 +8,46 @@ use crate::parallel;
 use crate::parameters::{Parameters, Stage};
 use crate::reed_solomon::RsField;
 use crate::transcript::{Challenges, ProverTranscript, VerifierTranscript};
-use crate::witness::Row;
+use crate::witness::{Committed, Row};
 
 const PARALLEL_VERIFY_OPS: usize = 1 << 12;
+
+fn send_masked_row<F: RsField, H: Hasher>(
+    cpu: &Cpu,
+    transcript: &mut ProverTranscript<H>,
+    parameters: &Parameters,
+    stage: &Stage,
+    mask_eval: F,
+    row: &Row<F>,
+    mask: &Row<F>,
+) -> Vec<usize> {
+    assert!(stage.is_zero_knowledge());
+    assert_eq!(row.main.len(), stage.main_len);
+    assert_eq!(mask.main.len(), stage.main_len);
+    transcript.send_field(mask_eval);
+    transcript.prove_work(cpu, parameters.base_case_pow_bits);
+    let combination = transcript.challenge_field();
+    transcript.send_fields(&mask.add_scaled(cpu, row, combination).to_fields());
+
+    transcript.prove_work(cpu, parameters.pow_bits);
+    transcript.challenge_positions(stage.domain_size, stage.queries)
+}
+
+fn send_baseline_row<F: RsField, H: Hasher>(
+    cpu: &Cpu,
+    transcript: &mut ProverTranscript<H>,
+    parameters: &Parameters,
+    stage: &Stage,
+    row: &Row<F>,
+) -> Vec<usize> {
+    assert!(!stage.is_zero_knowledge());
+    assert_eq!(row.main.len(), stage.main_len);
+    assert!(row.aux.is_empty() && row.mask.is_none() && row.seed.is_empty());
+    transcript.send_fields(&row.to_fields());
+
+    transcript.prove_work(cpu, parameters.pow_bits);
+    transcript.challenge_positions(stage.domain_size, stage.queries)
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_with_mask_eval<F: RsField, H: Hasher>(
@@ -21,19 +58,13 @@ pub(crate) fn prove_with_mask_eval<F: RsField, H: Hasher>(
     mask_eval: F,
     row: &Row<F>,
     mask: &Row<F>,
-    oracle: &Oracle<F>,
-) {
-    assert!(stage.is_zero_knowledge());
-    assert_eq!(row.main.len(), stage.main_len);
-    assert_eq!(mask.main.len(), stage.main_len);
-    transcript.send_field(mask_eval);
-    transcript.prove_work(cpu, parameters.base_case_pow_bits);
-    let combination = transcript.challenge_field();
-    transcript.send_fields(&mask.add_scaled(cpu, row, combination).to_fields());
-
-    transcript.prove_work(cpu, parameters.pow_bits);
-    let positions = transcript.challenge_positions(stage.domain_size, stage.queries);
-    oracle.open(cpu, transcript, &positions, stage.rows());
+    committed: &Committed<'_, F>,
+) -> Result<()> {
+    assert!(committed.base_case_mask.is_some() && committed.oracle.shape().1 == stage.domain_size);
+    let positions = send_masked_row(cpu, transcript, parameters, stage, mask_eval, row, mask);
+    let opening = committed.open(cpu, transcript, &positions, stage.rows())?;
+    assert!(opening.entries().0.len() <= positions.len());
+    Ok(())
 }
 
 pub(crate) fn prove_baseline<F: RsField, H: Hasher>(
@@ -42,16 +73,13 @@ pub(crate) fn prove_baseline<F: RsField, H: Hasher>(
     parameters: &Parameters,
     stage: &Stage,
     row: &Row<F>,
-    oracle: &Oracle<F>,
-) {
-    assert!(!stage.is_zero_knowledge());
-    assert_eq!(row.main.len(), stage.main_len);
-    assert!(row.aux.is_empty() && row.mask.is_none() && row.seed.is_empty());
-    transcript.send_fields(&row.to_fields());
-
-    transcript.prove_work(cpu, parameters.pow_bits);
-    let positions = transcript.challenge_positions(stage.domain_size, stage.queries);
-    oracle.open(cpu, transcript, &positions, stage.rows());
+    committed: &Committed<'_, F>,
+) -> Result<()> {
+    assert!(committed.base_case_mask.is_none() && committed.oracle.shape().1 == stage.domain_size);
+    let positions = send_baseline_row(cpu, transcript, parameters, stage, row);
+    let opening = committed.open(cpu, transcript, &positions, stage.rows())?;
+    assert!(opening.entries().0.len() <= positions.len());
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -66,13 +94,15 @@ pub fn prove<F: RsField, H: Hasher>(
     oracle: &Oracle<F>,
 ) {
     assert_eq!(mask.is_some(), stage.is_zero_knowledge());
-    match mask {
+    let positions = match mask {
         Some(mask) => {
             let mask_eval = claim.evaluate(cpu, mask);
-            prove_with_mask_eval(cpu, transcript, parameters, stage, mask_eval, row, mask, oracle)
+            send_masked_row(cpu, transcript, parameters, stage, mask_eval, row, mask)
         }
-        None => prove_baseline(cpu, transcript, parameters, stage, row, oracle),
-    }
+        None => send_baseline_row(cpu, transcript, parameters, stage, row),
+    };
+    assert_eq!(positions.len(), stage.queries);
+    oracle.open(cpu, transcript, &positions, stage.rows());
 }
 
 pub fn verify<F: RsField, H: Hasher>(

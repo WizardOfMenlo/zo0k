@@ -2,7 +2,7 @@ use crate::arch::{Isa, kernels};
 use crate::backend::Cpu;
 use crate::error::{Error, Result};
 use crate::field::Field;
-use crate::gpu::Gpu;
+use crate::gpu::{DeviceRows, Gpu};
 use crate::hash::{Digest, Domain, Hasher};
 use crate::merkle::{self, MerkleTree};
 use crate::parallel;
@@ -13,9 +13,41 @@ const LEAF_BATCH_MAX: usize = Isa::HASH_LANES_MAX;
 const PARALLEL_LEAF_MIN: usize = 8;
 const POINTER_BITS_MIN: u32 = 16;
 
+const DEVICE_LIES: &str = "the gpu reads back blocks that its commitment does not hold";
+
+enum Rows<F> {
+    Host(Vec<Vec<F>>),
+    Device(DeviceRows),
+}
+
 pub struct Oracle<F> {
-    rows: Vec<Vec<F>>,
+    rows: Rows<F>,
     tree: MerkleTree,
+}
+
+fn gathered_leaves<H: Hasher, F: Field>(
+    isa: Isa,
+    start: usize,
+    width: usize,
+    gathered: &[F],
+    scratch: &mut Vec<u8>,
+) -> Vec<Digest> {
+    assert!(width >= 1 && !gathered.is_empty() && gathered.len().is_multiple_of(width));
+    let count = gathered.len() / width;
+    let leaf_len_bytes = 8 + width * F::BYTES;
+    scratch.resize(count * leaf_len_bytes, 0);
+    for (lane, (column, leaf)) in
+        gathered.chunks_exact(width).zip(scratch.chunks_exact_mut(leaf_len_bytes)).enumerate()
+    {
+        leaf[..8].copy_from_slice(&((start + lane) as u64).to_le_bytes());
+        for (element, bytes) in column.iter().zip(leaf[8..].chunks_exact_mut(F::BYTES)) {
+            element.write_bytes(bytes);
+        }
+    }
+    let mut leaves = vec![[0u8; 32]; count];
+    kernels::hash_equal_len_batch::<H>(isa, Domain::MerkleLeaf, scratch, leaf_len_bytes, &mut leaves);
+    assert_eq!(leaves.len(), count);
+    leaves
 }
 
 impl<F: Field> Oracle<F> {
@@ -28,11 +60,42 @@ impl<F: Field> Oracle<F> {
         let len = rows[0].len();
         assert!(rows.iter().all(|row| row.len() == len));
         let tree = MerkleTree::from_rows_with_gpu::<H, F>(cpu, gpu, &rows);
-        Self { tree, rows }
+        Self { tree, rows: Rows::Host(rows) }
+    }
+
+    pub(crate) fn commit_device<H: Hasher>(cpu: &Cpu, held: DeviceRows) -> Result<Self> {
+        held.holds::<F>()?;
+        let (width, len) = held.shape();
+        let skip_levels = merkle::skip_levels_of(len, 8 + width * F::BYTES);
+        let roots = held.block_roots::<H>(skip_levels)?;
+        let tree = MerkleTree::from_block_roots::<H>(cpu, roots, len, skip_levels);
+        held.committed();
+        assert!(tree.skip_levels() == skip_levels && held.shape() == (width, len));
+        Ok(Self { tree, rows: Rows::Device(held) })
+    }
+
+    pub fn is_on_device(&self) -> bool {
+        matches!(self.rows, Rows::Device(_))
+    }
+
+    pub(crate) fn device(&self) -> Option<&Gpu> {
+        match &self.rows {
+            Rows::Host(_) => None,
+            Rows::Device(held) => Some(held.gpu()),
+        }
+    }
+
+    pub(crate) fn distrust(&self) {
+        if let Rows::Device(held) = &self.rows {
+            held.distrust();
+        }
     }
 
     pub fn shape(&self) -> (usize, usize) {
-        (self.rows.len(), self.rows[0].len())
+        match &self.rows {
+            Rows::Host(rows) => (rows.len(), rows[0].len()),
+            Rows::Device(held) => held.shape(),
+        }
     }
 
     pub fn root(&self) -> Digest {
@@ -46,18 +109,103 @@ impl<F: Field> Oracle<F> {
         positions: &[usize],
         width: usize,
     ) -> Opening<F> {
+        let Rows::Host(rows) = &self.rows else {
+            panic!("device rows open through try_open, next to the message that rebuilds them");
+        };
+        assert!(width <= rows.len() && positions.iter().all(|&position| position < rows[0].len()));
+        let opening = self.open_host(rows, cpu, transcript, positions, width);
+        assert!(opening.positions.len() <= positions.len());
+        opening
+    }
+
+    pub(crate) fn try_open<H: Hasher>(
+        &self,
+        cpu: &Cpu,
+        transcript: &mut ProverTranscript<H>,
+        positions: &[usize],
+        width: usize,
+    ) -> Result<Opening<F>> {
+        let (rows, len) = self.shape();
+        assert!(width <= rows && positions.iter().all(|&position| position < len));
+        let opening = match &self.rows {
+            Rows::Host(rows) => self.open_host(rows, cpu, transcript, positions, width),
+            Rows::Device(held) => self.open_device(held, cpu, transcript, positions, width)?,
+        };
+        assert!(opening.positions.len() == opening.columns.len());
+        Ok(opening)
+    }
+
+    fn open_host<H: Hasher>(
+        &self,
+        rows: &[Vec<F>],
+        cpu: &Cpu,
+        transcript: &mut ProverTranscript<H>,
+        positions: &[usize],
+        width: usize,
+    ) -> Opening<F> {
         let positions = distinct(positions);
+        assert!(width <= rows.len() && positions.last().is_none_or(|&last| last < rows[0].len()));
         let columns: Vec<Vec<F>> = positions
             .iter()
-            .map(|&position| self.rows[..width].iter().map(|row| row[position]).collect())
+            .map(|&position| rows[..width].iter().map(|row| row[position]).collect())
             .collect();
         for column in &columns {
             transcript.send_fields(column);
         }
-        for digest in self.tree.open_with_rows::<H, F>(cpu, &self.rows, &positions) {
+        for digest in self.tree.open_with_rows::<H, F>(cpu, rows, &positions) {
             transcript.send_digest(&digest);
         }
+        assert!(columns.len() == positions.len() && columns.iter().all(|column| column.len() == width));
         Opening { positions, columns }
+    }
+
+    fn open_device<H: Hasher>(
+        &self,
+        held: &DeviceRows,
+        cpu: &Cpu,
+        transcript: &mut ProverTranscript<H>,
+        positions: &[usize],
+        width: usize,
+    ) -> Result<Opening<F>> {
+        let positions = distinct(positions);
+        let (rows, len) = held.shape();
+        let skip_levels = self.tree.skip_levels();
+        assert!(width <= rows && positions.last().is_none_or(|&last| last < len));
+        let mut blocks: Vec<usize> = positions.iter().map(|&position| position >> skip_levels).collect();
+        blocks.dedup();
+        let gathered = held.read_blocks::<F>(&blocks, skip_levels)?;
+        assert_eq!(gathered.len(), blocks.len());
+        let isa = cpu.isa();
+        let leaves_of = |slot: usize, scratch: &mut Vec<u8>| {
+            gathered_leaves::<H, F>(isa, blocks[slot] << skip_levels, rows, &gathered[slot], scratch)
+        };
+        let work = blocks.len().saturating_mul(1usize << skip_levels).saturating_mul(rows);
+        let block_leaves: Vec<Vec<Digest>> = if work >= PARALLEL_THRESHOLD {
+            parallel::map_range(blocks.len(), 1, |slot| leaves_of(slot, &mut Vec::new()))
+        } else {
+            let mut scratch = Vec::new();
+            (0..blocks.len()).map(|slot| leaves_of(slot, &mut scratch)).collect()
+        };
+        let Some(digests) = self.tree.open_with_leaves::<H>(cpu, &positions, &block_leaves) else {
+            held.distrust();
+            return Err(Error::Device(DEVICE_LIES.into()));
+        };
+        let columns: Vec<Vec<F>> = positions
+            .iter()
+            .map(|&position| {
+                let block = position >> skip_levels;
+                let slot = blocks.binary_search(&block).expect("the block of an opened position was read");
+                let at = (position - (block << skip_levels)) * rows;
+                gathered[slot][at..at + width].to_vec()
+            })
+            .collect();
+        for column in &columns {
+            transcript.send_fields(column);
+        }
+        for digest in digests {
+            transcript.send_digest(&digest);
+        }
+        Ok(Opening { positions, columns })
     }
 }
 
@@ -176,6 +324,7 @@ impl<F: Field> Opening<F> {
         let isa = cpu.isa();
         let positions = distinct(positions);
         let columns = positions.iter().map(|_| transcript.read_fields(width)).collect::<Result<Vec<_>>>()?;
+        assert!(columns.len() == positions.len() && columns.iter().all(|column| column.len() == width));
         let rests: Vec<Vec<F>> = if positions.len() * width < PARALLEL_THRESHOLD {
             positions.iter().zip(&columns).map(|(&position, column)| complete(position, column)).collect()
         } else {
@@ -200,6 +349,7 @@ impl<F: Field> Opening<F> {
             }
             flat
         };
+        assert!(leaves.len() == positions.len() && rests.len() == positions.len());
         let computed = merkle::root_from_opening::<H>(cpu, len, &leaves, || transcript.read_digest())?;
         if computed != *root {
             return Err(Error::InvalidProof("an opening does not match its commitment"));

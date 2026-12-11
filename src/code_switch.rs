@@ -13,7 +13,7 @@ use crate::parameters::{MASK_LEN, Stage};
 use crate::reed_solomon::RsField;
 use crate::rng::Rng;
 use crate::transcript::{Challenges, ProverTranscript, VerifierTranscript};
-use crate::witness::{Message, Row, Witness};
+use crate::witness::{Committed, Message, Row, Witness};
 
 pub struct CodeSwitch<'a> {
     pub cpu: &'a Cpu,
@@ -87,9 +87,23 @@ impl CodeSwitch<'_> {
         gpu: Option<&Gpu>,
         transcript: &mut ProverTranscript<H>,
         row: Row<F>,
-        oracle: &Oracle<F>,
+        committed: &Committed<'_, F>,
         rng: &mut Rng,
-    ) -> (OpenedSwitch<F>, Witness<F>) {
+    ) -> Result<(OpenedSwitch<F>, Witness<F>)> {
+        assert!(committed.base_case_mask.is_none());
+        assert_eq!(committed.oracle.shape(), (self.source.rows(), self.source.domain_size));
+        let (challenges, ood_answer, witness) = self.commit_next(gpu, transcript, row, rng);
+        let opening = committed.open(self.cpu, transcript, &challenges.positions, self.source.rows())?;
+        Ok((OpenedSwitch { challenges, ood_answer, opening }, witness))
+    }
+
+    fn commit_next<F: RsField, H: Hasher>(
+        &self,
+        gpu: Option<&Gpu>,
+        transcript: &mut ProverTranscript<H>,
+        row: Row<F>,
+        rng: &mut Rng,
+    ) -> (SwitchChallenges<F>, F, Witness<F>) {
         let cpu = self.cpu;
         let zero_knowledge = self.source.is_zero_knowledge();
         assert_eq!(zero_knowledge, self.next.is_zero_knowledge());
@@ -134,10 +148,7 @@ impl CodeSwitch<'_> {
         transcript.prove_work(cpu, self.query_pow_bits);
         let positions = transcript.challenge_positions(self.source.domain_size, self.source.queries);
         let batching = transcript.challenge_field();
-        let opening = oracle.open(cpu, transcript, &positions, self.source.rows());
-
-        let challenges = SwitchChallenges { ood_point, pad_coefficients, positions, batching };
-        (OpenedSwitch { challenges, ood_answer, opening }, witness)
+        (SwitchChallenges { ood_point, pad_coefficients, positions, batching }, ood_answer, witness)
     }
 
     pub fn prove<F: RsField, H: Hasher>(
@@ -149,9 +160,9 @@ impl CodeSwitch<'_> {
         fold_challenges: &[F],
         rng: &mut Rng,
     ) -> (ProverClaim<F>, Witness<F>) {
-        let (opened, witness) = self.commit_and_open(None, transcript, row, oracle, rng);
-        let next =
-            self.next_claim(claim, &opened.challenges, opened.ood_answer, &opened.opening, fold_challenges);
+        let (challenges, ood_answer, witness) = self.commit_next(None, transcript, row, rng);
+        let opening = oracle.open(self.cpu, transcript, &challenges.positions, self.source.rows());
+        let next = self.next_claim(claim, &challenges, ood_answer, &opening, fold_challenges);
         (next, witness)
     }
 

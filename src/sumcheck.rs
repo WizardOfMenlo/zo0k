@@ -273,8 +273,8 @@ pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
     message: Message<F>,
     folding: usize,
     pow_bits: u32,
-) -> (EqFoldedClaim<F>, Row<F>, Vec<F>, Vec<F>) {
-    let Message { main, aux, mask, seeds } = message;
+) -> (EqFoldedClaim<F>, Row<F>, Vec<F>, Message<F>) {
+    let Message { main, aux, mask, seeds } = &message;
     assert!(folding >= 1 && aux.is_empty());
     assert_eq!(eq_prefix.len(), 1usize << folding);
     assert_eq!(row_dots.len(), eq_prefix.len());
@@ -302,7 +302,7 @@ pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
 
     assert_eq!(eq_prefix.len(), 1);
     let weights = cpu.eq_table(&challenges);
-    let folded_main = fold_rows_parallel(cpu, &main, &weights);
+    let folded_main = fold_rows_parallel(cpu, main, &weights);
     let folded_claim = EqFoldedClaim {
         eq: eq_suffix,
         scale: eq_prefix[0] * batching,
@@ -313,9 +313,9 @@ pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
         main: folded_main,
         aux: Vec::new(),
         mask: mask.as_ref().map(|mask| mask.fold(&challenges)),
-        seed: cpu.fold_rows(&seeds, &weights),
+        seed: cpu.fold_rows(seeds, &weights),
     };
-    (folded_claim, folded_row, challenges, main)
+    (folded_claim, folded_row, challenges, message)
 }
 
 #[allow(clippy::too_many_arguments)]

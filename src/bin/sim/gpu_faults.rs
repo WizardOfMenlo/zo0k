@@ -1,6 +1,7 @@
 use crate::fields::uniforms;
 use crate::fixed_protocol::parameters;
 use crate::gpu::{merkle_bytes_min, pow_bits_min, work};
+use crate::gpu_commit::commit_bytes_min;
 use crate::prng::Prng;
 use crate::protocol::{prove, verify};
 use crate::report::{ensure, guarded, run_self};
@@ -101,6 +102,15 @@ fn retired_gpu_refuses(gpu: &Gpu, tag: &str) -> Result<(), String> {
     let bytes = [merkle_bytes_min::<Blake3>(gpu), merkle_bytes_min::<Keccak256>(gpu)];
     ensure(bits == [None; 2] && bytes == [None; 2], || {
         format!("{tag}: a retired gpu has minimums {bits:?} and {bytes:?}")
+    })?;
+    let commit = [commit_bytes_min::<Gf2_128>(gpu), commit_bytes_min::<Gf2_256>(gpu)];
+    let encoded = gpu.encode_rows(&[[&rows[0][..]]], 128).map(|held| held.shape());
+    let warmed = gpu.warm_commit::<Gf2_256>();
+    let refused = matches!(encoded, Err(Error::Device(_))) && matches!(warmed, Err(Error::Device(_)));
+    ensure(commit == [None; 2] && refused, || {
+        format!(
+            "{tag}: a retired gpu has device commit minimums {commit:?}, encodes {encoded:?} and warms {warmed:?}"
+        )
     })?;
     let dispatches = gpu.dispatches() - before;
     ensure(dispatches == 0, || format!("{tag}: {dispatches} dispatches on a retired gpu"))
@@ -278,6 +288,7 @@ fn lost_device_is_final(other: &Gpu, bits: u32, tag: &str) -> Result<(), String>
 
 fn lost_device_stage() -> Result<String, String> {
     let tag = "a lost device";
+    crate::gpu_commit::lost_device_stage()?;
     let (Some(gpu), Some(other)) = (warmed(tag)?, warmed(tag)?) else {
         return Err("this process detects no gpu".into());
     };
