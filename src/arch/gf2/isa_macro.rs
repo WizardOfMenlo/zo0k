@@ -117,20 +117,7 @@ macro_rules! define_gf2_isa_kernels {
 
         #[inline(never)]
         $($(#[$attr])+)?
-        unsafe fn copy_radix8_strided_8_zero_128_impl(
-            src: &[Gf2_128],
-            src_stride: usize,
-            dst: &mut [MaybeUninit<Gf2_128>],
-            dst_stride: usize,
-            len: usize,
-            tw: &[(u128, u128); 5],
-        ) {
-            unsafe { k128::copy_radix8_strided_8_zero_body::<$lane>(src, src_stride, dst, dst_stride, len, tw) };
-        }
-
-        #[inline(never)]
-        $($(#[$attr])+)?
-        unsafe fn copy_radix8_strided_8_nonzero_128_impl(
+        unsafe fn copy_radix8_strided_8_128_impl<const ZERO_PREFIX: bool>(
             src: &[Gf2_128],
             src_stride: usize,
             dst: &mut [MaybeUninit<Gf2_128>],
@@ -139,52 +126,32 @@ macro_rules! define_gf2_isa_kernels {
             tw: &[(u128, u128); 5],
         ) {
             unsafe {
-                k128::copy_radix8_strided_8_nonzero_body::<$lane>(src, src_stride, dst, dst_stride, len, tw)
+                k128::copy_radix8_strided_8_body::<$lane, ZERO_PREFIX>(
+                    src, src_stride, dst, dst_stride, len, tw,
+                )
             };
         }
 
         #[inline(never)]
         $($(#[$attr])+)?
-        unsafe fn copy_radix8_from_strided_zero_128_impl(
+        unsafe fn copy_radix8_from_strided_128_impl<const ZERO_PREFIX: bool>(
             src: &[Gf2_128],
             src_stride: usize,
             dst: [&mut [MaybeUninit<Gf2_128>]; 8],
             tw: &[(u128, u128); 5],
         ) {
-            unsafe { k128::copy_radix8_from_strided_zero_body::<$lane>(src, src_stride, dst, tw) };
+            unsafe { k128::copy_radix8_from_strided_body::<$lane, ZERO_PREFIX>(src, src_stride, dst, tw) };
         }
 
         #[inline(never)]
         $($(#[$attr])+)?
-        unsafe fn copy_radix8_from_strided_nonzero_128_impl(
-            src: &[Gf2_128],
-            src_stride: usize,
-            dst: [&mut [MaybeUninit<Gf2_128>]; 8],
-            tw: &[(u128, u128); 5],
-        ) {
-            unsafe { k128::copy_radix8_from_strided_nonzero_body::<$lane>(src, src_stride, dst, tw) };
-        }
-
-        #[inline(never)]
-        $($(#[$attr])+)?
-        unsafe fn copy_radix8_to_strided_zero_128_impl(
+        unsafe fn copy_radix8_to_strided_128_impl<const ZERO_PREFIX: bool>(
             src: [&[Gf2_128]; 8],
             dst: &mut [MaybeUninit<Gf2_128>],
             dst_stride: usize,
             tw: &[(u128, u128); 5],
         ) {
-            unsafe { k128::copy_radix8_to_strided_zero_body::<$lane>(src, dst, dst_stride, tw) };
-        }
-
-        #[inline(never)]
-        $($(#[$attr])+)?
-        unsafe fn copy_radix8_to_strided_nonzero_128_impl(
-            src: [&[Gf2_128]; 8],
-            dst: &mut [MaybeUninit<Gf2_128>],
-            dst_stride: usize,
-            tw: &[(u128, u128); 5],
-        ) {
-            unsafe { k128::copy_radix8_to_strided_nonzero_body::<$lane>(src, dst, dst_stride, tw) };
+            unsafe { k128::copy_radix8_to_strided_body::<$lane, ZERO_PREFIX>(src, dst, dst_stride, tw) };
         }
 
         #[inline(never)]
@@ -250,20 +217,7 @@ macro_rules! define_gf2_isa_kernels {
 
         #[inline(never)]
         $($(#[$attr])+)?
-        unsafe fn copy_radix8_strided_8_zero_256_impl(
-            src: &[Gf2_256],
-            src_stride: usize,
-            dst: &mut [MaybeUninit<Gf2_256>],
-            dst_stride: usize,
-            len: usize,
-            tw: &[(u128, u128); 5],
-        ) {
-            unsafe { k256::copy_radix8_strided_8_zero_body::<$lane>(src, src_stride, dst, dst_stride, len, tw) };
-        }
-
-        #[inline(never)]
-        $($(#[$attr])+)?
-        unsafe fn copy_radix8_strided_8_nonzero_256_impl(
+        unsafe fn copy_radix8_strided_8_256_impl<const ZERO_PREFIX: bool>(
             src: &[Gf2_256],
             src_stride: usize,
             dst: &mut [MaybeUninit<Gf2_256>],
@@ -272,52 +226,32 @@ macro_rules! define_gf2_isa_kernels {
             tw: &[(u128, u128); 5],
         ) {
             unsafe {
-                k256::copy_radix8_strided_8_nonzero_body::<$lane>(src, src_stride, dst, dst_stride, len, tw)
+                k256::copy_radix8_strided_8_body::<$lane, ZERO_PREFIX>(
+                    src, src_stride, dst, dst_stride, len, tw,
+                )
             };
         }
 
         #[inline(never)]
         $($(#[$attr])+)?
-        unsafe fn copy_radix8_from_strided_zero_256_impl(
+        unsafe fn copy_radix8_from_strided_256_impl<const ZERO_PREFIX: bool>(
             src: &[Gf2_256],
             src_stride: usize,
             dst: [&mut [MaybeUninit<Gf2_256>]; 8],
             tw: &[(u128, u128); 5],
         ) {
-            unsafe { k256::copy_radix8_from_strided_zero_body::<$lane>(src, src_stride, dst, tw) };
+            unsafe { k256::copy_radix8_from_strided_body::<$lane, ZERO_PREFIX>(src, src_stride, dst, tw) };
         }
 
         #[inline(never)]
         $($(#[$attr])+)?
-        unsafe fn copy_radix8_from_strided_nonzero_256_impl(
-            src: &[Gf2_256],
-            src_stride: usize,
-            dst: [&mut [MaybeUninit<Gf2_256>]; 8],
-            tw: &[(u128, u128); 5],
-        ) {
-            unsafe { k256::copy_radix8_from_strided_nonzero_body::<$lane>(src, src_stride, dst, tw) };
-        }
-
-        #[inline(never)]
-        $($(#[$attr])+)?
-        unsafe fn copy_radix8_to_strided_zero_256_impl(
+        unsafe fn copy_radix8_to_strided_256_impl<const ZERO_PREFIX: bool>(
             src: [&[Gf2_256]; 8],
             dst: &mut [MaybeUninit<Gf2_256>],
             dst_stride: usize,
             tw: &[(u128, u128); 5],
         ) {
-            unsafe { k256::copy_radix8_to_strided_zero_body::<$lane>(src, dst, dst_stride, tw) };
-        }
-
-        #[inline(never)]
-        $($(#[$attr])+)?
-        unsafe fn copy_radix8_to_strided_nonzero_256_impl(
-            src: [&[Gf2_256]; 8],
-            dst: &mut [MaybeUninit<Gf2_256>],
-            dst_stride: usize,
-            tw: &[(u128, u128); 5],
-        ) {
-            unsafe { k256::copy_radix8_to_strided_nonzero_body::<$lane>(src, dst, dst_stride, tw) };
+            unsafe { k256::copy_radix8_to_strided_body::<$lane, ZERO_PREFIX>(src, dst, dst_stride, tw) };
         }
 
         #[inline(never)]
@@ -424,7 +358,7 @@ macro_rules! define_gf2_isa_kernels {
             }
 
             #[inline(always)]
-            unsafe fn copy_radix8_strided_8_zero_128(
+            unsafe fn copy_radix8_strided_8_128<const ZERO_PREFIX: bool>(
                 src: &[Gf2_128],
                 src_stride: usize,
                 dst: &mut [MaybeUninit<Gf2_128>],
@@ -432,19 +366,9 @@ macro_rules! define_gf2_isa_kernels {
                 len: usize,
                 tw: &[(u128, u128); 5],
             ) {
-                unsafe { copy_radix8_strided_8_zero_128_impl(src, src_stride, dst, dst_stride, len, tw) };
-            }
-
-            #[inline(always)]
-            unsafe fn copy_radix8_strided_8_nonzero_128(
-                src: &[Gf2_128],
-                src_stride: usize,
-                dst: &mut [MaybeUninit<Gf2_128>],
-                dst_stride: usize,
-                len: usize,
-                tw: &[(u128, u128); 5],
-            ) {
-                unsafe { copy_radix8_strided_8_nonzero_128_impl(src, src_stride, dst, dst_stride, len, tw) };
+                unsafe {
+                    copy_radix8_strided_8_128_impl::<ZERO_PREFIX>(src, src_stride, dst, dst_stride, len, tw)
+                };
             }
 
             #[inline(always)]
@@ -501,7 +425,7 @@ macro_rules! define_gf2_isa_kernels {
             }
 
             #[inline(always)]
-            unsafe fn copy_radix8_strided_8_zero_256(
+            unsafe fn copy_radix8_strided_8_256<const ZERO_PREFIX: bool>(
                 src: &[Gf2_256],
                 src_stride: usize,
                 dst: &mut [MaybeUninit<Gf2_256>],
@@ -509,19 +433,9 @@ macro_rules! define_gf2_isa_kernels {
                 len: usize,
                 tw: &[(u128, u128); 5],
             ) {
-                unsafe { copy_radix8_strided_8_zero_256_impl(src, src_stride, dst, dst_stride, len, tw) };
-            }
-
-            #[inline(always)]
-            unsafe fn copy_radix8_strided_8_nonzero_256(
-                src: &[Gf2_256],
-                src_stride: usize,
-                dst: &mut [MaybeUninit<Gf2_256>],
-                dst_stride: usize,
-                len: usize,
-                tw: &[(u128, u128); 5],
-            ) {
-                unsafe { copy_radix8_strided_8_nonzero_256_impl(src, src_stride, dst, dst_stride, len, tw) };
+                unsafe {
+                    copy_radix8_strided_8_256_impl::<ZERO_PREFIX>(src, src_stride, dst, dst_stride, len, tw)
+                };
             }
 
             #[inline(always)]
@@ -684,9 +598,9 @@ macro_rules! define_gf2_isa_kernels {
             zero_prefix: bool,
         ) {
             if zero_prefix {
-                unsafe { copy_radix8_strided_8_zero_128_impl(src, src_stride, dst, dst_stride, len, tw) };
+                unsafe { copy_radix8_strided_8_128_impl::<true>(src, src_stride, dst, dst_stride, len, tw) };
             } else {
-                unsafe { copy_radix8_strided_8_nonzero_128_impl(src, src_stride, dst, dst_stride, len, tw) };
+                unsafe { copy_radix8_strided_8_128_impl::<false>(src, src_stride, dst, dst_stride, len, tw) };
             }
         }
 
@@ -699,9 +613,9 @@ macro_rules! define_gf2_isa_kernels {
             zero_prefix: bool,
         ) {
             if zero_prefix {
-                unsafe { copy_radix8_from_strided_zero_128_impl(src, src_stride, dst, tw) };
+                unsafe { copy_radix8_from_strided_128_impl::<true>(src, src_stride, dst, tw) };
             } else {
-                unsafe { copy_radix8_from_strided_nonzero_128_impl(src, src_stride, dst, tw) };
+                unsafe { copy_radix8_from_strided_128_impl::<false>(src, src_stride, dst, tw) };
             }
         }
 
@@ -714,9 +628,9 @@ macro_rules! define_gf2_isa_kernels {
             zero_prefix: bool,
         ) {
             if zero_prefix {
-                unsafe { copy_radix8_to_strided_zero_128_impl(src, dst, dst_stride, tw) };
+                unsafe { copy_radix8_to_strided_128_impl::<true>(src, dst, dst_stride, tw) };
             } else {
-                unsafe { copy_radix8_to_strided_nonzero_128_impl(src, dst, dst_stride, tw) };
+                unsafe { copy_radix8_to_strided_128_impl::<false>(src, dst, dst_stride, tw) };
             }
         }
 
@@ -996,9 +910,9 @@ macro_rules! define_gf2_isa_kernels {
             zero_prefix: bool,
         ) {
             if zero_prefix {
-                unsafe { copy_radix8_strided_8_zero_256_impl(src, src_stride, dst, dst_stride, len, tw) };
+                unsafe { copy_radix8_strided_8_256_impl::<true>(src, src_stride, dst, dst_stride, len, tw) };
             } else {
-                unsafe { copy_radix8_strided_8_nonzero_256_impl(src, src_stride, dst, dst_stride, len, tw) };
+                unsafe { copy_radix8_strided_8_256_impl::<false>(src, src_stride, dst, dst_stride, len, tw) };
             }
         }
 
@@ -1011,9 +925,9 @@ macro_rules! define_gf2_isa_kernels {
             zero_prefix: bool,
         ) {
             if zero_prefix {
-                unsafe { copy_radix8_from_strided_zero_256_impl(src, src_stride, dst, tw) };
+                unsafe { copy_radix8_from_strided_256_impl::<true>(src, src_stride, dst, tw) };
             } else {
-                unsafe { copy_radix8_from_strided_nonzero_256_impl(src, src_stride, dst, tw) };
+                unsafe { copy_radix8_from_strided_256_impl::<false>(src, src_stride, dst, tw) };
             }
         }
 
@@ -1026,9 +940,9 @@ macro_rules! define_gf2_isa_kernels {
             zero_prefix: bool,
         ) {
             if zero_prefix {
-                unsafe { copy_radix8_to_strided_zero_256_impl(src, dst, dst_stride, tw) };
+                unsafe { copy_radix8_to_strided_256_impl::<true>(src, dst, dst_stride, tw) };
             } else {
-                unsafe { copy_radix8_to_strided_nonzero_256_impl(src, dst, dst_stride, tw) };
+                unsafe { copy_radix8_to_strided_256_impl::<false>(src, dst, dst_stride, tw) };
             }
         }
 

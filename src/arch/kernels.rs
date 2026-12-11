@@ -24,7 +24,6 @@ fn as_uninit_mut<F: Field>(values: &mut [F]) -> &mut [MaybeUninit<F>] {
 
 #[inline]
 pub fn inner_product<F: Field>(isa: Isa, a: &[F], b: &[F]) -> F {
-    assert!(isa.is_supported());
     assert_eq!(a.len(), b.len());
     gf2::inner_product(isa, a, b)
 }
@@ -37,21 +36,18 @@ pub fn round_coefficients<F: Field>(
     b_low: &[F],
     b_high: &[F],
 ) -> (F, F) {
-    assert!(isa.is_supported());
     assert!(a_low.len() == a_high.len() && b_low.len() == b_high.len() && a_low.len() == b_low.len());
     gf2::round_coefficients(isa, a_low, a_high, b_low, b_high)
 }
 
 #[inline]
 pub fn fold_slice<F: Field>(isa: Isa, low: &mut [F], high: &[F], challenge: F) {
-    assert!(isa.is_supported());
     assert_eq!(low.len(), high.len());
     gf2::fold_slice(isa, low, high, challenge);
 }
 
 #[inline]
 pub fn eq_extend_uninit<F: Field>(isa: Isa, low: &mut [F], high: &mut [MaybeUninit<F>], coordinate: F) {
-    assert!(isa.is_supported());
     assert_eq!(low.len(), high.len());
     gf2::eq_extend_uninit(isa, low, high, coordinate);
 }
@@ -63,14 +59,12 @@ pub fn eq_extend<F: Field>(isa: Isa, low: &mut [F], high: &mut [F], coordinate: 
 
 #[inline]
 pub fn add_scaled_slice<F: Field>(isa: Isa, dst: &mut [F], src: &[F], scale: F) {
-    assert!(isa.is_supported());
     assert_eq!(dst.len(), src.len());
     gf2::add_scaled_slice(isa, dst, src, scale);
 }
 
 #[inline]
 pub fn add_scaled_4_slice<F: Field>(isa: Isa, dst: &mut [F], sources: [&[F]; 4], weights: [F; 4]) {
-    assert!(isa.is_supported());
     assert!(sources.iter().all(|source| source.len() == dst.len()));
     let [s0, s1, s2, s3] = sources;
     let [w0, w1, w2, w3] = weights;
@@ -79,14 +73,11 @@ pub fn add_scaled_4_slice<F: Field>(isa: Isa, dst: &mut [F], sources: [&[F]; 4],
 
 #[inline]
 pub fn scale_slice<F: Field>(isa: Isa, dst: &mut [F], scale: F) {
-    assert!(isa.is_supported());
-    assert!(dst.len() <= isize::MAX as usize / F::BYTES.max(1));
     gf2::scale_slice(isa, dst, scale);
 }
 
 #[inline]
 pub fn scale_to_uninit<F: Field>(isa: Isa, dst: &mut [MaybeUninit<F>], src: &[F], scale: F) {
-    assert!(isa.is_supported());
     assert_eq!(dst.len(), src.len());
     gf2::scale_to_uninit(isa, dst, src, scale);
 }
@@ -98,35 +89,28 @@ pub fn scale_to<F: Field>(isa: Isa, dst: &mut [F], src: &[F], scale: F) {
 
 #[inline]
 pub fn eval_horner<F: Field>(isa: Isa, coefficients: &[F], x: F) -> F {
-    assert!(isa.is_supported());
-    assert!(coefficients.len() <= isize::MAX as usize / F::BYTES.max(1));
     gf2::eval_horner_slice(isa, coefficients, x)
 }
 
 #[inline]
 pub fn add_powers_slice<F: Field>(isa: Isa, target: &mut [F], x: F, scale: F) {
-    assert!(isa.is_supported());
-    assert!(target.len() <= isize::MAX as usize / F::BYTES.max(1));
     gf2::add_powers_slice(isa, target, x, scale);
 }
 
 #[inline]
 pub fn xor_slice<F: Field>(isa: Isa, dst: &mut [F], src: &[F]) {
-    assert!(isa.is_supported());
     assert_eq!(dst.len(), src.len());
     gf2::xor_slice(isa, dst, src);
 }
 
 #[inline]
 pub fn butterfly_slice<F: BinaryField>(isa: Isa, low: &mut [F], high: &mut [F], twiddle: u128) {
-    assert!(isa.is_supported());
     assert_eq!(low.len(), high.len());
     gf2::butterfly_slice(isa, low, high, twiddle);
 }
 
 #[inline]
 pub fn butterfly_radix4<F: BinaryField>(isa: Isa, rows: [&mut [F]; 4], twiddles: [u128; 3]) {
-    assert!(isa.is_supported());
     assert!(rows.iter().all(|row| row.len() == rows[0].len()));
     let [v0, v1, v2, v3] = rows;
     let [w, w0, w1] = twiddles;
@@ -135,21 +119,18 @@ pub fn butterfly_radix4<F: BinaryField>(isa: Isa, rows: [&mut [F]; 4], twiddles:
 
 #[inline]
 pub fn transpose_butterfly_slice<F: BinaryField>(isa: Isa, low: &mut [F], high: &mut [F], twiddle: u128) {
-    assert!(isa.is_supported());
     assert_eq!(low.len(), high.len());
     gf2::transpose_butterfly_slice(isa, low, high, twiddle);
 }
 
 #[inline]
 pub fn transpose_from_low<F: BinaryField>(isa: Isa, low: &[F], high: &mut [F], twiddle: u128) {
-    assert!(isa.is_supported());
     assert_eq!(low.len(), high.len());
     gf2::transpose_from_low(isa, low, high, twiddle);
 }
 
 #[inline]
 pub fn transpose_from_high<F: BinaryField>(isa: Isa, low: &mut [F], high: &mut [F], twiddle: u128) {
-    assert!(isa.is_supported());
     assert_eq!(low.len(), high.len());
     gf2::transpose_from_high(isa, low, high, twiddle);
 }
@@ -162,7 +143,6 @@ pub fn transpose_radix8_outer<F: BinaryField>(
     w2: [u128; 2],
     w1: [u128; 4],
 ) {
-    assert!(isa.is_supported());
     assert!(values.len() >= 8 && values.len().is_multiple_of(8));
     assert!(w1[1] == (w1[0] ^ w2[0] ^ w2[1]) && w1[3] == (w1[1] ^ w1[0] ^ w1[2]));
     gf2::transpose_radix8_outer(isa, values, w4, w2, w1);
@@ -176,7 +156,6 @@ pub fn lane_methods(
     b: &[u128; LANES_MAX],
     c: &[u128; LANES_MAX],
 ) -> LaneMethods {
-    assert!(isa.is_supported());
     let methods = gf2::lane_methods(isa, wide, a, b, c);
     assert!((1..=LANES_MAX).contains(&methods.lanes) && (wide || methods.lanes == 1));
     methods
@@ -224,7 +203,6 @@ pub fn add_transposed_queries<F: RsField>(
 
 pub fn hash<H: Hasher>(isa: Isa, domain: Domain, bytes: &[u8]) -> Digest {
     assert!(isa.is_supported());
-    assert!(bytes.len() <= isize::MAX as usize);
     if is_hasher::<H, Blake3>() {
         return crate::blake3::keyed_hash_words_with_isa(isa, &domain.key_words(), bytes);
     }
@@ -236,7 +214,6 @@ pub fn hash<H: Hasher>(isa: Isa, domain: Domain, bytes: &[u8]) -> Digest {
 
 #[inline]
 pub fn hash_nodes<H: Hasher>(isa: Isa, children: &[Digest], out: &mut [Digest]) {
-    assert!(isa.is_supported());
     assert_eq!(out.len(), children.len().div_ceil(2));
     if is_hasher::<H, Blake3>() {
         blake3_arch::hash_nodes(isa, &NODE_KEY_WORDS, children, out);
@@ -246,6 +223,7 @@ pub fn hash_nodes<H: Hasher>(isa: Isa, children: &[Digest], out: &mut [Digest]) 
         keccak_arch::hash_nodes(isa, &NODE_KEY_LANES, children, out);
         return;
     }
+    assert!(isa.is_supported());
     H::hash_nodes(children, out);
 }
 
@@ -257,7 +235,6 @@ pub fn hash_equal_len_batch<H: Hasher>(
     input_len: usize,
     out: &mut [Digest],
 ) {
-    assert!(isa.is_supported());
     assert_eq!(inputs.len(), input_len * out.len());
     if is_hasher::<H, Blake3>() {
         blake3_arch::hash_equal_len_batch(isa, &domain.key_words(), inputs, input_len, out);
@@ -267,6 +244,7 @@ pub fn hash_equal_len_batch<H: Hasher>(
         keccak_arch::hash_equal_len_batch(isa, &domain.key_lanes(), inputs, input_len, out);
         return;
     }
+    assert!(isa.is_supported());
     H::hash_equal_len_batch(domain, inputs, input_len, out);
 }
 
@@ -276,7 +254,6 @@ fn hash_rows_direct<H: Hasher, F: Field>(
     start: usize,
     out: &mut [Digest],
 ) -> usize {
-    assert!(isa.is_supported());
     assert!(!rows.is_empty());
     let done = if is_hasher::<H, Blake3>() {
         blake3_arch::hash_rows_direct(isa, &LEAF_KEY_WORDS, rows, start, out)
@@ -340,7 +317,6 @@ pub fn find_pow_nonce<H: Hasher>(
     start: u64,
     count: usize,
 ) -> Option<u64> {
-    assert!(isa.is_supported());
     assert!(bits <= 64 && (count == 0 || start <= u64::MAX - (count as u64 - 1)));
     if is_hasher::<H, Blake3>() {
         return blake3_arch::find_pow_nonce(isa, &WORK_KEY_WORDS, seed, bits, start, count);
@@ -348,5 +324,6 @@ pub fn find_pow_nonce<H: Hasher>(
     if is_hasher::<H, Keccak256>() {
         return keccak_arch::find_pow_nonce(isa, &WORK_KEY_LANES, seed, bits, start, count);
     }
+    assert!(isa.is_supported());
     H::find_pow_nonce(seed, bits, start, count)
 }

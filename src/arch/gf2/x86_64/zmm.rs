@@ -83,7 +83,6 @@ impl Lane128 for ZmmLane {
             (Self::shift_up(carried), _mm512_xor_si512(_mm512_srli_epi64::<7>(a), Self::shift_down(carried)))
         }
     }
-    lane_compositions!();
 }
 
 type Pair = (u128, u128);

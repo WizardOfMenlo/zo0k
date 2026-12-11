@@ -22,7 +22,6 @@ const WIDTH_MODULE_KERNEL: &str = "::$fn_name";
 const KECCAK_DISPATCH: &str = "keccak/x86_64.rs";
 const KECCAK_WIDE: &str = "keccak/wide.rs";
 const KECCAK_INSTANCES: [(&str, &str); 2] = [("runs_eight_ways", "avx512"), ("runs_four_ways", "avx2")];
-const AVAILABLE: &str = "fn is_available() -> bool {";
 const STATEMENT_IF: &str = "\n    if ";
 const STATEMENT_END: &str = "\n    }\n";
 const STATEMENT_ELSE: &str = "\n    } else";
@@ -1067,32 +1066,6 @@ fn blake3_dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> R
     Ok(())
 }
 
-fn instance_tests_its_features(
-    isa: Isa,
-    file_name: &str,
-    enabled_here: &[&str],
-    text: &str,
-) -> Result<(), String> {
-    let name = isa.name();
-    assert!(!enabled_here.is_empty() && enabled_here.is_sorted());
-    let body = between(text, AVAILABLE, "\n}\n").ok_or_else(|| format!("{file_name} lost is_available"))?;
-    let tested = quoted(body, DETECTED);
-    ensure(!tested.is_empty(), || format!("{name}: is_available of {file_name} tests no feature"))?;
-    let written: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-    ensure(written == conjunction(isa, &tested)?, || {
-        format!("{name}: is_available of {file_name} is not the conjunction of the tests of {tested:?}")
-    })?;
-    let mut sorted = tested.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
-    ensure(sorted == enabled_here, || {
-        format!(
-            "{name} runs the Keccak kernels of {file_name}: is_available tests {tested:?}, \
-             the kernels enable {enabled_here:?}"
-        )
-    })
-}
-
 fn keccak_dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> Result<(), String> {
     let name = isa.name();
     for file_name in [KECCAK_DISPATCH, KECCAK_WIDE] {
@@ -1120,18 +1093,16 @@ fn keccak_dispatch_matches(isa: Isa, features: &[&str], sources: &[Source]) -> R
             continue;
         }
         let file_name = format!("{directory}/{module}.rs");
-        let text = source(sources, &file_name)?;
-        let enabled_here = enabled(&file_name, text)?;
+        let enabled_here = enabled(&file_name, source(sources, &file_name)?)?;
         ensure(!enabled_here.is_empty(), || format!("{file_name} enables no target feature"))?;
         let extra: Vec<&str> =
-            enabled_here.iter().copied().filter(|feature| !features.contains(feature)).collect();
+            enabled_here.into_iter().filter(|feature| !features.contains(feature)).collect();
         ensure(extra.is_empty(), || {
             format!(
                 "{name} runs the Keccak kernels of x86_64::{module}, which enable {extra:?}: \
                  the tier detects {features:?}"
             )
         })?;
-        instance_tests_its_features(isa, &file_name, &enabled_here, text)?;
     }
     Ok(())
 }

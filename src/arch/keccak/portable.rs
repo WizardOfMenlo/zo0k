@@ -243,30 +243,6 @@ pub fn keccak256_node_pair(
     digest_from_state(&state)
 }
 
-pub fn keccak256_node_pair_2x(
-    key_lanes: &[u64; 4],
-    children: &[[u8; 32]; 4],
-    permute: fn(&mut [u64; LANES]),
-) -> [[u8; OUT_LEN]; 2] {
-    assert_eq!(children.len(), 4);
-    assert_eq!(key_lanes.len(), 4);
-    [
-        keccak256_node_pair(key_lanes, &children[0], &children[1], permute),
-        keccak256_node_pair(key_lanes, &children[2], &children[3], permute),
-    ]
-}
-
-pub fn keccak256_domain_2x(
-    key_lanes: &[u64; 4],
-    in0: &[u8],
-    in1: &[u8],
-    permute: fn(&mut [u64; LANES]),
-) -> [[u8; OUT_LEN]; 2] {
-    assert_eq!(in0.len(), in1.len());
-    assert_eq!(key_lanes.len(), 4);
-    [keccak256_with_key_lanes(key_lanes, in0, permute), keccak256_with_key_lanes(key_lanes, in1, permute)]
-}
-
 #[inline(always)]
 pub fn hash_challenge_lanes(
     key_lanes: &[u64; 4],

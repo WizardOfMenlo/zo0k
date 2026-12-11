@@ -2,6 +2,7 @@ use super::portable::{
     self, LANES, OUT_LEN, RATE_BYTES, RATE_LANES, ROUND_CONSTANTS, digest_from_words,
     final_round_lane0_scalar, final_round_row0_scalar, lanes_from_32, round_scalar_inplace,
 };
+use crate::hash::Digest;
 use std::arch::aarch64::*;
 
 type V = uint64x2_t;
@@ -189,7 +190,7 @@ pub unsafe fn keccak_f1600(state: &mut [u64; LANES]) {
 
 #[inline(never)]
 #[target_feature(enable = "neon,sha3")]
-pub unsafe fn keccak256_node_pair_2x(key_lanes: &[u64; 4], children: &[[u8; 32]; 4]) -> [[u8; OUT_LEN]; 2] {
+unsafe fn keccak256_node_pair_2x(key_lanes: &[u64; 4], children: &[[u8; 32]; 4]) -> [[u8; OUT_LEN]; 2] {
     const { assert!(RATE_BYTES == 136 && OUT_LEN == 32) };
     unsafe {
         let mut a = [vdupq_n_u64(0); LANES];
@@ -691,7 +692,7 @@ unsafe fn load_first_payload_2x(a: &mut [V; LANES], b0: &[u8; 104], b1: &[u8; 10
 
 #[inline(never)]
 #[target_feature(enable = "neon,sha3")]
-pub unsafe fn keccak256_domain_2x(key_lanes: &[u64; 4], in0: &[u8], in1: &[u8]) -> [[u8; OUT_LEN]; 2] {
+unsafe fn keccak256_domain_2x(key_lanes: &[u64; 4], in0: &[u8], in1: &[u8]) -> [[u8; OUT_LEN]; 2] {
     assert!(in0.len() == in1.len());
     const FIRST_PAYLOAD: usize = RATE_BYTES - 32;
     const { assert!(FIRST_PAYLOAD == 104) };
@@ -734,6 +735,38 @@ pub unsafe fn keccak256_domain_2x(key_lanes: &[u64; 4], in0: &[u8], in1: &[u8]) 
         xor_full_block_2x(&mut a, &b0, &b1);
         permute_to_2_digests(&mut a)
     }
+}
+
+pub(crate) unsafe fn node_pairs(key_lanes: &[u64; 4], children: &[Digest], out: &mut [Digest]) -> usize {
+    assert!(out.len() == children.len().div_ceil(2));
+    let (c2, _) = children.as_chunks::<4>();
+    let (o2, _) = out.split_at_mut(c2.len() * 2);
+    for (grp, dst) in c2.iter().zip(o2.as_chunks_mut::<2>().0.iter_mut()) {
+        *dst = unsafe { keccak256_node_pair_2x(key_lanes, grp) };
+    }
+    let done = c2.len() * 2;
+    assert!(done <= children.len() / 2);
+    done
+}
+
+pub(crate) unsafe fn hash_batch(
+    key_lanes: &[u64; 4],
+    inputs: &[u8],
+    input_len: usize,
+    out: &mut [Digest],
+) -> usize {
+    assert!(inputs.len() == input_len * out.len());
+    let (o2, _) = out.as_chunks_mut::<2>();
+    let mut offset = 0;
+    for dst in o2.iter_mut() {
+        let s0 = &inputs[offset..offset + input_len];
+        let s1 = &inputs[offset + input_len..offset + 2 * input_len];
+        *dst = unsafe { keccak256_domain_2x(key_lanes, s0, s1) };
+        offset += 2 * input_len;
+    }
+    let done = o2.len() * 2;
+    assert!(done <= out.len() && offset == done * input_len);
+    done
 }
 
 struct PowPrep {

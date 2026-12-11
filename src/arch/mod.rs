@@ -89,12 +89,23 @@ impl Isa {
         {
             Self::NeonAesSha3
         }
-        #[cfg(not(all(
-            target_arch = "aarch64",
-            target_endian = "little",
-            target_feature = "neon",
-            target_feature = "aes",
-            target_feature = "sha3"
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            Self::WasmSimd128
+        }
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "simd128")))]
+        {
+            Self::Portable
+        }
+        #[cfg(not(any(
+            all(
+                target_arch = "aarch64",
+                target_endian = "little",
+                target_feature = "neon",
+                target_feature = "aes",
+                target_feature = "sha3"
+            ),
+            target_arch = "wasm32",
         )))]
         {
             static DETECTED: OnceLock<Isa> = OnceLock::new();
@@ -178,12 +189,15 @@ impl fmt::Display for Isa {
     }
 }
 
-#[cfg(not(all(
-    target_arch = "aarch64",
-    target_endian = "little",
-    target_feature = "neon",
-    target_feature = "aes",
-    target_feature = "sha3"
+#[cfg(not(any(
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon",
+        target_feature = "aes",
+        target_feature = "sha3"
+    ),
+    target_arch = "wasm32",
 )))]
 fn detect_runtime() -> Isa {
     let available = Isa::available();

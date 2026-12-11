@@ -4,42 +4,6 @@ use std::arch::x86_64::*;
 
 const MODULUS_LOW: i64 = 0x87;
 
-macro_rules! lane_compositions {
-    () => {
-        #[inline(always)]
-        unsafe fn pack_v(v: Self::V) -> Self::V {
-            v
-        }
-        #[inline(always)]
-        unsafe fn reduce(low: Self::V, high: Self::V) -> Self::V {
-            unsafe {
-                let m = Self::modulus();
-                let h1 = Self::mul_high(high, m);
-                let h0 = Self::mul_low(Self::xor(high, Self::shift_down(h1)), m);
-                Self::xor3(low, h0, Self::shift_up(h1))
-            }
-        }
-        #[inline(always)]
-        unsafe fn reduce_karatsuba(low_raw: Self::V, middle: Self::V, high_raw: Self::V) -> Self::V {
-            unsafe {
-                let m = Self::modulus();
-                let h1 = Self::mul_high(high_raw, m);
-                let mh = Self::xor(middle, h1);
-                let h0 = Self::mul_low(Self::xor(high_raw, Self::shift_down(mh)), m);
-                Self::xor3(low_raw, h0, Self::shift_up(mh))
-            }
-        }
-        #[inline(always)]
-        unsafe fn mul_x121(a: Self::V) -> Self::V {
-            unsafe {
-                let (low, high) = Self::split_x7(a);
-                let m = Self::modulus();
-                Self::xor3(low, Self::mul_low(high, m), Self::shift_up(Self::mul_high(high, m)))
-            }
-        }
-    };
-}
-
 macro_rules! pclmul_lane {
     () => {
         type V = __m128i;
@@ -103,7 +67,6 @@ macro_rules! pclmul_lane {
                 (Self::shift_up(carried), _mm_xor_si128(_mm_srli_epi64::<7>(a), Self::shift_down(carried)))
             }
         }
-        lane_compositions!();
     };
 }
 

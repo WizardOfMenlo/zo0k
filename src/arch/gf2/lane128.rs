@@ -39,7 +39,10 @@ pub(crate) trait Lane128: Copy + 'static {
         false
     }
 
-    unsafe fn pack_v(v: Self::V) -> Self::V;
+    #[inline(always)]
+    unsafe fn pack_v(v: Self::V) -> Self::V {
+        v
+    }
     unsafe fn zero() -> Self::V;
     unsafe fn modulus() -> Self::V;
     unsafe fn load(a: u128) -> Self::V;
@@ -54,9 +57,33 @@ pub(crate) trait Lane128: Copy + 'static {
     unsafe fn shift_up(a: Self::V) -> Self::V;
     unsafe fn shift_down(a: Self::V) -> Self::V;
     unsafe fn split_x7(a: Self::V) -> (Self::V, Self::V);
-    unsafe fn reduce(low: Self::V, high: Self::V) -> Self::V;
-    unsafe fn reduce_karatsuba(low_raw: Self::V, middle: Self::V, high_raw: Self::V) -> Self::V;
-    unsafe fn mul_x121(a: Self::V) -> Self::V;
+    #[inline(always)]
+    unsafe fn reduce(low: Self::V, high: Self::V) -> Self::V {
+        unsafe {
+            let m = Self::modulus();
+            let h1 = Self::mul_high(high, m);
+            let h0 = Self::mul_low(Self::xor(high, Self::shift_down(h1)), m);
+            Self::xor3(low, h0, Self::shift_up(h1))
+        }
+    }
+    #[inline(always)]
+    unsafe fn reduce_karatsuba(low_raw: Self::V, middle: Self::V, high_raw: Self::V) -> Self::V {
+        unsafe {
+            let m = Self::modulus();
+            let h1 = Self::mul_high(high_raw, m);
+            let mh = Self::xor(middle, h1);
+            let h0 = Self::mul_low(Self::xor(high_raw, Self::shift_down(mh)), m);
+            Self::xor3(low_raw, h0, Self::shift_up(mh))
+        }
+    }
+    #[inline(always)]
+    unsafe fn mul_x121(a: Self::V) -> Self::V {
+        unsafe {
+            let (low, high) = Self::split_x7(a);
+            let m = Self::modulus();
+            Self::xor3(low, Self::mul_low(high, m), Self::shift_up(Self::mul_high(high, m)))
+        }
+    }
 
     #[inline(always)]
     unsafe fn full_product(a: Self::V, b: Self::V) -> (Self::V, Self::V) {
@@ -135,16 +162,7 @@ pub(crate) trait KernelHooks<L: Lane128>: Copy + 'static {
         tw: &[Mul128<L>; 5],
     );
 
-    unsafe fn copy_radix8_strided_8_zero_128(
-        src: &[Gf2_128],
-        src_stride: usize,
-        dst: &mut [MaybeUninit<Gf2_128>],
-        dst_stride: usize,
-        len: usize,
-        tw: &[(u128, u128); 5],
-    );
-
-    unsafe fn copy_radix8_strided_8_nonzero_128(
+    unsafe fn copy_radix8_strided_8_128<const ZERO_PREFIX: bool>(
         src: &[Gf2_128],
         src_stride: usize,
         dst: &mut [MaybeUninit<Gf2_128>],
@@ -194,16 +212,7 @@ pub(crate) trait KernelHooks<L: Lane128>: Copy + 'static {
         tw: &[Mul128<L>; 5],
     );
 
-    unsafe fn copy_radix8_strided_8_zero_256(
-        src: &[Gf2_256],
-        src_stride: usize,
-        dst: &mut [MaybeUninit<Gf2_256>],
-        dst_stride: usize,
-        len: usize,
-        tw: &[(u128, u128); 5],
-    );
-
-    unsafe fn copy_radix8_strided_8_nonzero_256(
+    unsafe fn copy_radix8_strided_8_256<const ZERO_PREFIX: bool>(
         src: &[Gf2_256],
         src_stride: usize,
         dst: &mut [MaybeUninit<Gf2_256>],
@@ -488,21 +497,13 @@ impl<L: Lane128> Acc128<L> {
     }
 
     #[inline(always)]
-    unsafe fn resolved_mid(self) -> L::V {
-        self.mid
-    }
-
-    #[inline(always)]
     pub(crate) unsafe fn to_wide(self) -> (L::V, L::V) {
-        unsafe {
-            let mid = self.resolved_mid();
-            (L::xor(self.lo, L::shift_up(mid)), L::xor(self.hi, L::shift_down(mid)))
-        }
+        unsafe { (L::xor(self.lo, L::shift_up(self.mid)), L::xor(self.hi, L::shift_down(self.mid))) }
     }
 
     #[inline(always)]
     pub(crate) unsafe fn reduce(self) -> L::V {
-        unsafe { L::reduce_karatsuba(self.lo, self.resolved_mid(), self.hi) }
+        unsafe { L::reduce_karatsuba(self.lo, self.mid, self.hi) }
     }
 }
 

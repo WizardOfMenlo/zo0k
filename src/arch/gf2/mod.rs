@@ -123,681 +123,6 @@ pub(crate) fn lane_methods(
     dispatch_gf2!(isa, lane_methods, wide, a, b, c)
 }
 
-pub(crate) mod gf2_128 {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    use super::aarch64;
-    use super::portable;
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    use super::wasm32;
-    #[cfg(target_arch = "x86_64")]
-    use super::x86_64;
-    use crate::arch::Isa;
-    use crate::field::Gf2_128;
-    use std::mem::MaybeUninit;
-
-    #[inline(always)]
-    pub(crate) fn inner_product(isa: Isa, a: &[Gf2_128], b: &[Gf2_128]) -> Gf2_128 {
-        dispatch_gf2!(isa, inner_product_128, a, b)
-    }
-
-    #[inline(always)]
-    pub(crate) fn round_coefficients(
-        isa: Isa,
-        a_low: &[Gf2_128],
-        a_high: &[Gf2_128],
-        b_low: &[Gf2_128],
-        b_high: &[Gf2_128],
-    ) -> (Gf2_128, Gf2_128) {
-        dispatch_gf2!(isa, round_coefficients_128, a_low, a_high, b_low, b_high)
-    }
-
-    #[inline(always)]
-    pub(crate) fn fold_slice(isa: Isa, low: &mut [Gf2_128], high: &[Gf2_128], challenge: Gf2_128) {
-        dispatch_gf2!(isa, fold_slice_128, low, high, challenge)
-    }
-
-    #[inline(always)]
-    pub(crate) fn eq_extend_uninit(
-        isa: Isa,
-        low: &mut [Gf2_128],
-        high: &mut [MaybeUninit<Gf2_128>],
-        coordinate: Gf2_128,
-    ) {
-        dispatch_gf2!(isa, eq_extend_uninit_128, low, high, coordinate)
-    }
-
-    #[inline(always)]
-    pub(crate) fn add_scaled_slice(isa: Isa, dst: &mut [Gf2_128], src: &[Gf2_128], scale: Gf2_128) {
-        dispatch_gf2!(isa, add_scaled_slice_128, dst, src, scale)
-    }
-
-    #[inline(always)]
-    pub(crate) fn scale_slice(isa: Isa, dst: &mut [Gf2_128], scale: Gf2_128) {
-        dispatch_gf2!(isa, scale_slice_128, dst, scale)
-    }
-
-    #[inline(always)]
-    pub(crate) fn scale_to_uninit(
-        isa: Isa,
-        dst: &mut [MaybeUninit<Gf2_128>],
-        src: &[Gf2_128],
-        scale: Gf2_128,
-    ) {
-        dispatch_gf2!(isa, scale_to_uninit_128, dst, src, scale)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_scaled_4_slice(
-        isa: Isa,
-        dst: &mut [Gf2_128],
-        s0: &[Gf2_128],
-        w0: Gf2_128,
-        s1: &[Gf2_128],
-        w1: Gf2_128,
-        s2: &[Gf2_128],
-        w2: Gf2_128,
-        s3: &[Gf2_128],
-        w3: Gf2_128,
-    ) {
-        dispatch_gf2!(isa, add_scaled_4_slice_128, dst, s0, w0, s1, w1, s2, w2, s3, w3)
-    }
-
-    #[inline(always)]
-    pub(crate) fn eval_horner_base(isa: Isa, coefficients: &[Gf2_128], x: u128) -> Gf2_128 {
-        dispatch_gf2!(isa, eval_horner_base_128, coefficients, x)
-    }
-
-    #[inline(always)]
-    pub(crate) fn add_powers_slice(isa: Isa, target: &mut [Gf2_128], x: Gf2_128, scale: Gf2_128) {
-        dispatch_gf2!(isa, add_powers_slice_128, target, x, scale)
-    }
-
-    #[inline(always)]
-    pub(crate) fn xor_slice(isa: Isa, dst: &mut [Gf2_128], src: &[Gf2_128]) {
-        dispatch_gf2!(isa, xor_slice_128, dst, src)
-    }
-
-    #[inline(always)]
-    pub(crate) fn butterfly_slice(isa: Isa, low: &mut [Gf2_128], high: &mut [Gf2_128], twiddle: u128) {
-        dispatch_gf2!(isa, butterfly_slice_128, low, high, twiddle)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn butterfly_radix4(
-        isa: Isa,
-        v0: &mut [Gf2_128],
-        v1: &mut [Gf2_128],
-        v2: &mut [Gf2_128],
-        v3: &mut [Gf2_128],
-        w: u128,
-        w0: u128,
-        w1: u128,
-    ) {
-        dispatch_gf2!(isa, butterfly_radix4_128, v0, v1, v2, v3, w, w0, w1)
-    }
-
-    #[inline(always)]
-    pub(crate) fn butterfly_radix8_steps(
-        isa: Isa,
-        values: &mut [Gf2_128],
-        base4: u128,
-        base2: u128,
-        base1: u128,
-        steps: &[[(u128, u128); 16]; 3],
-    ) {
-        dispatch_gf2!(isa, butterfly_radix8_steps_128, values, base4, base2, base1, steps)
-    }
-
-    #[inline(always)]
-    pub(crate) fn butterfly_radix8_stride8(
-        isa: Isa,
-        values: &mut [Gf2_128],
-        base4: u128,
-        base2: u128,
-        base1: u128,
-        steps: &[[(u128, u128); 16]; 3],
-    ) {
-        dispatch_gf2!(isa, butterfly_radix8_stride8_128, values, base4, base2, base1, steps)
-    }
-
-    #[inline(always)]
-    pub(crate) fn butterfly_radix8_octants(
-        isa: Isa,
-        octants: [&mut [Gf2_128]; 8],
-        w4: u128,
-        w2: [u128; 2],
-        w1: [u128; 4],
-    ) {
-        dispatch_gf2!(isa, butterfly_radix8_octants_128, octants, w4, w2, w1)
-    }
-
-    #[inline(always)]
-    pub(crate) fn butterfly_radix8_outer(
-        isa: Isa,
-        values: &mut [Gf2_128],
-        w4: u128,
-        w2_0: u128,
-        w2_1: u128,
-        w1: [u128; 4],
-    ) {
-        dispatch_gf2!(isa, butterfly_radix8_outer_128, values, w4, w2_0, w2_1, w1)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn copy_radix8_strided_uninit(
-        isa: Isa,
-        src: &[Gf2_128],
-        src_stride: usize,
-        dst: &mut [MaybeUninit<Gf2_128>],
-        dst_stride: usize,
-        len: usize,
-        tw: &[(u128, u128); 5],
-        zero_prefix: bool,
-    ) {
-        dispatch_gf2!(
-            isa,
-            copy_radix8_strided_uninit_128,
-            src,
-            src_stride,
-            dst,
-            dst_stride,
-            len,
-            tw,
-            zero_prefix
-        )
-    }
-
-    #[inline(always)]
-    pub(crate) fn copy_radix8_from_strided_uninit(
-        isa: Isa,
-        src: &[Gf2_128],
-        src_stride: usize,
-        dst: [&mut [MaybeUninit<Gf2_128>]; 8],
-        tw: &[(u128, u128); 5],
-        zero_prefix: bool,
-    ) {
-        dispatch_gf2!(isa, copy_radix8_from_strided_uninit_128, src, src_stride, dst, tw, zero_prefix)
-    }
-
-    #[inline(always)]
-    pub(crate) fn copy_radix8_to_strided_uninit(
-        isa: Isa,
-        src: [&[Gf2_128]; 8],
-        dst: &mut [MaybeUninit<Gf2_128>],
-        dst_stride: usize,
-        tw: &[(u128, u128); 5],
-        zero_prefix: bool,
-    ) {
-        dispatch_gf2!(isa, copy_radix8_to_strided_uninit_128, src, dst, dst_stride, tw, zero_prefix)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn copy_half_radix8_octants_uninit(
-        isa: Isa,
-        novel_low: [&[Gf2_128]; 8],
-        novel_high: [&[Gf2_128]; 8],
-        dst: &mut [&mut [MaybeUninit<Gf2_128>]],
-        w_eff: u128,
-        w4: u128,
-        w2: [u128; 2],
-        w1: [u128; 4],
-    ) {
-        dispatch_gf2!(isa, copy_half_radix8_octants_uninit_128, novel_low, novel_high, dst, w_eff, w4, w2, w1)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn copy_half_radix8_partial_uninit(
-        isa: Isa,
-        novel_low: &[Gf2_128],
-        novel_high: &[Gf2_128],
-        dst: &mut [MaybeUninit<Gf2_128>],
-        octants: usize,
-        w_eff: u128,
-        w4: u128,
-        w2: [u128; 2],
-        w1: [u128; 4],
-    ) {
-        dispatch_gf2!(
-            isa,
-            copy_half_radix8_partial_uninit_128,
-            novel_low,
-            novel_high,
-            dst,
-            octants,
-            w_eff,
-            w4,
-            w2,
-            w1
-        )
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn copy_half_radix4_uninit(
-        isa: Isa,
-        novel_low: &[Gf2_128],
-        novel_high: &[Gf2_128],
-        dst: &mut [MaybeUninit<Gf2_128>],
-        w_eff: u128,
-        w: u128,
-        w0: u128,
-        w1: u128,
-    ) {
-        dispatch_gf2!(isa, copy_half_radix4_uninit_128, novel_low, novel_high, dst, w_eff, w, w0, w1)
-    }
-
-    #[inline(always)]
-    pub(crate) fn copy_half_uninit(
-        isa: Isa,
-        novel_low: &[Gf2_128],
-        novel_high: &[Gf2_128],
-        dst: &mut [MaybeUninit<Gf2_128>],
-        w_eff: u128,
-    ) {
-        dispatch_gf2!(isa, copy_half_uninit_128, novel_low, novel_high, dst, w_eff)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_butterfly_slice(
-        isa: Isa,
-        low: &mut [Gf2_128],
-        high: &mut [Gf2_128],
-        twiddle: u128,
-    ) {
-        dispatch_gf2!(isa, transpose_butterfly_slice_128, low, high, twiddle)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_from_low(isa: Isa, low: &[Gf2_128], high: &mut [Gf2_128], twiddle: u128) {
-        dispatch_gf2!(isa, transpose_from_low_128, low, high, twiddle)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_from_high(isa: Isa, low: &mut [Gf2_128], high: &mut [Gf2_128], twiddle: u128) {
-        dispatch_gf2!(isa, transpose_from_high_128, low, high, twiddle)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_radix8_steps(
-        isa: Isa,
-        values: &mut [Gf2_128],
-        base4: u128,
-        base2: u128,
-        base1: u128,
-        steps: &[[(u128, u128); 16]; 3],
-    ) {
-        dispatch_gf2!(isa, transpose_radix8_steps_128, values, base4, base2, base1, steps)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_radix8_stride8(
-        isa: Isa,
-        values: &mut [Gf2_128],
-        base4: u128,
-        base2: u128,
-        base1: u128,
-        steps: &[[(u128, u128); 16]; 3],
-    ) {
-        dispatch_gf2!(isa, transpose_radix8_stride8_128, values, base4, base2, base1, steps)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_radix8_outer(
-        isa: Isa,
-        values: &mut [Gf2_128],
-        w4: u128,
-        w2: [u128; 2],
-        w1: [u128; 4],
-    ) {
-        dispatch_gf2!(isa, transpose_radix8_outer_128, values, w4, w2, w1)
-    }
-}
-
-pub(crate) mod gf2_256 {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    use super::aarch64;
-    use super::portable;
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    use super::wasm32;
-    #[cfg(target_arch = "x86_64")]
-    use super::x86_64;
-    use crate::arch::Isa;
-    use crate::field::Gf2_256;
-    use std::mem::MaybeUninit;
-
-    #[inline(always)]
-    pub(crate) fn inner_product(isa: Isa, a: &[Gf2_256], b: &[Gf2_256]) -> Gf2_256 {
-        dispatch_gf2!(isa, inner_product_256, a, b)
-    }
-
-    #[inline(always)]
-    pub(crate) fn round_coefficients(
-        isa: Isa,
-        a_low: &[Gf2_256],
-        a_high: &[Gf2_256],
-        b_low: &[Gf2_256],
-        b_high: &[Gf2_256],
-    ) -> (Gf2_256, Gf2_256) {
-        dispatch_gf2!(isa, round_coefficients_256, a_low, a_high, b_low, b_high)
-    }
-
-    #[inline(always)]
-    pub(crate) fn fold_slice(isa: Isa, low: &mut [Gf2_256], high: &[Gf2_256], challenge: Gf2_256) {
-        dispatch_gf2!(isa, fold_slice_256, low, high, challenge)
-    }
-
-    #[inline(always)]
-    pub(crate) fn eq_extend_uninit(
-        isa: Isa,
-        low: &mut [Gf2_256],
-        high: &mut [MaybeUninit<Gf2_256>],
-        coordinate: Gf2_256,
-    ) {
-        dispatch_gf2!(isa, eq_extend_uninit_256, low, high, coordinate)
-    }
-
-    #[inline(always)]
-    pub(crate) fn add_scaled_slice(isa: Isa, dst: &mut [Gf2_256], src: &[Gf2_256], scale: Gf2_256) {
-        dispatch_gf2!(isa, add_scaled_slice_256, dst, src, scale)
-    }
-
-    #[inline(always)]
-    pub(crate) fn scale_slice(isa: Isa, dst: &mut [Gf2_256], scale: Gf2_256) {
-        dispatch_gf2!(isa, scale_slice_256, dst, scale)
-    }
-
-    #[inline(always)]
-    pub(crate) fn scale_to_uninit(
-        isa: Isa,
-        dst: &mut [MaybeUninit<Gf2_256>],
-        src: &[Gf2_256],
-        scale: Gf2_256,
-    ) {
-        dispatch_gf2!(isa, scale_to_uninit_256, dst, src, scale)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_scaled_4_slice(
-        isa: Isa,
-        dst: &mut [Gf2_256],
-        s0: &[Gf2_256],
-        w0: Gf2_256,
-        s1: &[Gf2_256],
-        w1: Gf2_256,
-        s2: &[Gf2_256],
-        w2: Gf2_256,
-        s3: &[Gf2_256],
-        w3: Gf2_256,
-    ) {
-        dispatch_gf2!(isa, add_scaled_4_slice_256, dst, s0, w0, s1, w1, s2, w2, s3, w3)
-    }
-
-    #[inline(always)]
-    pub(crate) fn eval_horner_slice(isa: Isa, coefficients: &[Gf2_256], x: Gf2_256) -> Gf2_256 {
-        dispatch_gf2!(isa, eval_horner_slice_256, coefficients, x)
-    }
-
-    #[inline(always)]
-    pub(crate) fn eval_horner_base(isa: Isa, coefficients: &[Gf2_256], x: u128) -> Gf2_256 {
-        dispatch_gf2!(isa, eval_horner_base_256, coefficients, x)
-    }
-
-    #[inline(always)]
-    pub(crate) fn add_powers_slice(isa: Isa, target: &mut [Gf2_256], x: Gf2_256, scale: Gf2_256) {
-        dispatch_gf2!(isa, add_powers_slice_256, target, x, scale)
-    }
-
-    #[inline(always)]
-    pub(crate) fn xor_slice(isa: Isa, dst: &mut [Gf2_256], src: &[Gf2_256]) {
-        dispatch_gf2!(isa, xor_slice_256, dst, src)
-    }
-
-    #[inline(always)]
-    pub(crate) fn butterfly_slice(isa: Isa, low: &mut [Gf2_256], high: &mut [Gf2_256], twiddle: u128) {
-        dispatch_gf2!(isa, butterfly_slice_256, low, high, twiddle)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn butterfly_radix4(
-        isa: Isa,
-        v0: &mut [Gf2_256],
-        v1: &mut [Gf2_256],
-        v2: &mut [Gf2_256],
-        v3: &mut [Gf2_256],
-        w: u128,
-        w0: u128,
-        w1: u128,
-    ) {
-        dispatch_gf2!(isa, butterfly_radix4_256, v0, v1, v2, v3, w, w0, w1)
-    }
-
-    #[inline(always)]
-    pub(crate) fn butterfly_radix8_steps(
-        isa: Isa,
-        values: &mut [Gf2_256],
-        base4: u128,
-        base2: u128,
-        base1: u128,
-        steps: &[[(u128, u128); 16]; 3],
-    ) {
-        dispatch_gf2!(isa, butterfly_radix8_steps_256, values, base4, base2, base1, steps)
-    }
-
-    #[inline(always)]
-    pub(crate) fn butterfly_radix8_stride8(
-        isa: Isa,
-        values: &mut [Gf2_256],
-        base4: u128,
-        base2: u128,
-        base1: u128,
-        steps: &[[(u128, u128); 16]; 3],
-    ) {
-        dispatch_gf2!(isa, butterfly_radix8_stride8_256, values, base4, base2, base1, steps)
-    }
-
-    #[inline(always)]
-    pub(crate) fn butterfly_radix8_octants(
-        isa: Isa,
-        octants: [&mut [Gf2_256]; 8],
-        w4: u128,
-        w2: [u128; 2],
-        w1: [u128; 4],
-    ) {
-        dispatch_gf2!(isa, butterfly_radix8_octants_256, octants, w4, w2, w1)
-    }
-
-    #[inline(always)]
-    pub(crate) fn butterfly_radix8_outer(
-        isa: Isa,
-        values: &mut [Gf2_256],
-        w4: u128,
-        w2_0: u128,
-        w2_1: u128,
-        w1: [u128; 4],
-    ) {
-        dispatch_gf2!(isa, butterfly_radix8_outer_256, values, w4, w2_0, w2_1, w1)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn copy_radix8_strided_uninit(
-        isa: Isa,
-        src: &[Gf2_256],
-        src_stride: usize,
-        dst: &mut [MaybeUninit<Gf2_256>],
-        dst_stride: usize,
-        len: usize,
-        tw: &[(u128, u128); 5],
-        zero_prefix: bool,
-    ) {
-        dispatch_gf2!(
-            isa,
-            copy_radix8_strided_uninit_256,
-            src,
-            src_stride,
-            dst,
-            dst_stride,
-            len,
-            tw,
-            zero_prefix
-        )
-    }
-
-    #[inline(always)]
-    pub(crate) fn copy_radix8_from_strided_uninit(
-        isa: Isa,
-        src: &[Gf2_256],
-        src_stride: usize,
-        dst: [&mut [MaybeUninit<Gf2_256>]; 8],
-        tw: &[(u128, u128); 5],
-        zero_prefix: bool,
-    ) {
-        dispatch_gf2!(isa, copy_radix8_from_strided_uninit_256, src, src_stride, dst, tw, zero_prefix)
-    }
-
-    #[inline(always)]
-    pub(crate) fn copy_radix8_to_strided_uninit(
-        isa: Isa,
-        src: [&[Gf2_256]; 8],
-        dst: &mut [MaybeUninit<Gf2_256>],
-        dst_stride: usize,
-        tw: &[(u128, u128); 5],
-        zero_prefix: bool,
-    ) {
-        dispatch_gf2!(isa, copy_radix8_to_strided_uninit_256, src, dst, dst_stride, tw, zero_prefix)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn copy_half_radix8_octants_uninit(
-        isa: Isa,
-        novel_low: [&[Gf2_256]; 8],
-        novel_high: [&[Gf2_256]; 8],
-        dst: &mut [&mut [MaybeUninit<Gf2_256>]],
-        w_eff: u128,
-        w4: u128,
-        w2: [u128; 2],
-        w1: [u128; 4],
-    ) {
-        dispatch_gf2!(isa, copy_half_radix8_octants_uninit_256, novel_low, novel_high, dst, w_eff, w4, w2, w1)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn copy_half_radix8_partial_uninit(
-        isa: Isa,
-        novel_low: &[Gf2_256],
-        novel_high: &[Gf2_256],
-        dst: &mut [MaybeUninit<Gf2_256>],
-        octants: usize,
-        w_eff: u128,
-        w4: u128,
-        w2: [u128; 2],
-        w1: [u128; 4],
-    ) {
-        dispatch_gf2!(
-            isa,
-            copy_half_radix8_partial_uninit_256,
-            novel_low,
-            novel_high,
-            dst,
-            octants,
-            w_eff,
-            w4,
-            w2,
-            w1
-        )
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn copy_half_radix4_uninit(
-        isa: Isa,
-        novel_low: &[Gf2_256],
-        novel_high: &[Gf2_256],
-        dst: &mut [MaybeUninit<Gf2_256>],
-        w_eff: u128,
-        w: u128,
-        w0: u128,
-        w1: u128,
-    ) {
-        dispatch_gf2!(isa, copy_half_radix4_uninit_256, novel_low, novel_high, dst, w_eff, w, w0, w1)
-    }
-
-    #[inline(always)]
-    pub(crate) fn copy_half_uninit(
-        isa: Isa,
-        novel_low: &[Gf2_256],
-        novel_high: &[Gf2_256],
-        dst: &mut [MaybeUninit<Gf2_256>],
-        w_eff: u128,
-    ) {
-        dispatch_gf2!(isa, copy_half_uninit_256, novel_low, novel_high, dst, w_eff)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_butterfly_slice(
-        isa: Isa,
-        low: &mut [Gf2_256],
-        high: &mut [Gf2_256],
-        twiddle: u128,
-    ) {
-        dispatch_gf2!(isa, transpose_butterfly_slice_256, low, high, twiddle)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_from_low(isa: Isa, low: &[Gf2_256], high: &mut [Gf2_256], twiddle: u128) {
-        dispatch_gf2!(isa, transpose_from_low_256, low, high, twiddle)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_from_high(isa: Isa, low: &mut [Gf2_256], high: &mut [Gf2_256], twiddle: u128) {
-        dispatch_gf2!(isa, transpose_from_high_256, low, high, twiddle)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_radix8_steps(
-        isa: Isa,
-        values: &mut [Gf2_256],
-        base4: u128,
-        base2: u128,
-        base1: u128,
-        steps: &[[(u128, u128); 16]; 3],
-    ) {
-        dispatch_gf2!(isa, transpose_radix8_steps_256, values, base4, base2, base1, steps)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_radix8_stride8(
-        isa: Isa,
-        values: &mut [Gf2_256],
-        base4: u128,
-        base2: u128,
-        base1: u128,
-        steps: &[[(u128, u128); 16]; 3],
-    ) {
-        dispatch_gf2!(isa, transpose_radix8_stride8_256, values, base4, base2, base1, steps)
-    }
-
-    #[inline(always)]
-    pub(crate) fn transpose_radix8_outer(
-        isa: Isa,
-        values: &mut [Gf2_256],
-        w4: u128,
-        w2: [u128; 2],
-        w1: [u128; 4],
-    ) {
-        dispatch_gf2!(isa, transpose_radix8_outer_256, values, w4, w2, w1)
-    }
-}
-
 #[inline(always)]
 fn is_same<A: 'static, B: 'static>() -> bool {
     TypeId::of::<A>() == TypeId::of::<B>()
@@ -855,10 +180,10 @@ fn cast_slice_of_uninit_mut<'a, 'b, F: 'static, T: 'static>(
 #[inline(always)]
 pub(crate) fn inner_product<F: Field>(isa: Isa, a: &[F], b: &[F]) -> F {
     if is_same::<F, Gf2_128>() {
-        return cast_val(gf2_128::inner_product(isa, cast_slice(a), cast_slice(b)));
+        return cast_val(dispatch_gf2!(isa, inner_product_128, cast_slice(a), cast_slice(b)));
     }
     if is_same::<F, Gf2_256>() {
-        return cast_val(gf2_256::inner_product(isa, cast_slice(a), cast_slice(b)));
+        return cast_val(dispatch_gf2!(isa, inner_product_256, cast_slice(a), cast_slice(b)));
     }
     F::inner_product_slice(a, b)
 }
@@ -872,22 +197,24 @@ pub(crate) fn round_coefficients<F: Field>(
     b_high: &[F],
 ) -> (F, F) {
     if is_same::<F, Gf2_128>() {
-        let (c, q) = gf2_128::round_coefficients(
+        let (c, q) = dispatch_gf2!(
             isa,
+            round_coefficients_128,
             cast_slice(a_low),
             cast_slice(a_high),
             cast_slice(b_low),
-            cast_slice(b_high),
+            cast_slice(b_high)
         );
         return (cast_val(c), cast_val(q));
     }
     if is_same::<F, Gf2_256>() {
-        let (c, q) = gf2_256::round_coefficients(
+        let (c, q) = dispatch_gf2!(
             isa,
+            round_coefficients_256,
             cast_slice(a_low),
             cast_slice(a_high),
             cast_slice(b_low),
-            cast_slice(b_high),
+            cast_slice(b_high)
         );
         return (cast_val(c), cast_val(q));
     }
@@ -897,11 +224,11 @@ pub(crate) fn round_coefficients<F: Field>(
 #[inline(always)]
 pub(crate) fn fold_slice<F: Field>(isa: Isa, low: &mut [F], high: &[F], challenge: F) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::fold_slice(isa, cast_slice_mut(low), cast_slice(high), cast_val(challenge));
+        dispatch_gf2!(isa, fold_slice_128, cast_slice_mut(low), cast_slice(high), cast_val(challenge));
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::fold_slice(isa, cast_slice_mut(low), cast_slice(high), cast_val(challenge));
+        dispatch_gf2!(isa, fold_slice_256, cast_slice_mut(low), cast_slice(high), cast_val(challenge));
         return;
     }
     F::fold_slice(low, high, challenge);
@@ -915,11 +242,23 @@ pub(crate) fn eq_extend_uninit<F: Field>(
     coordinate: F,
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::eq_extend_uninit(isa, cast_slice_mut(low), cast_uninit_mut(high), cast_val(coordinate));
+        dispatch_gf2!(
+            isa,
+            eq_extend_uninit_128,
+            cast_slice_mut(low),
+            cast_uninit_mut(high),
+            cast_val(coordinate)
+        );
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::eq_extend_uninit(isa, cast_slice_mut(low), cast_uninit_mut(high), cast_val(coordinate));
+        dispatch_gf2!(
+            isa,
+            eq_extend_uninit_256,
+            cast_slice_mut(low),
+            cast_uninit_mut(high),
+            cast_val(coordinate)
+        );
         return;
     }
     F::eq_extend_uninit(low, high, coordinate);
@@ -928,11 +267,11 @@ pub(crate) fn eq_extend_uninit<F: Field>(
 #[inline(always)]
 pub(crate) fn add_scaled_slice<F: Field>(isa: Isa, dst: &mut [F], src: &[F], scale: F) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::add_scaled_slice(isa, cast_slice_mut(dst), cast_slice(src), cast_val(scale));
+        dispatch_gf2!(isa, add_scaled_slice_128, cast_slice_mut(dst), cast_slice(src), cast_val(scale));
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::add_scaled_slice(isa, cast_slice_mut(dst), cast_slice(src), cast_val(scale));
+        dispatch_gf2!(isa, add_scaled_slice_256, cast_slice_mut(dst), cast_slice(src), cast_val(scale));
         return;
     }
     F::add_scaled_slice(dst, src, scale);
@@ -941,11 +280,11 @@ pub(crate) fn add_scaled_slice<F: Field>(isa: Isa, dst: &mut [F], src: &[F], sca
 #[inline(always)]
 pub(crate) fn scale_slice<F: Field>(isa: Isa, dst: &mut [F], scale: F) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::scale_slice(isa, cast_slice_mut(dst), cast_val(scale));
+        dispatch_gf2!(isa, scale_slice_128, cast_slice_mut(dst), cast_val(scale));
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::scale_slice(isa, cast_slice_mut(dst), cast_val(scale));
+        dispatch_gf2!(isa, scale_slice_256, cast_slice_mut(dst), cast_val(scale));
         return;
     }
     F::scale_slice(dst, scale);
@@ -954,11 +293,11 @@ pub(crate) fn scale_slice<F: Field>(isa: Isa, dst: &mut [F], scale: F) {
 #[inline(always)]
 pub(crate) fn scale_to_uninit<F: Field>(isa: Isa, dst: &mut [MaybeUninit<F>], src: &[F], scale: F) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::scale_to_uninit(isa, cast_uninit_mut(dst), cast_slice(src), cast_val(scale));
+        dispatch_gf2!(isa, scale_to_uninit_128, cast_uninit_mut(dst), cast_slice(src), cast_val(scale));
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::scale_to_uninit(isa, cast_uninit_mut(dst), cast_slice(src), cast_val(scale));
+        dispatch_gf2!(isa, scale_to_uninit_256, cast_uninit_mut(dst), cast_slice(src), cast_val(scale));
         return;
     }
     F::scale_to_uninit(dst, src, scale);
@@ -979,8 +318,9 @@ pub(crate) fn add_scaled_4_slice<F: Field>(
     w3: F,
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::add_scaled_4_slice(
+        dispatch_gf2!(
             isa,
+            add_scaled_4_slice_128,
             cast_slice_mut(dst),
             cast_slice(s0),
             cast_val(w0),
@@ -989,13 +329,14 @@ pub(crate) fn add_scaled_4_slice<F: Field>(
             cast_slice(s2),
             cast_val(w2),
             cast_slice(s3),
-            cast_val(w3),
+            cast_val(w3)
         );
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::add_scaled_4_slice(
+        dispatch_gf2!(
             isa,
+            add_scaled_4_slice_256,
             cast_slice_mut(dst),
             cast_slice(s0),
             cast_val(w0),
@@ -1004,7 +345,7 @@ pub(crate) fn add_scaled_4_slice<F: Field>(
             cast_slice(s2),
             cast_val(w2),
             cast_slice(s3),
-            cast_val(w3),
+            cast_val(w3)
         );
         return;
     }
@@ -1015,10 +356,10 @@ pub(crate) fn add_scaled_4_slice<F: Field>(
 pub(crate) fn eval_horner_slice<F: Field>(isa: Isa, coefficients: &[F], x: F) -> F {
     if is_same::<F, Gf2_128>() {
         let x128: Gf2_128 = cast_val(x);
-        return cast_val(gf2_128::eval_horner_base(isa, cast_slice(coefficients), x128.0));
+        return cast_val(dispatch_gf2!(isa, eval_horner_base_128, cast_slice(coefficients), x128.0));
     }
     if is_same::<F, Gf2_256>() {
-        return cast_val(gf2_256::eval_horner_slice(isa, cast_slice(coefficients), cast_val(x)));
+        return cast_val(dispatch_gf2!(isa, eval_horner_slice_256, cast_slice(coefficients), cast_val(x)));
     }
     F::eval_horner_slice(coefficients, x)
 }
@@ -1026,11 +367,11 @@ pub(crate) fn eval_horner_slice<F: Field>(isa: Isa, coefficients: &[F], x: F) ->
 #[inline(always)]
 pub(crate) fn add_powers_slice<F: Field>(isa: Isa, target: &mut [F], x: F, scale: F) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::add_powers_slice(isa, cast_slice_mut(target), cast_val(x), cast_val(scale));
+        dispatch_gf2!(isa, add_powers_slice_128, cast_slice_mut(target), cast_val(x), cast_val(scale));
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::add_powers_slice(isa, cast_slice_mut(target), cast_val(x), cast_val(scale));
+        dispatch_gf2!(isa, add_powers_slice_256, cast_slice_mut(target), cast_val(x), cast_val(scale));
         return;
     }
     F::add_powers_slice(target, x, scale);
@@ -1039,11 +380,11 @@ pub(crate) fn add_powers_slice<F: Field>(isa: Isa, target: &mut [F], x: F, scale
 #[inline(always)]
 pub(crate) fn xor_slice<F: Field>(isa: Isa, dst: &mut [F], src: &[F]) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::xor_slice(isa, cast_slice_mut(dst), cast_slice(src));
+        dispatch_gf2!(isa, xor_slice_128, cast_slice_mut(dst), cast_slice(src));
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::xor_slice(isa, cast_slice_mut(dst), cast_slice(src));
+        dispatch_gf2!(isa, xor_slice_256, cast_slice_mut(dst), cast_slice(src));
         return;
     }
     F::xor_slice(dst, src);
@@ -1052,10 +393,10 @@ pub(crate) fn xor_slice<F: Field>(isa: Isa, dst: &mut [F], src: &[F]) {
 #[inline(always)]
 pub(crate) fn eval_horner_base<F: BinaryField>(isa: Isa, coefficients: &[F], x: u128) -> F {
     if is_same::<F, Gf2_128>() {
-        return cast_val(gf2_128::eval_horner_base(isa, cast_slice(coefficients), x));
+        return cast_val(dispatch_gf2!(isa, eval_horner_base_128, cast_slice(coefficients), x));
     }
     if is_same::<F, Gf2_256>() {
-        return cast_val(gf2_256::eval_horner_base(isa, cast_slice(coefficients), x));
+        return cast_val(dispatch_gf2!(isa, eval_horner_base_256, cast_slice(coefficients), x));
     }
     generic::eval_horner_base(coefficients, x)
 }
@@ -1063,11 +404,11 @@ pub(crate) fn eval_horner_base<F: BinaryField>(isa: Isa, coefficients: &[F], x: 
 #[inline(always)]
 pub(crate) fn butterfly_slice<F: BinaryField>(isa: Isa, low: &mut [F], high: &mut [F], twiddle: u128) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::butterfly_slice(isa, cast_slice_mut(low), cast_slice_mut(high), twiddle);
+        dispatch_gf2!(isa, butterfly_slice_128, cast_slice_mut(low), cast_slice_mut(high), twiddle);
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::butterfly_slice(isa, cast_slice_mut(low), cast_slice_mut(high), twiddle);
+        dispatch_gf2!(isa, butterfly_slice_256, cast_slice_mut(low), cast_slice_mut(high), twiddle);
         return;
     }
     generic::butterfly_slice(low, high, twiddle);
@@ -1086,28 +427,30 @@ pub(crate) fn butterfly_radix4<F: BinaryField>(
     w1: u128,
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::butterfly_radix4(
+        dispatch_gf2!(
             isa,
+            butterfly_radix4_128,
             cast_slice_mut(v0),
             cast_slice_mut(v1),
             cast_slice_mut(v2),
             cast_slice_mut(v3),
             w,
             w0,
-            w1,
+            w1
         );
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::butterfly_radix4(
+        dispatch_gf2!(
             isa,
+            butterfly_radix4_256,
             cast_slice_mut(v0),
             cast_slice_mut(v1),
             cast_slice_mut(v2),
             cast_slice_mut(v3),
             w,
             w0,
-            w1,
+            w1
         );
         return;
     }
@@ -1124,11 +467,11 @@ pub(crate) fn butterfly_radix8_steps<F: BinaryField>(
     steps: &[[(u128, u128); 16]; 3],
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::butterfly_radix8_steps(isa, cast_slice_mut(values), base4, base2, base1, steps);
+        dispatch_gf2!(isa, butterfly_radix8_steps_128, cast_slice_mut(values), base4, base2, base1, steps);
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::butterfly_radix8_steps(isa, cast_slice_mut(values), base4, base2, base1, steps);
+        dispatch_gf2!(isa, butterfly_radix8_steps_256, cast_slice_mut(values), base4, base2, base1, steps);
         return;
     }
     generic::radix8_steps::<F, false>(values, base4, base2, base1, steps);
@@ -1144,11 +487,11 @@ pub(crate) fn butterfly_radix8_stride8<F: BinaryField>(
     steps: &[[(u128, u128); 16]; 3],
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::butterfly_radix8_stride8(isa, cast_slice_mut(values), base4, base2, base1, steps);
+        dispatch_gf2!(isa, butterfly_radix8_stride8_128, cast_slice_mut(values), base4, base2, base1, steps);
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::butterfly_radix8_stride8(isa, cast_slice_mut(values), base4, base2, base1, steps);
+        dispatch_gf2!(isa, butterfly_radix8_stride8_256, cast_slice_mut(values), base4, base2, base1, steps);
         return;
     }
     generic::radix8_stride8::<F, false>(values, base4, base2, base1, steps);
@@ -1163,11 +506,11 @@ pub(crate) fn butterfly_radix8_octants<F: BinaryField>(
     w1: [u128; 4],
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::butterfly_radix8_octants(isa, cast_array8_mut(octants), w4, w2, w1);
+        dispatch_gf2!(isa, butterfly_radix8_octants_128, cast_array8_mut(octants), w4, w2, w1);
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::butterfly_radix8_octants(isa, cast_array8_mut(octants), w4, w2, w1);
+        dispatch_gf2!(isa, butterfly_radix8_octants_256, cast_array8_mut(octants), w4, w2, w1);
         return;
     }
     generic::butterfly_radix8_octants(octants, w4, w2, w1);
@@ -1183,11 +526,11 @@ pub(crate) fn butterfly_radix8_outer<F: BinaryField>(
     w1: [u128; 4],
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::butterfly_radix8_outer(isa, cast_slice_mut(values), w4, w2_0, w2_1, w1);
+        dispatch_gf2!(isa, butterfly_radix8_outer_128, cast_slice_mut(values), w4, w2_0, w2_1, w1);
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::butterfly_radix8_outer(isa, cast_slice_mut(values), w4, w2_0, w2_1, w1);
+        dispatch_gf2!(isa, butterfly_radix8_outer_256, cast_slice_mut(values), w4, w2_0, w2_1, w1);
         return;
     }
     generic::butterfly_radix8_outer(values, w4, w2_0, w2_1, w1);
@@ -1206,28 +549,30 @@ pub(crate) fn copy_radix8_strided_uninit<F: BinaryField>(
     zero_prefix: bool,
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::copy_radix8_strided_uninit(
+        dispatch_gf2!(
             isa,
+            copy_radix8_strided_uninit_128,
             cast_slice(src),
             src_stride,
             cast_uninit_mut(dst),
             dst_stride,
             len,
             tw,
-            zero_prefix,
+            zero_prefix
         );
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::copy_radix8_strided_uninit(
+        dispatch_gf2!(
             isa,
+            copy_radix8_strided_uninit_256,
             cast_slice(src),
             src_stride,
             cast_uninit_mut(dst),
             dst_stride,
             len,
             tw,
-            zero_prefix,
+            zero_prefix
         );
         return;
     }
@@ -1244,24 +589,26 @@ pub(crate) fn copy_radix8_from_strided_uninit<F: BinaryField>(
     zero_prefix: bool,
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::copy_radix8_from_strided_uninit(
+        dispatch_gf2!(
             isa,
+            copy_radix8_from_strided_uninit_128,
             cast_slice(src),
             src_stride,
             cast_array8_uninit_mut(dst),
             tw,
-            zero_prefix,
+            zero_prefix
         );
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::copy_radix8_from_strided_uninit(
+        dispatch_gf2!(
             isa,
+            copy_radix8_from_strided_uninit_256,
             cast_slice(src),
             src_stride,
             cast_array8_uninit_mut(dst),
             tw,
-            zero_prefix,
+            zero_prefix
         );
         return;
     }
@@ -1278,24 +625,26 @@ pub(crate) fn copy_radix8_to_strided_uninit<F: BinaryField>(
     zero_prefix: bool,
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::copy_radix8_to_strided_uninit(
+        dispatch_gf2!(
             isa,
+            copy_radix8_to_strided_uninit_128,
             cast_array8_ref(src),
             cast_uninit_mut(dst),
             dst_stride,
             tw,
-            zero_prefix,
+            zero_prefix
         );
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::copy_radix8_to_strided_uninit(
+        dispatch_gf2!(
             isa,
+            copy_radix8_to_strided_uninit_256,
             cast_array8_ref(src),
             cast_uninit_mut(dst),
             dst_stride,
             tw,
-            zero_prefix,
+            zero_prefix
         );
         return;
     }
@@ -1315,28 +664,30 @@ pub(crate) fn copy_half_radix8_octants_uninit<F: BinaryField>(
     w1: [u128; 4],
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::copy_half_radix8_octants_uninit(
+        dispatch_gf2!(
             isa,
+            copy_half_radix8_octants_uninit_128,
             cast_array8_ref(novel_low),
             cast_array8_ref(novel_high),
             cast_slice_of_uninit_mut(dst),
             w_eff,
             w4,
             w2,
-            w1,
+            w1
         );
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::copy_half_radix8_octants_uninit(
+        dispatch_gf2!(
             isa,
+            copy_half_radix8_octants_uninit_256,
             cast_array8_ref(novel_low),
             cast_array8_ref(novel_high),
             cast_slice_of_uninit_mut(dst),
             w_eff,
             w4,
             w2,
-            w1,
+            w1
         );
         return;
     }
@@ -1357,8 +708,9 @@ pub(crate) fn copy_half_radix8_partial_uninit<F: BinaryField>(
     w1: [u128; 4],
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::copy_half_radix8_partial_uninit(
+        dispatch_gf2!(
             isa,
+            copy_half_radix8_partial_uninit_128,
             cast_slice(novel_low),
             cast_slice(novel_high),
             cast_uninit_mut(dst),
@@ -1366,13 +718,14 @@ pub(crate) fn copy_half_radix8_partial_uninit<F: BinaryField>(
             w_eff,
             w4,
             w2,
-            w1,
+            w1
         );
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::copy_half_radix8_partial_uninit(
+        dispatch_gf2!(
             isa,
+            copy_half_radix8_partial_uninit_256,
             cast_slice(novel_low),
             cast_slice(novel_high),
             cast_uninit_mut(dst),
@@ -1380,7 +733,7 @@ pub(crate) fn copy_half_radix8_partial_uninit<F: BinaryField>(
             w_eff,
             w4,
             w2,
-            w1,
+            w1
         );
         return;
     }
@@ -1400,28 +753,30 @@ pub(crate) fn copy_half_radix4_uninit<F: BinaryField>(
     w1: u128,
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::copy_half_radix4_uninit(
+        dispatch_gf2!(
             isa,
+            copy_half_radix4_uninit_128,
             cast_slice(novel_low),
             cast_slice(novel_high),
             cast_uninit_mut(dst),
             w_eff,
             w,
             w0,
-            w1,
+            w1
         );
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::copy_half_radix4_uninit(
+        dispatch_gf2!(
             isa,
+            copy_half_radix4_uninit_256,
             cast_slice(novel_low),
             cast_slice(novel_high),
             cast_uninit_mut(dst),
             w_eff,
             w,
             w0,
-            w1,
+            w1
         );
         return;
     }
@@ -1437,22 +792,24 @@ pub(crate) fn copy_half_uninit<F: BinaryField>(
     w_eff: u128,
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::copy_half_uninit(
+        dispatch_gf2!(
             isa,
+            copy_half_uninit_128,
             cast_slice(novel_low),
             cast_slice(novel_high),
             cast_uninit_mut(dst),
-            w_eff,
+            w_eff
         );
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::copy_half_uninit(
+        dispatch_gf2!(
             isa,
+            copy_half_uninit_256,
             cast_slice(novel_low),
             cast_slice(novel_high),
             cast_uninit_mut(dst),
-            w_eff,
+            w_eff
         );
         return;
     }
@@ -1467,11 +824,11 @@ pub(crate) fn transpose_butterfly_slice<F: BinaryField>(
     twiddle: u128,
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::transpose_butterfly_slice(isa, cast_slice_mut(low), cast_slice_mut(high), twiddle);
+        dispatch_gf2!(isa, transpose_butterfly_slice_128, cast_slice_mut(low), cast_slice_mut(high), twiddle);
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::transpose_butterfly_slice(isa, cast_slice_mut(low), cast_slice_mut(high), twiddle);
+        dispatch_gf2!(isa, transpose_butterfly_slice_256, cast_slice_mut(low), cast_slice_mut(high), twiddle);
         return;
     }
     generic::transpose_butterfly_slice(low, high, twiddle);
@@ -1480,11 +837,11 @@ pub(crate) fn transpose_butterfly_slice<F: BinaryField>(
 #[inline(always)]
 pub(crate) fn transpose_from_low<F: BinaryField>(isa: Isa, low: &[F], high: &mut [F], twiddle: u128) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::transpose_from_low(isa, cast_slice(low), cast_slice_mut(high), twiddle);
+        dispatch_gf2!(isa, transpose_from_low_128, cast_slice(low), cast_slice_mut(high), twiddle);
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::transpose_from_low(isa, cast_slice(low), cast_slice_mut(high), twiddle);
+        dispatch_gf2!(isa, transpose_from_low_256, cast_slice(low), cast_slice_mut(high), twiddle);
         return;
     }
     generic::transpose_from_low(low, high, twiddle);
@@ -1493,11 +850,11 @@ pub(crate) fn transpose_from_low<F: BinaryField>(isa: Isa, low: &[F], high: &mut
 #[inline(always)]
 pub(crate) fn transpose_from_high<F: BinaryField>(isa: Isa, low: &mut [F], high: &mut [F], twiddle: u128) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::transpose_from_high(isa, cast_slice_mut(low), cast_slice_mut(high), twiddle);
+        dispatch_gf2!(isa, transpose_from_high_128, cast_slice_mut(low), cast_slice_mut(high), twiddle);
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::transpose_from_high(isa, cast_slice_mut(low), cast_slice_mut(high), twiddle);
+        dispatch_gf2!(isa, transpose_from_high_256, cast_slice_mut(low), cast_slice_mut(high), twiddle);
         return;
     }
     generic::transpose_from_high(low, high, twiddle);
@@ -1513,11 +870,11 @@ pub(crate) fn transpose_radix8_steps<F: BinaryField>(
     steps: &[[(u128, u128); 16]; 3],
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::transpose_radix8_steps(isa, cast_slice_mut(values), base4, base2, base1, steps);
+        dispatch_gf2!(isa, transpose_radix8_steps_128, cast_slice_mut(values), base4, base2, base1, steps);
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::transpose_radix8_steps(isa, cast_slice_mut(values), base4, base2, base1, steps);
+        dispatch_gf2!(isa, transpose_radix8_steps_256, cast_slice_mut(values), base4, base2, base1, steps);
         return;
     }
     generic::radix8_steps::<F, true>(values, base4, base2, base1, steps);
@@ -1533,11 +890,11 @@ pub(crate) fn transpose_radix8_stride8<F: BinaryField>(
     steps: &[[(u128, u128); 16]; 3],
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::transpose_radix8_stride8(isa, cast_slice_mut(values), base4, base2, base1, steps);
+        dispatch_gf2!(isa, transpose_radix8_stride8_128, cast_slice_mut(values), base4, base2, base1, steps);
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::transpose_radix8_stride8(isa, cast_slice_mut(values), base4, base2, base1, steps);
+        dispatch_gf2!(isa, transpose_radix8_stride8_256, cast_slice_mut(values), base4, base2, base1, steps);
         return;
     }
     generic::radix8_stride8::<F, true>(values, base4, base2, base1, steps);
@@ -1552,11 +909,11 @@ pub(crate) fn transpose_radix8_outer<F: BinaryField>(
     w1: [u128; 4],
 ) {
     if is_same::<F, Gf2_128>() {
-        gf2_128::transpose_radix8_outer(isa, cast_slice_mut(values), w4, w2, w1);
+        dispatch_gf2!(isa, transpose_radix8_outer_128, cast_slice_mut(values), w4, w2, w1);
         return;
     }
     if is_same::<F, Gf2_256>() {
-        gf2_256::transpose_radix8_outer(isa, cast_slice_mut(values), w4, w2, w1);
+        dispatch_gf2!(isa, transpose_radix8_outer_256, cast_slice_mut(values), w4, w2, w1);
         return;
     }
     generic::transpose_radix8_outer(values, w4, w2, w1);

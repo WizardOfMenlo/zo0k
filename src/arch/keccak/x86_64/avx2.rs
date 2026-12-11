@@ -13,11 +13,6 @@ macro_rules! rol {
 }
 
 #[inline(always)]
-fn is_available() -> bool {
-    std::arch::is_x86_feature_detected!("avx2")
-}
-
-#[inline(always)]
 unsafe fn xor(a: V, b: V) -> V {
     unsafe { _mm256_xor_si256(a, b) }
 }

@@ -323,11 +323,8 @@ pub(crate) struct Meter {
     pow_proven: [OnceLock<std::result::Result<(), String>>; limits::HASHES],
 }
 
+#[cfg_attr(not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))), allow(dead_code))]
 impl Meter {
-    #[cfg_attr(
-        not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))),
-        allow(dead_code)
-    )]
     pub(crate) fn new() -> Self {
         let meter = Self {
             dispatches: AtomicU64::new(0),
@@ -351,10 +348,6 @@ impl Meter {
         self.retired.load(Ordering::Relaxed)
     }
 
-    #[cfg_attr(
-        not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))),
-        allow(dead_code)
-    )]
     pub(crate) fn alive(&self) -> Result<()> {
         if self.is_retired() {
             return Err(Error::Device("the gpu is retired".into()));
@@ -362,10 +355,6 @@ impl Meter {
         Ok(())
     }
 
-    #[cfg_attr(
-        not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))),
-        allow(dead_code)
-    )]
     pub(crate) fn complete(&self) -> Result<()> {
         let fail_from = self.fail_from.load(Ordering::Relaxed);
         let mut index = self.dispatches.load(Ordering::Relaxed);
@@ -391,18 +380,10 @@ impl Meter {
         self.retired.store(true, Ordering::Relaxed);
     }
 
-    #[cfg_attr(
-        not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))),
-        allow(dead_code)
-    )]
     pub(crate) fn poisoned(&self) -> bool {
         self.poison_build.load(Ordering::Relaxed)
     }
 
-    #[cfg_attr(
-        not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))),
-        allow(dead_code)
-    )]
     pub(crate) fn loses(&self) -> bool {
         self.dispatches() >= self.lose_from.load(Ordering::Relaxed)
     }

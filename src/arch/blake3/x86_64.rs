@@ -48,7 +48,6 @@ macro_rules! dispatch_width {
 }
 
 pub(crate) fn hash_parents(isa: Isa, key: &[u32; 8], children: &[Digest], out: &mut [Digest]) -> usize {
-    assert!(isa.is_supported());
     assert!(out.len() == children.len().div_ceil(2));
     let mut done = 0;
     for &width in widths(isa) {
@@ -65,7 +64,6 @@ pub(crate) fn hash_batch(
     input_len: usize,
     out: &mut [Digest],
 ) -> usize {
-    assert!(isa.is_supported());
     assert!(inputs.len() == input_len * out.len());
     if input_len == 0 || input_len > HASH_BATCH_CHUNKS_MAX * CHUNK_LEN {
         return 0;
@@ -87,7 +85,6 @@ pub(crate) fn compress_chunks(
     flags: u32,
     out: &mut [[u32; 8]],
 ) -> usize {
-    assert!(isa.is_supported());
     assert!(chunks.len() == out.len() * CHUNK_LEN);
     let mut done = 0;
     for &width in widths(isa) {
@@ -133,7 +130,6 @@ pub(crate) fn find_pow_nonce(
     start: u64,
     count: usize,
 ) -> Option<u64> {
-    assert!(isa.is_supported());
     assert!(bits <= 64 && (count == 0 || start <= u64::MAX - (count as u64 - 1)));
     if count == 0 {
         return None;

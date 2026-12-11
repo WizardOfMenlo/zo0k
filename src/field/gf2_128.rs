@@ -1,6 +1,6 @@
 use super::{BinaryField, Field, binary_inverse, impl_binary_field_operators};
 use crate::arch::Isa;
-use crate::arch::gf2::{self, gf2_128 as kernel};
+use crate::arch::gf2;
 use std::fmt;
 use std::mem::MaybeUninit;
 use std::ops::{Add, Mul};
@@ -56,7 +56,7 @@ impl Field for Gf2_128 {
     }
 
     fn inner_product_slice(a: &[Self], b: &[Self]) -> Self {
-        kernel::inner_product(Isa::detect(), a, b)
+        gf2::inner_product(Isa::detect(), a, b)
     }
 
     fn round_coefficients_slice(
@@ -65,27 +65,27 @@ impl Field for Gf2_128 {
         b_low: &[Self],
         b_high: &[Self],
     ) -> (Self, Self) {
-        kernel::round_coefficients(Isa::detect(), a_low, a_high, b_low, b_high)
+        gf2::round_coefficients(Isa::detect(), a_low, a_high, b_low, b_high)
     }
 
     fn fold_slice(low: &mut [Self], high: &[Self], challenge: Self) {
-        kernel::fold_slice(Isa::detect(), low, high, challenge);
+        gf2::fold_slice(Isa::detect(), low, high, challenge);
     }
 
     fn eq_extend_uninit(low: &mut [Self], high: &mut [MaybeUninit<Self>], coordinate: Self) {
-        kernel::eq_extend_uninit(Isa::detect(), low, high, coordinate);
+        gf2::eq_extend_uninit(Isa::detect(), low, high, coordinate);
     }
 
     fn add_scaled_slice(dst: &mut [Self], src: &[Self], scale: Self) {
-        kernel::add_scaled_slice(Isa::detect(), dst, src, scale);
+        gf2::add_scaled_slice(Isa::detect(), dst, src, scale);
     }
 
     fn scale_slice(dst: &mut [Self], scale: Self) {
-        kernel::scale_slice(Isa::detect(), dst, scale);
+        gf2::scale_slice(Isa::detect(), dst, scale);
     }
 
     fn scale_to_uninit(dst: &mut [MaybeUninit<Self>], src: &[Self], scale: Self) {
-        kernel::scale_to_uninit(Isa::detect(), dst, src, scale);
+        gf2::scale_to_uninit(Isa::detect(), dst, src, scale);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -100,19 +100,19 @@ impl Field for Gf2_128 {
         s3: &[Self],
         w3: Self,
     ) {
-        kernel::add_scaled_4_slice(Isa::detect(), dst, s0, w0, s1, w1, s2, w2, s3, w3);
+        gf2::add_scaled_4_slice(Isa::detect(), dst, s0, w0, s1, w1, s2, w2, s3, w3);
     }
 
     fn eval_horner_slice(coefficients: &[Self], x: Self) -> Self {
-        kernel::eval_horner_base(Isa::detect(), coefficients, x.0)
+        gf2::eval_horner_base(Isa::detect(), coefficients, x.0)
     }
 
     fn add_powers_slice(target: &mut [Self], x: Self, scale: Self) {
-        kernel::add_powers_slice(Isa::detect(), target, x, scale);
+        gf2::add_powers_slice(Isa::detect(), target, x, scale);
     }
 
     fn xor_slice(dst: &mut [Self], src: &[Self]) {
-        kernel::xor_slice(Isa::detect(), dst, src);
+        gf2::xor_slice(Isa::detect(), dst, src);
     }
 }
 

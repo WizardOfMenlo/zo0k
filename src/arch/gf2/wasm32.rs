@@ -125,10 +125,6 @@ impl Lane128 for WasmSimd128Lane {
     type W = Self;
 
     #[inline(always)]
-    unsafe fn pack_v(v: v128) -> v128 {
-        v
-    }
-    #[inline(always)]
     unsafe fn zero() -> v128 {
         u64x2_splat(0)
     }

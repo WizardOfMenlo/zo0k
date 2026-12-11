@@ -2,6 +2,7 @@ use super::portable::{
     self, BLOCK_LEN, CHUNK_END, CHUNK_LEN, CHUNK_START, CV_STACK_LEN_MAX, IV, KEYED_HASH, MSG_SCHEDULE,
     OUT_LEN, PARENT, ROOT,
 };
+use crate::hash::Digest;
 use std::arch::aarch64::*;
 
 type V = uint32x4_t;
@@ -777,7 +778,7 @@ pub unsafe fn compress_4_chunks(
 
 #[inline(never)]
 #[target_feature(enable = "neon")]
-pub unsafe fn keyed_hash_parent_8x(key: &[u32; 8], children: &[[u8; 32]; 16], out: &mut [[u8; OUT_LEN]; 8]) {
+unsafe fn keyed_hash_parent_8x(key: &[u32; 8], children: &[[u8; 32]; 16], out: &mut [[u8; OUT_LEN]; 8]) {
     const { assert!(BLOCK_LEN == 64 && OUT_LEN == 32) };
     unsafe {
         let rot8 = vld1q_u8(ROT8_MASK.as_ptr());
@@ -814,7 +815,7 @@ pub unsafe fn keyed_hash_parent_8x(key: &[u32; 8], children: &[[u8; 32]; 16], ou
 
 #[inline(never)]
 #[target_feature(enable = "neon")]
-pub unsafe fn keyed_hash_parent_4x(key: &[u32; 8], children: &[[u8; 32]; 8], out: &mut [[u8; OUT_LEN]; 4]) {
+unsafe fn keyed_hash_parent_4x(key: &[u32; 8], children: &[[u8; 32]; 8], out: &mut [[u8; OUT_LEN]; 4]) {
     const { assert!(BLOCK_LEN == 64 && OUT_LEN == 32) };
     unsafe {
         let rot8 = vld1q_u8(ROT8_MASK.as_ptr());
@@ -1040,7 +1041,7 @@ unsafe fn keyed_hash_8x_multi(key: &[u32; 8], inputs: &[&[u8]; 8], out: &mut [[u
 
 #[inline(never)]
 #[target_feature(enable = "neon")]
-pub unsafe fn keyed_hash_8x(key: &[u32; 8], inputs: [&[u8]; 8], out: &mut [[u8; OUT_LEN]; 8]) {
+unsafe fn keyed_hash_8x(key: &[u32; 8], inputs: [&[u8]; 8], out: &mut [[u8; OUT_LEN]; 8]) {
     let len = inputs[0].len();
     assert!(inputs.iter().all(|s| s.len() == len));
     if len > CHUNK_LEN {
@@ -1058,15 +1059,9 @@ pub unsafe fn keyed_hash_8x(key: &[u32; 8], inputs: [&[u8]; 8], out: &mut [[u8; 
 
 #[inline(never)]
 #[target_feature(enable = "neon")]
-pub unsafe fn keyed_hash_4x(key: &[u32; 8], inputs: [&[u8]; 4], out: &mut [[u8; OUT_LEN]; 4]) {
+unsafe fn keyed_hash_4x(key: &[u32; 8], inputs: [&[u8]; 4], out: &mut [[u8; OUT_LEN]; 4]) {
     let len = inputs[0].len();
-    assert!(inputs.iter().all(|s| s.len() == len));
-    if len > CHUNK_LEN {
-        for (dst, input) in out.iter_mut().zip(inputs) {
-            *dst = portable::keyed_hash_one(key, input);
-        }
-        return;
-    }
+    assert!(len <= CHUNK_LEN && inputs.iter().all(|s| s.len() == len));
     unsafe {
         let rot8 = vld1q_u8(ROT8_MASK.as_ptr());
         let zero = vdupq_n_u32(0);
@@ -1101,6 +1096,57 @@ pub unsafe fn keyed_hash_4x(key: &[u32; 8], inputs: [&[u8]; 4], out: &mut [[u8; 
         }
         store_4_digests(&cv, out);
     }
+}
+
+pub(crate) unsafe fn hash_parents(key: &[u32; 8], children: &[Digest], out: &mut [Digest]) -> usize {
+    assert!(out.len() == children.len().div_ceil(2));
+    let (c8, c_rem8) = children.as_chunks::<16>();
+    let (o8, o_rem8) = out.split_at_mut(c8.len() * 8);
+    for (grp, dst) in c8.iter().zip(o8.as_chunks_mut::<8>().0.iter_mut()) {
+        unsafe { keyed_hash_parent_8x(key, grp, dst) };
+    }
+    let (c4, _) = c_rem8.as_chunks::<8>();
+    let (o4, _) = o_rem8.split_at_mut(c4.len() * 4);
+    for (grp, dst) in c4.iter().zip(o4.as_chunks_mut::<4>().0.iter_mut()) {
+        unsafe { keyed_hash_parent_4x(key, grp, dst) };
+    }
+    let done = c8.len() * 8 + c4.len() * 4;
+    assert!(done <= children.len() / 2);
+    done
+}
+
+pub(crate) unsafe fn hash_batch(
+    key: &[u32; 8],
+    inputs: &[u8],
+    input_len: usize,
+    out: &mut [Digest],
+) -> usize {
+    assert!(inputs.len() == input_len * out.len());
+    let (o8, o_rem8) = out.as_chunks_mut::<8>();
+    let mut offset = 0;
+    for dst in o8.iter_mut() {
+        let slices = std::array::from_fn(|i| {
+            let s = offset + i * input_len;
+            &inputs[s..s + input_len]
+        });
+        unsafe { keyed_hash_8x(key, slices, dst) };
+        offset += 8 * input_len;
+    }
+    let mut done = o8.len() * 8;
+    if input_len <= CHUNK_LEN {
+        let (o4, _) = o_rem8.as_chunks_mut::<4>();
+        for dst in o4.iter_mut() {
+            let slices = std::array::from_fn(|i| {
+                let s = offset + i * input_len;
+                &inputs[s..s + input_len]
+            });
+            unsafe { keyed_hash_4x(key, slices, dst) };
+            offset += 4 * input_len;
+        }
+        done += o4.len() * 4;
+    }
+    assert!(done <= out.len() && offset == done * input_len);
+    done
 }
 
 #[inline]

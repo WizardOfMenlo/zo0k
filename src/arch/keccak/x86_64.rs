@@ -24,14 +24,13 @@ fn runs_four_ways(isa: Isa) -> bool {
 }
 
 pub(crate) fn node_pairs(isa: Isa, key_lanes: &[u64; 4], children: &[Digest], out: &mut [Digest]) -> usize {
-    assert!(isa.is_supported());
     assert!(out.len() == children.len().div_ceil(2));
     let mut done = 0;
     if runs_eight_ways(isa) {
-        done += avx512::node_pairs(key_lanes, children, out);
+        done += unsafe { avx512::node_pairs(key_lanes, children, out) };
     }
     if runs_four_ways(isa) {
-        done += avx2::node_pairs(key_lanes, &children[2 * done..], &mut out[done..]);
+        done += unsafe { avx2::node_pairs(key_lanes, &children[2 * done..], &mut out[done..]) };
     }
     assert!(done <= children.len() / 2);
     done
@@ -44,14 +43,14 @@ pub(crate) fn hash_batch(
     input_len: usize,
     out: &mut [Digest],
 ) -> usize {
-    assert!(isa.is_supported());
     assert!(inputs.len() == input_len * out.len());
     let mut done = 0;
     if runs_eight_ways(isa) {
-        done += avx512::hash_batch(key_lanes, inputs, input_len, out);
+        done += unsafe { avx512::hash_batch(key_lanes, inputs, input_len, out) };
     }
     if runs_four_ways(isa) {
-        done += avx2::hash_batch(key_lanes, &inputs[done * input_len..], input_len, &mut out[done..]);
+        done +=
+            unsafe { avx2::hash_batch(key_lanes, &inputs[done * input_len..], input_len, &mut out[done..]) };
     }
     assert!(done <= out.len());
     done
@@ -65,21 +64,22 @@ pub(crate) fn find_pow_nonce(
     start: u64,
     count: usize,
 ) -> Option<u64> {
-    assert!(isa.is_supported());
     assert!(bits <= 64 && (count == 0 || start <= u64::MAX - (count as u64 - 1)));
     let (mut from, mut left) = (start, count);
     if runs_eight_ways(isa) {
-        let wide = left - left % avx512::WAYS;
-        if let Some(nonce) = avx512::find_pow_nonce(key_lanes, seed, bits, from, wide) {
+        let groups = left / avx512::WAYS;
+        if let Some(nonce) = unsafe { avx512::find_pow_nonce(key_lanes, seed, bits, from, groups) } {
             return Some(nonce);
         }
+        let wide = groups * avx512::WAYS;
         (from, left) = (from.wrapping_add(wide as u64), left - wide);
     }
     if runs_four_ways(isa) {
-        let wide = left - left % avx2::WAYS;
-        if let Some(nonce) = avx2::find_pow_nonce(key_lanes, seed, bits, from, wide) {
+        let groups = left / avx2::WAYS;
+        if let Some(nonce) = unsafe { avx2::find_pow_nonce(key_lanes, seed, bits, from, groups) } {
             return Some(nonce);
         }
+        let wide = groups * avx2::WAYS;
         (from, left) = (from.wrapping_add(wide as u64), left - wide);
     }
     assert!(left <= count && from.wrapping_sub(start) == (count - left) as u64);

@@ -149,10 +149,20 @@ macro_rules! define_keccak_wide_kernels {
 
         #[inline(never)]
         $(#[$attr])+
-        unsafe fn node_pairs_impl(key_lanes: &[u64; KEY_LANES], children: &[Digest], out: &mut [Digest]) {
-            assert!(out.len() % WAYS == 0 && children.len() == 2 * out.len());
+        pub(crate) unsafe fn node_pairs(
+            key_lanes: &[u64; KEY_LANES],
+            children: &[Digest],
+            out: &mut [Digest],
+        ) -> usize {
+            assert!(out.len() == children.len().div_ceil(2));
+            let done = children.len() / (2 * WAYS) * WAYS;
+            if done == 0 {
+                return 0;
+            }
             let keyed = unsafe { keyed_state(key_lanes) };
-            for (pairs, parents) in children.chunks_exact(2 * WAYS).zip(out.chunks_exact_mut(WAYS)) {
+            for (pairs, parents) in
+                children[..2 * done].chunks_exact(2 * WAYS).zip(out[..done].chunks_exact_mut(WAYS))
+            {
                 let mut state = keyed;
                 unsafe {
                     absorb_lanes(&mut state, KEY_LANES, 2 * KEY_LANES, pairs.as_ptr().cast(), 2 * OUT_LEN);
@@ -162,24 +172,30 @@ macro_rules! define_keccak_wide_kernels {
                     squeeze(&state, parents);
                 }
             }
+            assert!(done % WAYS == 0 && 2 * done <= children.len());
+            done
         }
 
         #[inline(never)]
         $(#[$attr])+
-        unsafe fn hash_batch_impl(
+        pub(crate) unsafe fn hash_batch(
             key_lanes: &[u64; KEY_LANES],
             inputs: &[u8],
             input_len: usize,
             out: &mut [Digest],
-        ) {
-            assert!(out.len() % WAYS == 0 && inputs.len() == input_len * out.len());
+        ) -> usize {
+            assert!(inputs.len() == input_len * out.len());
+            let done = out.len() / WAYS * WAYS;
+            if done == 0 {
+                return 0;
+            }
             let (blocks_full, tail_len) = match input_len.checked_sub(FIRST_PAYLOAD_BYTES) {
                 Some(later_bytes) => (1 + later_bytes / RATE_BYTES, later_bytes % RATE_BYTES),
                 None => (0, input_len),
             };
             assert!(tail_len < RATE_BYTES && (blocks_full > 0 || tail_len < FIRST_PAYLOAD_BYTES));
             let keyed = unsafe { keyed_state(key_lanes) };
-            for (group, digests) in out.chunks_exact_mut(WAYS).enumerate() {
+            for (group, digests) in out[..done].chunks_exact_mut(WAYS).enumerate() {
                 let group_inputs = &inputs[group * WAYS * input_len..(group + 1) * WAYS * input_len];
                 let mut state = keyed;
                 let (mut lane_start, mut offset) = (KEY_LANES, 0);
@@ -200,19 +216,24 @@ macro_rules! define_keccak_wide_kernels {
                     squeeze(&state, digests);
                 }
             }
+            assert!(done % WAYS == 0 && done <= out.len());
+            done
         }
 
         #[inline(never)]
         $(#[$attr])+
-        unsafe fn find_pow_nonce_impl(
+        pub(crate) unsafe fn find_pow_nonce(
             key_lanes: &[u64; KEY_LANES],
             seed: &[u8; 32],
             bits: u32,
             start: u64,
             groups: usize,
         ) -> Option<u64> {
-            assert!(bits <= 64 && groups >= 1);
-            assert!(start <= u64::MAX - (groups * WAYS - 1) as u64);
+            assert!(bits <= 64);
+            assert!(groups == 0 || start <= u64::MAX - (groups * WAYS - 1) as u64);
+            if groups == 0 {
+                return None;
+            }
             let filter_bits = bits.min(POW_FILTER_BITS_MAX).saturating_sub(1);
             let filter = if filter_bits == 0 { 0 } else { (u64::MAX << (64 - filter_bits)).swap_bytes() };
             assert!(filter_bits < POW_FILTER_BITS_MAX && filter >> POW_FILTER_BITS_MAX == 0);
@@ -240,56 +261,6 @@ macro_rules! define_keccak_wide_kernels {
                 }
             }
             None
-        }
-
-        pub(crate) fn node_pairs(
-            key_lanes: &[u64; KEY_LANES],
-            children: &[Digest],
-            out: &mut [Digest],
-        ) -> usize {
-            assert!(is_available());
-            assert!(out.len() >= children.len() / 2);
-            let done = children.len() / (2 * WAYS) * WAYS;
-            if done > 0 {
-                unsafe { node_pairs_impl(key_lanes, &children[..2 * done], &mut out[..done]) };
-            }
-            assert!(done % WAYS == 0 && 2 * done <= children.len());
-            done
-        }
-
-        pub(crate) fn hash_batch(
-            key_lanes: &[u64; KEY_LANES],
-            inputs: &[u8],
-            input_len: usize,
-            out: &mut [Digest],
-        ) -> usize {
-            assert!(is_available());
-            assert!(inputs.len() == input_len * out.len());
-            let done = out.len() / WAYS * WAYS;
-            if done > 0 {
-                let wide_inputs = &inputs[..done * input_len];
-                unsafe { hash_batch_impl(key_lanes, wide_inputs, input_len, &mut out[..done]) };
-            }
-            assert!(done % WAYS == 0 && done <= out.len());
-            done
-        }
-
-        pub(crate) fn find_pow_nonce(
-            key_lanes: &[u64; KEY_LANES],
-            seed: &[u8; 32],
-            bits: u32,
-            start: u64,
-            count: usize,
-        ) -> Option<u64> {
-            assert!(is_available());
-            assert!(bits <= 64 && count % WAYS == 0);
-            assert!(count == 0 || start <= u64::MAX - (count as u64 - 1));
-            if count == 0 {
-                return None;
-            }
-            let found = unsafe { find_pow_nonce_impl(key_lanes, seed, bits, start, count / WAYS) };
-            assert!(found.is_none_or(|nonce| nonce >= start && nonce - start < count as u64));
-            found
         }
     };
 }

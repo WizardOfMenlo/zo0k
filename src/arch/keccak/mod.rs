@@ -50,41 +50,6 @@ pub fn keccak256_with_key_lanes(isa: Isa, key_lanes: &[u64; 4], input: &[u8]) ->
 }
 
 #[inline(always)]
-pub fn keccak256_node_pair(
-    isa: Isa,
-    key_lanes: &[u64; 4],
-    left: &[u8; 32],
-    right: &[u8; 32],
-) -> [u8; OUT_LEN] {
-    portable::keccak256_node_pair(key_lanes, left, right, permute_fn(isa))
-}
-
-#[inline(always)]
-pub fn keccak256_node_pair_2x(
-    isa: Isa,
-    key_lanes: &[u64; 4],
-    children: &[[u8; 32]; 4],
-) -> [[u8; OUT_LEN]; 2] {
-    assert!(isa.is_supported());
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if isa == Isa::NeonAesSha3 {
-        return unsafe { aarch64::keccak256_node_pair_2x(key_lanes, children) };
-    }
-    portable::keccak256_node_pair_2x(key_lanes, children, portable::keccak_f1600)
-}
-
-#[inline(always)]
-pub fn keccak256_domain_2x(isa: Isa, key_lanes: &[u64; 4], in0: &[u8], in1: &[u8]) -> [[u8; OUT_LEN]; 2] {
-    assert!(isa.is_supported());
-    assert!(in0.len() == in1.len());
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if isa == Isa::NeonAesSha3 {
-        return unsafe { aarch64::keccak256_domain_2x(key_lanes, in0, in1) };
-    }
-    portable::keccak256_domain_2x(key_lanes, in0, in1, portable::keccak_f1600)
-}
-
-#[inline(always)]
 pub fn hash_challenge_lanes(isa: Isa, key_lanes: &[u64; 4], seed: &[u8; 32], counter: u64) -> [u8; OUT_LEN] {
     portable::hash_challenge_lanes(key_lanes, seed, counter, permute_fn(isa))
 }
@@ -115,7 +80,7 @@ pub fn find_pow_nonce(
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if isa != Isa::Portable {
-        return wasm32::find_pow_nonce(isa, key_lanes, seed, bits, start, count);
+        return wasm32::find_pow_nonce(key_lanes, seed, bits, start, count);
     }
     portable::find_pow_nonce(key_lanes, seed, bits, start, count)
 }
@@ -150,15 +115,20 @@ pub fn hash_rows_direct<F: Field>(
 #[inline(always)]
 fn wide_parents(isa: Isa, key_lanes: &[u64; 4], children: &[Digest], out: &mut [Digest]) -> usize {
     assert!(out.len() == children.len().div_ceil(2));
+    let mut done = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if isa == Isa::NeonAesSha3 {
+        done = unsafe { aarch64::node_pairs(key_lanes, children, out) };
+    }
     #[cfg(target_arch = "x86_64")]
-    let done = x86_64::node_pairs(isa, key_lanes, children, out);
+    if isa != Isa::Portable {
+        done = x86_64::node_pairs(isa, key_lanes, children, out);
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let done = wasm32::node_pairs(isa, key_lanes, children, out);
-    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
-    let done = {
-        let _ = (isa, key_lanes);
-        0
-    };
+    if isa != Isa::Portable {
+        done = wasm32::node_pairs(key_lanes, children, out);
+    }
+    let _ = (isa, key_lanes, &mut done);
     assert!(done <= children.len() / 2);
     done
 }
@@ -166,15 +136,20 @@ fn wide_parents(isa: Isa, key_lanes: &[u64; 4], children: &[Digest], out: &mut [
 #[inline(always)]
 fn wide_batch(isa: Isa, key_lanes: &[u64; 4], inputs: &[u8], input_len: usize, out: &mut [Digest]) -> usize {
     assert!(inputs.len() == input_len * out.len());
+    let mut done = 0;
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if isa == Isa::NeonAesSha3 {
+        done = unsafe { aarch64::hash_batch(key_lanes, inputs, input_len, out) };
+    }
     #[cfg(target_arch = "x86_64")]
-    let done = x86_64::hash_batch(isa, key_lanes, inputs, input_len, out);
+    if isa != Isa::Portable {
+        done = x86_64::hash_batch(isa, key_lanes, inputs, input_len, out);
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let done = wasm32::hash_batch(isa, key_lanes, inputs, input_len, out);
-    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
-    let done = {
-        let _ = (isa, key_lanes);
-        0
-    };
+    if isa != Isa::Portable {
+        done = wasm32::hash_batch(key_lanes, inputs, input_len, out);
+    }
+    let _ = (isa, key_lanes, &mut done);
     assert!(done <= out.len());
     done
 }
@@ -183,19 +158,15 @@ pub fn hash_nodes(isa: Isa, key_lanes: &[u64; 4], children: &[Digest], out: &mut
     assert!(out.len() == children.len().div_ceil(2));
     assert!(isa.is_supported());
     let done = wide_parents(isa, key_lanes, children, out);
-    let (children, out) = (&children[2 * done..], &mut out[done..]);
-    let (c2, c_rem2) = children.as_chunks::<4>();
-    let (o2, o_rem2) = out.split_at_mut(c2.len() * 2);
-    for (grp, dst) in c2.iter().zip(o2.as_chunks_mut::<2>().0.iter_mut()) {
-        *dst = keccak256_node_pair_2x(isa, key_lanes, grp);
-    }
-    let (pairs, single) = c_rem2.as_chunks::<2>();
-    assert!(o_rem2.len() == pairs.len() + single.len());
-    for (pair, dst) in pairs.iter().zip(o_rem2.iter_mut()) {
-        *dst = keccak256_node_pair(isa, key_lanes, &pair[0], &pair[1]);
+    let permute = permute_fn(isa);
+    let (pairs, single) = children[2 * done..].as_chunks::<2>();
+    let rem = &mut out[done..];
+    assert!(rem.len() == pairs.len() + single.len());
+    for (pair, dst) in pairs.iter().zip(rem.iter_mut()) {
+        *dst = portable::keccak256_node_pair(key_lanes, &pair[0], &pair[1], permute);
     }
     if let Some(last) = single.first() {
-        o_rem2[pairs.len()] = keccak256_with_key_lanes(isa, key_lanes, last);
+        rem[pairs.len()] = portable::keccak256_with_key_lanes(key_lanes, last, permute);
     }
 }
 
@@ -209,17 +180,10 @@ pub fn hash_equal_len_batch(
     assert!(inputs.len() == input_len * out.len());
     assert!(isa.is_supported());
     let done = wide_batch(isa, key_lanes, inputs, input_len, out);
-    let (inputs, out) = (&inputs[done * input_len..], &mut out[done..]);
-    let (o2, o_rem2) = out.as_chunks_mut::<2>();
-    let mut offset = 0;
-    for dst in o2 {
-        let s0 = &inputs[offset..offset + input_len];
-        let s1 = &inputs[offset + input_len..offset + 2 * input_len];
-        *dst = keccak256_domain_2x(isa, key_lanes, s0, s1);
-        offset += 2 * input_len;
-    }
-    for dst in o_rem2 {
-        *dst = keccak256_with_key_lanes(isa, key_lanes, &inputs[offset..offset + input_len]);
+    let permute = permute_fn(isa);
+    let mut offset = done * input_len;
+    for dst in &mut out[done..] {
+        *dst = portable::keccak256_with_key_lanes(key_lanes, &inputs[offset..offset + input_len], permute);
         offset += input_len;
     }
     assert!(offset == inputs.len());

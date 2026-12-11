@@ -1,7 +1,6 @@
 use super::portable::{
     self, BLOCK_LEN, CHUNK_END, CHUNK_LEN, CHUNK_START, IV, KEYED_HASH, MSG_SCHEDULE, ROOT,
 };
-use crate::arch::Isa;
 use crate::hash::Digest;
 use std::arch::wasm32::*;
 
@@ -224,12 +223,8 @@ fn nonce_lanes(first: u64) -> (v128, v128) {
 }
 
 #[inline(never)]
-pub(crate) fn hash_parents(isa: Isa, key: &[u32; 8], children: &[Digest], out: &mut [Digest]) -> usize {
-    assert!(isa.is_supported());
+pub(crate) fn hash_parents(key: &[u32; 8], children: &[Digest], out: &mut [Digest]) -> usize {
     assert!(out.len() == children.len().div_ceil(2));
-    if isa != Isa::WasmSimd128 {
-        return 0;
-    }
     let (mask, key_lanes) = (rot8_mask(), broadcast(key));
     let mut done = 0;
     for (group, digests) in children.as_chunks::<{ 2 * WAYS }>().0.iter().zip(out.as_chunks_mut::<WAYS>().0) {
@@ -243,16 +238,9 @@ pub(crate) fn hash_parents(isa: Isa, key: &[u32; 8], children: &[Digest], out: &
 }
 
 #[inline(never)]
-pub(crate) fn hash_batch(
-    isa: Isa,
-    key: &[u32; 8],
-    inputs: &[u8],
-    input_len: usize,
-    out: &mut [Digest],
-) -> usize {
-    assert!(isa.is_supported());
+pub(crate) fn hash_batch(key: &[u32; 8], inputs: &[u8], input_len: usize, out: &mut [Digest]) -> usize {
     assert!(inputs.len() == input_len * out.len());
-    if isa != Isa::WasmSimd128 || input_len == 0 || input_len > CHUNK_LEN {
+    if input_len == 0 || input_len > CHUNK_LEN {
         return 0;
     }
     let full_blocks = (input_len - 1) / BLOCK_LEN;
@@ -284,16 +272,14 @@ pub(crate) fn hash_batch(
 
 #[inline(never)]
 pub(crate) fn find_pow_nonce(
-    isa: Isa,
     key: &[u32; 8],
     seed: &[u8; 32],
     bits: u32,
     start: u64,
     count: usize,
 ) -> Option<u64> {
-    assert!(isa.is_supported());
     assert!(bits <= 64 && (count == 0 || start <= u64::MAX - (count as u64 - 1)));
-    if isa != Isa::WasmSimd128 || bits == 0 {
+    if bits == 0 {
         return portable::find_pow_nonce(key, seed, bits, start, count);
     }
     let filter_bits = bits.min(POW_FILTER_BITS_MAX) - 1;

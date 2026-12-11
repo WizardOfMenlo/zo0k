@@ -1,7 +1,7 @@
 use super::lane128::{
     Acc128, KernelHooks, Lane128, Mul128, Mul256, WideAcc256, radix8_8lanes_compact, radix8_8lanes_partial,
     radix8_8lanes_twiddles, radix8_8lanes_zero_prefix, reduce_256, reduce_lm, square_128, square_256,
-    strided_rows, strided_rows_mut, transpose_butterfly_step_v, transpose_radix8_8lanes_compact,
+    strided_rows_mut, transpose_butterfly_step_v, transpose_radix8_8lanes_compact,
     transpose_radix8_8lanes_twiddles, wide_butterfly, wide_copy_scale, wide_radix4, wide_radix8_twiddles,
     wide_radix8_zero_prefix, wide_scale, wide_xor,
 };
@@ -1188,7 +1188,61 @@ pub(crate) unsafe fn copy_radix8_pure_partial_body<L: Lane128>(
 }
 
 #[inline(always)]
-pub(crate) unsafe fn copy_radix8_strided_8_zero_body<L: Lane128>(
+unsafe fn copy_radix8_rows<L: Lane128, const ZERO_PREFIX: bool>(
+    src_rows: [*const Gf2_256; 8],
+    dst_rows: [*mut Gf2_256; 8],
+    len: usize,
+    tw: &[(u128, u128); 5],
+) {
+    assert!(len >= 1);
+    unsafe {
+        let [m4, m2_0, m1_0, p2, p4] = load_tw5::<L>(tw);
+        let m2_1 = m2_0.xor(p2);
+        let m1_1 = m1_0.xor(p2);
+        let m1_2 = m1_0.xor(p4);
+        let m1_3 = m1_1.xor(p4);
+        let m2 = [m2_0, m2_1];
+        let m1 = [m1_0, m1_1, m1_2, m1_3];
+        let (src_limbs, dst_limbs) =
+            (src_rows.map(<*const Gf2_256>::cast), dst_rows.map(<*mut Gf2_256>::cast));
+        let limbs = if ZERO_PREFIX {
+            wide_radix8_zero_prefix::<L>(src_limbs, dst_limbs, 2 * len, m2_1, m1_1, m1_2, m1_3)
+        } else {
+            wide_radix8_twiddles::<L, false>(src_limbs, dst_limbs, 2 * len, m4, m2, m1)
+        };
+        let mut base = elements_done(limbs, len);
+        assert!(base <= len);
+        for _ in 0..(len - base).div_ceil(64) {
+            let end = (base + 64).min(len);
+            for i in base..end {
+                let mut v0: [L::V; 8] = std::array::from_fn(|k| L::load((*src_rows[k].add(i)).0));
+                if ZERO_PREFIX {
+                    radix8_8lanes_zero_prefix(&mut v0, m2_1, m1_1, m1_2, m1_3);
+                } else {
+                    radix8_8lanes_twiddles(&mut v0, m4, m2, m1);
+                }
+                for (k, &val) in v0.iter().enumerate() {
+                    std::ptr::write(&raw mut (*dst_rows[k].add(i)).0, L::store(val));
+                }
+            }
+            for i in base..end {
+                let mut v1: [L::V; 8] = std::array::from_fn(|k| L::load((*src_rows[k].add(i)).1));
+                if ZERO_PREFIX {
+                    radix8_8lanes_zero_prefix(&mut v1, m2_1, m1_1, m1_2, m1_3);
+                } else {
+                    radix8_8lanes_twiddles(&mut v1, m4, m2, m1);
+                }
+                for (k, &val) in v1.iter().enumerate() {
+                    std::ptr::write(&raw mut (*dst_rows[k].add(i)).1, L::store(val));
+                }
+            }
+            base = end;
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn copy_radix8_strided_8_body<L: Lane128, const ZERO_PREFIX: bool>(
     src: &[Gf2_256],
     src_stride: usize,
     dst: &mut [MaybeUninit<Gf2_256>],
@@ -1198,88 +1252,20 @@ pub(crate) unsafe fn copy_radix8_strided_8_zero_body<L: Lane128>(
 ) {
     assert!(len == 0 || 7 * src_stride + len <= src.len());
     assert!(len == 0 || 7 * dst_stride + len <= dst.len());
+    if len == 0 {
+        return;
+    }
     unsafe {
-        let [_, m2_0, m1_0, p2, p4] = load_tw5::<L>(tw);
-        let m2_1 = m2_0.xor(p2);
-        let m1_1 = m1_0.xor(p2);
-        let m1_2 = m1_0.xor(p4);
-        let m1_3 = m1_1.xor(p4);
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr().cast::<Gf2_256>();
-        let (src_rows, dst_rows) = (
-            strided_rows(sp.cast(), 2 * src_stride, 2 * len),
-            strided_rows_mut(dp.cast(), 2 * dst_stride, 2 * len),
-        );
-        let limbs = wide_radix8_zero_prefix::<L>(src_rows, dst_rows, 2 * len, m2_1, m1_1, m1_2, m1_3);
-        let mut base = elements_done(limbs, len);
-        for _ in 0..(len - base).div_ceil(64) {
-            let end = (base + 64).min(len);
-            for i in base..end {
-                let mut v0: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).0));
-                radix8_8lanes_zero_prefix(&mut v0, m2_1, m1_1, m1_2, m1_3);
-                for (k, &val) in v0.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp.add(k * dst_stride + i)).0, L::store(val));
-                }
-            }
-            for i in base..end {
-                let mut v1: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).1));
-                radix8_8lanes_zero_prefix(&mut v1, m2_1, m1_1, m1_2, m1_3);
-                for (k, &val) in v1.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp.add(k * dst_stride + i)).1, L::store(val));
-                }
-            }
-            base = end;
-        }
+        let src_rows: [*const Gf2_256; 8] = std::array::from_fn(|k| sp.add(k * src_stride));
+        let dst_rows: [*mut Gf2_256; 8] = std::array::from_fn(|k| dp.add(k * dst_stride));
+        copy_radix8_rows::<L, ZERO_PREFIX>(src_rows, dst_rows, len, tw);
     }
 }
 
 #[inline(always)]
-pub(crate) unsafe fn copy_radix8_strided_8_nonzero_body<L: Lane128>(
-    src: &[Gf2_256],
-    src_stride: usize,
-    dst: &mut [MaybeUninit<Gf2_256>],
-    dst_stride: usize,
-    len: usize,
-    tw: &[(u128, u128); 5],
-) {
-    assert!(len == 0 || 7 * src_stride + len <= src.len());
-    assert!(len == 0 || 7 * dst_stride + len <= dst.len());
-    unsafe {
-        let [m4, m2_0, m1_0, p2, p4] = load_tw5::<L>(tw);
-        let m2 = [m2_0, m2_0.xor(p2)];
-        let m1_1 = m1_0.xor(p2);
-        let m1 = [m1_0, m1_1, m1_0.xor(p4), m1_1.xor(p4)];
-        let sp = src.as_ptr();
-        let dp = dst.as_mut_ptr().cast::<Gf2_256>();
-        let (src_rows, dst_rows) = (
-            strided_rows(sp.cast(), 2 * src_stride, 2 * len),
-            strided_rows_mut(dp.cast(), 2 * dst_stride, 2 * len),
-        );
-        let limbs = wide_radix8_twiddles::<L, false>(src_rows, dst_rows, 2 * len, m4, m2, m1);
-        let mut base = elements_done(limbs, len);
-        for _ in 0..(len - base).div_ceil(64) {
-            let end = (base + 64).min(len);
-            for i in base..end {
-                let mut v0: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).0));
-                radix8_8lanes_twiddles(&mut v0, m4, m2, m1);
-                for (k, &val) in v0.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp.add(k * dst_stride + i)).0, L::store(val));
-                }
-            }
-            for i in base..end {
-                let mut v1: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).1));
-                radix8_8lanes_twiddles(&mut v1, m4, m2, m1);
-                for (k, &val) in v1.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp.add(k * dst_stride + i)).1, L::store(val));
-                }
-            }
-            base = end;
-        }
-    }
-}
-
-#[inline(always)]
-pub(crate) unsafe fn copy_radix8_from_strided_zero_body<L: Lane128>(
+pub(crate) unsafe fn copy_radix8_from_strided_body<L: Lane128, const ZERO_PREFIX: bool>(
     src: &[Gf2_256],
     src_stride: usize,
     dst: [&mut [MaybeUninit<Gf2_256>]; 8],
@@ -1288,83 +1274,19 @@ pub(crate) unsafe fn copy_radix8_from_strided_zero_body<L: Lane128>(
     let len = dst[0].len();
     assert!(dst.iter().all(|s| s.len() == len));
     assert!(len == 0 || 7 * src_stride + len <= src.len());
+    if len == 0 {
+        return;
+    }
     unsafe {
-        let [_, m2_0, m1_0, p2, p4] = load_tw5::<L>(tw);
-        let m2_1 = m2_0.xor(p2);
-        let m1_1 = m1_0.xor(p2);
-        let m1_2 = m1_0.xor(p4);
-        let m1_3 = m1_1.xor(p4);
         let sp = src.as_ptr();
-        let dp: [*mut Gf2_256; 8] = std::array::from_fn(|k| dst[k].as_mut_ptr().cast());
-        let (src_rows, dst_rows) =
-            (strided_rows(sp.cast(), 2 * src_stride, 2 * len), dp.map(<*mut Gf2_256>::cast));
-        let limbs = wide_radix8_zero_prefix::<L>(src_rows, dst_rows, 2 * len, m2_1, m1_1, m1_2, m1_3);
-        let mut base = elements_done(limbs, len);
-        for _ in 0..(len - base).div_ceil(64) {
-            let end = (base + 64).min(len);
-            for i in base..end {
-                let mut v0: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).0));
-                radix8_8lanes_zero_prefix(&mut v0, m2_1, m1_1, m1_2, m1_3);
-                for (k, &val) in v0.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp[k].add(i)).0, L::store(val));
-                }
-            }
-            for i in base..end {
-                let mut v1: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).1));
-                radix8_8lanes_zero_prefix(&mut v1, m2_1, m1_1, m1_2, m1_3);
-                for (k, &val) in v1.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp[k].add(i)).1, L::store(val));
-                }
-            }
-            base = end;
-        }
+        let src_rows: [*const Gf2_256; 8] = std::array::from_fn(|k| sp.add(k * src_stride));
+        let dst_rows: [*mut Gf2_256; 8] = std::array::from_fn(|k| dst[k].as_mut_ptr().cast());
+        copy_radix8_rows::<L, ZERO_PREFIX>(src_rows, dst_rows, len, tw);
     }
 }
 
 #[inline(always)]
-pub(crate) unsafe fn copy_radix8_from_strided_nonzero_body<L: Lane128>(
-    src: &[Gf2_256],
-    src_stride: usize,
-    dst: [&mut [MaybeUninit<Gf2_256>]; 8],
-    tw: &[(u128, u128); 5],
-) {
-    let len = dst[0].len();
-    assert!(dst.iter().all(|s| s.len() == len));
-    assert!(len == 0 || 7 * src_stride + len <= src.len());
-    unsafe {
-        let [m4, m2_0, m1_0, p2, p4] = load_tw5::<L>(tw);
-        let m2 = [m2_0, m2_0.xor(p2)];
-        let m1_1 = m1_0.xor(p2);
-        let m1 = [m1_0, m1_1, m1_0.xor(p4), m1_1.xor(p4)];
-        let sp = src.as_ptr();
-        let dp: [*mut Gf2_256; 8] = std::array::from_fn(|k| dst[k].as_mut_ptr().cast());
-        let (src_rows, dst_rows) =
-            (strided_rows(sp.cast(), 2 * src_stride, 2 * len), dp.map(<*mut Gf2_256>::cast));
-        let limbs = wide_radix8_twiddles::<L, false>(src_rows, dst_rows, 2 * len, m4, m2, m1);
-        let mut base = elements_done(limbs, len);
-        for _ in 0..(len - base).div_ceil(64) {
-            let end = (base + 64).min(len);
-            for i in base..end {
-                let mut v0: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).0));
-                radix8_8lanes_twiddles(&mut v0, m4, m2, m1);
-                for (k, &val) in v0.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp[k].add(i)).0, L::store(val));
-                }
-            }
-            for i in base..end {
-                let mut v1: [L::V; 8] = std::array::from_fn(|k| L::load((*sp.add(k * src_stride + i)).1));
-                radix8_8lanes_twiddles(&mut v1, m4, m2, m1);
-                for (k, &val) in v1.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp[k].add(i)).1, L::store(val));
-                }
-            }
-            base = end;
-        }
-    }
-}
-
-#[inline(always)]
-pub(crate) unsafe fn copy_radix8_to_strided_zero_body<L: Lane128>(
+pub(crate) unsafe fn copy_radix8_to_strided_body<L: Lane128, const ZERO_PREFIX: bool>(
     src: [&[Gf2_256]; 8],
     dst: &mut [MaybeUninit<Gf2_256>],
     dst_stride: usize,
@@ -1373,78 +1295,14 @@ pub(crate) unsafe fn copy_radix8_to_strided_zero_body<L: Lane128>(
     let len = src[0].len();
     assert!(src.iter().all(|s| s.len() == len));
     assert!(len == 0 || 7 * dst_stride + len <= dst.len());
-    unsafe {
-        let [_, m2_0, m1_0, p2, p4] = load_tw5::<L>(tw);
-        let m2_1 = m2_0.xor(p2);
-        let m1_1 = m1_0.xor(p2);
-        let m1_2 = m1_0.xor(p4);
-        let m1_3 = m1_1.xor(p4);
-        let sp: [*const Gf2_256; 8] = std::array::from_fn(|k| src[k].as_ptr());
-        let dp = dst.as_mut_ptr().cast::<Gf2_256>();
-        let (src_rows, dst_rows) =
-            (sp.map(<*const Gf2_256>::cast), strided_rows_mut(dp.cast(), 2 * dst_stride, 2 * len));
-        let limbs = wide_radix8_zero_prefix::<L>(src_rows, dst_rows, 2 * len, m2_1, m1_1, m1_2, m1_3);
-        let mut base = elements_done(limbs, len);
-        for _ in 0..(len - base).div_ceil(64) {
-            let end = (base + 64).min(len);
-            for i in base..end {
-                let mut v0: [L::V; 8] = std::array::from_fn(|k| L::load((*sp[k].add(i)).0));
-                radix8_8lanes_zero_prefix(&mut v0, m2_1, m1_1, m1_2, m1_3);
-                for (k, &val) in v0.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp.add(k * dst_stride + i)).0, L::store(val));
-                }
-            }
-            for i in base..end {
-                let mut v1: [L::V; 8] = std::array::from_fn(|k| L::load((*sp[k].add(i)).1));
-                radix8_8lanes_zero_prefix(&mut v1, m2_1, m1_1, m1_2, m1_3);
-                for (k, &val) in v1.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp.add(k * dst_stride + i)).1, L::store(val));
-                }
-            }
-            base = end;
-        }
+    if len == 0 {
+        return;
     }
-}
-
-#[inline(always)]
-pub(crate) unsafe fn copy_radix8_to_strided_nonzero_body<L: Lane128>(
-    src: [&[Gf2_256]; 8],
-    dst: &mut [MaybeUninit<Gf2_256>],
-    dst_stride: usize,
-    tw: &[(u128, u128); 5],
-) {
-    let len = src[0].len();
-    assert!(src.iter().all(|s| s.len() == len));
-    assert!(len == 0 || 7 * dst_stride + len <= dst.len());
     unsafe {
-        let [m4, m2_0, m1_0, p2, p4] = load_tw5::<L>(tw);
-        let m2 = [m2_0, m2_0.xor(p2)];
-        let m1_1 = m1_0.xor(p2);
-        let m1 = [m1_0, m1_1, m1_0.xor(p4), m1_1.xor(p4)];
-        let sp: [*const Gf2_256; 8] = std::array::from_fn(|k| src[k].as_ptr());
         let dp = dst.as_mut_ptr().cast::<Gf2_256>();
-        let (src_rows, dst_rows) =
-            (sp.map(<*const Gf2_256>::cast), strided_rows_mut(dp.cast(), 2 * dst_stride, 2 * len));
-        let limbs = wide_radix8_twiddles::<L, false>(src_rows, dst_rows, 2 * len, m4, m2, m1);
-        let mut base = elements_done(limbs, len);
-        for _ in 0..(len - base).div_ceil(64) {
-            let end = (base + 64).min(len);
-            for i in base..end {
-                let mut v0: [L::V; 8] = std::array::from_fn(|k| L::load((*sp[k].add(i)).0));
-                radix8_8lanes_twiddles(&mut v0, m4, m2, m1);
-                for (k, &val) in v0.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp.add(k * dst_stride + i)).0, L::store(val));
-                }
-            }
-            for i in base..end {
-                let mut v1: [L::V; 8] = std::array::from_fn(|k| L::load((*sp[k].add(i)).1));
-                radix8_8lanes_twiddles(&mut v1, m4, m2, m1);
-                for (k, &val) in v1.iter().enumerate() {
-                    std::ptr::write(&raw mut (*dp.add(k * dst_stride + i)).1, L::store(val));
-                }
-            }
-            base = end;
-        }
+        let src_rows: [*const Gf2_256; 8] = std::array::from_fn(|k| src[k].as_ptr());
+        let dst_rows: [*mut Gf2_256; 8] = std::array::from_fn(|k| dp.add(k * dst_stride));
+        copy_radix8_rows::<L, ZERO_PREFIX>(src_rows, dst_rows, len, tw);
     }
 }
 
@@ -1539,9 +1397,9 @@ unsafe fn copy_half_radix8_short_high<L: Lane128, H: KernelHooks<L>>(
         let tw_pairs = [tw[0].to_pair(), tw[1].to_pair(), tw[2].to_pair(), tw[3].to_pair(), tw[4].to_pair()];
         let (low_rest, dst_rest) = (&novel_low[max_hi..], &mut dst[max_hi..]);
         if w4 == 0 && w2[0] == 0 && w1[0] == 0 {
-            H::copy_radix8_strided_8_zero_256(low_rest, e, dst_rest, e, e - max_hi, &tw_pairs);
+            H::copy_radix8_strided_8_256::<true>(low_rest, e, dst_rest, e, e - max_hi, &tw_pairs);
         } else {
-            H::copy_radix8_strided_8_nonzero_256(low_rest, e, dst_rest, e, e - max_hi, &tw_pairs);
+            H::copy_radix8_strided_8_256::<false>(low_rest, e, dst_rest, e, e - max_hi, &tw_pairs);
         }
     }
 }

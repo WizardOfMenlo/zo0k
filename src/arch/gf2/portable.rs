@@ -58,10 +58,6 @@ impl Lane128 for PortableLane {
     type W = Self;
 
     #[inline(always)]
-    unsafe fn pack_v(v: u128) -> u128 {
-        v
-    }
-    #[inline(always)]
     unsafe fn zero() -> u128 {
         0
     }

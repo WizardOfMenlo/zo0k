@@ -84,7 +84,6 @@ impl Lane128 for YmmLane {
             (Self::shift_up(carried), _mm256_xor_si256(_mm256_srli_epi64::<7>(a), Self::shift_down(carried)))
         }
     }
-    lane_compositions!();
 }
 
 type Pair = (u128, u128);
