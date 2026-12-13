@@ -82,6 +82,45 @@ pub(crate) fn mul_base_256_scalar(x: Gf2_256, w: u128) -> Gf2_256 {
     unsafe { lane128::mul_base_256::<ScalarLane>(x, w) }
 }
 
+pub(crate) fn fold_power_factor<F: Field>(base: F, num_variables: usize, challenges: &[F]) -> F {
+    assert!(num_variables <= 60);
+    if challenges.is_empty() {
+        return F::ONE;
+    }
+    if is_same::<F, Gf2_256>() {
+        let base256: Gf2_256 = cast_val(base);
+        if base256.1 == 0 {
+            let mut power = base256.0;
+            for _ in 0..num_variables {
+                power = square_128_scalar(power);
+            }
+            let ch = cast_slice::<F, Gf2_256>(challenges);
+            let mut factor = Gf2_256::ONE;
+            for (idx, &challenge) in ch.iter().rev().enumerate() {
+                let term = mul_base_256_scalar(challenge, power ^ 1);
+                factor *= Gf2_256(term.0 ^ 1, term.1);
+                if idx + 1 < ch.len() {
+                    power = square_128_scalar(power);
+                }
+            }
+            return cast_val(factor);
+        }
+    }
+    let mut power = base;
+    for _ in 0..num_variables {
+        power = power.square();
+    }
+    let mut factor = F::ONE;
+    for (idx, &challenge) in challenges.iter().rev().enumerate() {
+        factor *= F::ONE + (power - F::ONE) * challenge;
+        if idx + 1 < challenges.len() {
+            power = power.square();
+        }
+    }
+    assert!(!challenges.is_empty());
+    factor
+}
+
 macro_rules! dispatch_gf2 {
     ($isa:expr, $fn_name:ident $(, $arg:expr)*) => {{
         let isa: Isa = $isa;
@@ -378,6 +417,34 @@ pub(crate) fn add_powers_slice<F: Field>(isa: Isa, target: &mut [F], x: F, scale
 }
 
 #[inline(always)]
+pub(crate) fn add_powers_slice_next<F: Field>(isa: Isa, target: &mut [F], x: F, scale: F) -> F {
+    if is_same::<F, Gf2_128>() {
+        return cast_val(dispatch_gf2!(
+            isa,
+            add_powers_slice_next_128,
+            cast_slice_mut(target),
+            cast_val(x),
+            cast_val(scale)
+        ));
+    }
+    if is_same::<F, Gf2_256>() {
+        return cast_val(dispatch_gf2!(
+            isa,
+            add_powers_slice_next_256,
+            cast_slice_mut(target),
+            cast_val(x),
+            cast_val(scale)
+        ));
+    }
+    let mut cur = scale;
+    for entry in target {
+        *entry += cur;
+        cur *= x;
+    }
+    cur
+}
+
+#[inline(always)]
 pub(crate) fn xor_slice<F: Field>(isa: Isa, dst: &mut [F], src: &[F]) {
     if is_same::<F, Gf2_128>() {
         dispatch_gf2!(isa, xor_slice_128, cast_slice_mut(dst), cast_slice(src));
@@ -399,6 +466,25 @@ pub(crate) fn eval_horner_base<F: BinaryField>(isa: Isa, coefficients: &[F], x: 
         return cast_val(dispatch_gf2!(isa, eval_horner_base_256, cast_slice(coefficients), x));
     }
     generic::eval_horner_base(coefficients, x)
+}
+
+#[inline(always)]
+pub(crate) fn eval_horner_base_batch<F: BinaryField>(
+    isa: Isa,
+    coefficients: &[F],
+    points: &[u128],
+    out: &mut [F],
+) {
+    assert_eq!(points.len(), out.len());
+    if is_same::<F, Gf2_128>() {
+        dispatch_gf2!(isa, eval_horner_base_batch_128, cast_slice(coefficients), points, cast_slice_mut(out));
+        return;
+    }
+    if is_same::<F, Gf2_256>() {
+        dispatch_gf2!(isa, eval_horner_base_batch_256, cast_slice(coefficients), points, cast_slice_mut(out));
+        return;
+    }
+    generic::eval_horner_base_batch(coefficients, points, out);
 }
 
 #[inline(always)]

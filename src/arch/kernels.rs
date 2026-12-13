@@ -98,6 +98,16 @@ pub fn add_powers_slice<F: Field>(isa: Isa, target: &mut [F], x: F, scale: F) {
 }
 
 #[inline]
+pub fn add_powers_next<F: Field>(isa: Isa, target: &mut [F], x: F, scale: F) -> F {
+    gf2::add_powers_slice_next(isa, target, x, scale)
+}
+
+#[inline]
+pub fn fold_power_factor<F: Field>(base: F, num_variables: usize, challenges: &[F]) -> F {
+    gf2::fold_power_factor(base, num_variables, challenges)
+}
+
+#[inline]
 pub fn xor_slice<F: Field>(isa: Isa, dst: &mut [F], src: &[F]) {
     assert_eq!(dst.len(), src.len());
     gf2::xor_slice(isa, dst, src);
@@ -188,6 +198,20 @@ pub fn evaluate_at<F: RsField>(isa: Isa, coefficients: &[F], index: usize) -> F 
     assert!(isa.is_supported());
     assert!((index as u64) < reed_solomon::MAX_DOMAIN_SIZE);
     reed_solomon::evaluate_at_rs(coefficients, index, isa)
+}
+
+#[inline]
+pub fn evaluate_at_batch<F: RsField>(
+    isa: Isa,
+    profile: CacheProfile,
+    coefficients: &[F],
+    positions: &[usize],
+    out: &mut [F],
+) {
+    assert!(isa.is_supported() && profile.is_valid());
+    assert_eq!(positions.len(), out.len());
+    assert!(positions.iter().all(|&pos| (pos as u64) < reed_solomon::MAX_DOMAIN_SIZE));
+    reed_solomon::evaluate_at_batch_rs(coefficients, positions, out, isa, profile);
 }
 
 pub fn add_transposed_queries<F: RsField>(

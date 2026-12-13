@@ -2,6 +2,7 @@ use std::any::TypeId;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::arch::{Isa, kernels};
 use crate::hash::Domain;
 use crate::parallel;
 use crate::parameters::MAX_NUM_VARIABLES;
@@ -18,10 +19,11 @@ const MATRIX_COUNT: usize = 3;
 const PROTOCOL_LABEL: &[u8] = b"zo0k/r1cs/degree-6/v2";
 const BASELINE_PROTOCOL_LABEL: &[u8] = b"zo0k/r1cs/baseline/degree-4/v1";
 const DIRECT_EQ_BITS_MAX: usize = 10;
+const ROW_DOT_BATCH: usize = 64;
+const COL_WEIGHTS_PRECOMPUTE_MAX: usize = 1 << 17;
 const PARALLEL_ROUND_THRESHOLD: usize = 1 << 12;
 const PARALLEL_ROUND_PIECE_MIN: usize = 1 << 10;
 const PARALLEL_ENTRIES_THRESHOLD: usize = 1 << 12;
-const PARALLEL_ENTRIES_PIECE_MIN: usize = 1 << 11;
 const PARALLEL_FOLD_MAX: usize = 1 << 15;
 
 type Round<F> = [F; DEGREE];
@@ -75,6 +77,10 @@ fn scale_by_entry<F: Field>(entry_value: F, value: F) -> F {
     if entry_value == F::ONE { value } else { entry_value * value }
 }
 
+fn default_cpu() -> Cpu {
+    Cpu::detect()
+}
+
 enum EqEvaluator<'a, F> {
     Direct(&'a [F]),
     Table(Vec<F>),
@@ -82,14 +88,13 @@ enum EqEvaluator<'a, F> {
 }
 
 impl<'a, F: Field> EqEvaluator<'a, F> {
-    fn new(point: &'a [F], queries: usize) -> Self {
-        let cpu = Cpu::detect();
+    fn new(cpu: &Cpu, point: &'a [F], queries: usize) -> Self {
         let bits = point.len();
         assert!(bits < usize::BITS as usize);
         if bits <= DIRECT_EQ_BITS_MAX {
             let table_len = 1usize << bits;
             if queries.saturating_mul(bits) > 2 * table_len {
-                let table = cpu.eq_table(point);
+                let table = cpu.eq_table_serial(point);
                 assert_eq!(table.len(), table_len);
                 return Self::Table(table);
             }
@@ -100,8 +105,8 @@ impl<'a, F: Field> EqEvaluator<'a, F> {
         let setup_cost = (1usize << lo_bits) + (1usize << hi_bits);
         if queries.saturating_mul(bits - 1) > 2 * setup_cost {
             let (hi_point, lo_point) = point.split_at(hi_bits);
-            let hi = cpu.eq_table(hi_point);
-            let lo = cpu.eq_table(lo_point);
+            let hi = cpu.eq_table_serial(hi_point);
+            let lo = cpu.eq_table_serial(lo_point);
             assert_eq!(hi.len(), 1usize << hi_bits);
             assert_eq!(lo.len(), 1usize << lo_bits);
             return Self::Split { hi, lo, lo_bits, lo_mask: (1usize << lo_bits) - 1 };
@@ -117,6 +122,120 @@ impl<'a, F: Field> EqEvaluator<'a, F> {
             Self::Split { hi, lo, lo_bits, lo_mask } => hi[index >> lo_bits] * lo[index & lo_mask],
         }
     }
+}
+
+struct RowEqAcc<'a, F> {
+    isa: Isa,
+    row_eq: &'a EqEvaluator<'a, F>,
+    w_buf: [F; ROW_DOT_BATCH],
+    v_buf: [F; ROW_DOT_BATCH],
+    buf_len: usize,
+    current_hi: usize,
+    block_acc: F,
+    total: F,
+}
+
+impl<'a, F: Field> RowEqAcc<'a, F> {
+    fn new(isa: Isa, row_eq: &'a EqEvaluator<'a, F>) -> Self {
+        Self {
+            isa,
+            row_eq,
+            w_buf: [F::ZERO; ROW_DOT_BATCH],
+            v_buf: [F::ZERO; ROW_DOT_BATCH],
+            buf_len: 0,
+            current_hi: usize::MAX,
+            block_acc: F::ZERO,
+            total: F::ZERO,
+        }
+    }
+
+    #[inline(always)]
+    fn flush_buf(&mut self) -> F {
+        if self.buf_len == 0 {
+            return F::ZERO;
+        }
+        let len = self.buf_len;
+        self.buf_len = 0;
+        kernels::inner_product(self.isa, &self.w_buf[..len], &self.v_buf[..len])
+    }
+
+    #[inline(always)]
+    fn push_row(&mut self, row: usize, row_acc: F) {
+        if row_acc == F::ZERO {
+            return;
+        }
+        match self.row_eq {
+            EqEvaluator::Split { hi, lo, lo_bits, lo_mask } => {
+                let hi_idx = row >> lo_bits;
+                if hi_idx != self.current_hi {
+                    let dot = self.flush_buf();
+                    self.block_acc += dot;
+                    if self.current_hi != usize::MAX && self.block_acc != F::ZERO {
+                        self.total += hi[self.current_hi] * self.block_acc;
+                    }
+                    self.current_hi = hi_idx;
+                    self.block_acc = F::ZERO;
+                }
+                self.w_buf[self.buf_len] = lo[row & lo_mask];
+                self.v_buf[self.buf_len] = row_acc;
+                self.buf_len += 1;
+                if self.buf_len == ROW_DOT_BATCH {
+                    let dot = self.flush_buf();
+                    self.block_acc += dot;
+                }
+            }
+            _ => {
+                self.w_buf[self.buf_len] = self.row_eq.eval(row);
+                self.v_buf[self.buf_len] = row_acc;
+                self.buf_len += 1;
+                if self.buf_len == ROW_DOT_BATCH {
+                    let dot = self.flush_buf();
+                    self.total += dot;
+                }
+            }
+        }
+    }
+
+    fn finish(mut self) -> F {
+        assert!(self.buf_len <= ROW_DOT_BATCH);
+        match self.row_eq {
+            EqEvaluator::Split { hi, .. } => {
+                let dot = self.flush_buf();
+                self.block_acc += dot;
+                if self.current_hi != usize::MAX && self.block_acc != F::ZERO {
+                    self.total += hi[self.current_hi] * self.block_acc;
+                }
+            }
+            _ => {
+                let dot = self.flush_buf();
+                self.total += dot;
+            }
+        }
+        assert_eq!(self.buf_len, 0);
+        self.total
+    }
+}
+
+fn build_column_weights<F: Field>(
+    isa: Isa,
+    witness_len: usize,
+    fold_eq: &EqEvaluator<'_, F>,
+    disclosed: &[F],
+) -> Vec<F> {
+    assert!(disclosed.len().is_power_of_two() && witness_len > 0);
+    let suffix_len = disclosed.len();
+    let num_prefixes = witness_len.div_ceil(suffix_len);
+    let mut weights: Vec<F> = Vec::with_capacity(witness_len);
+    let spare = &mut weights.spare_capacity_mut()[..witness_len];
+    for prefix in 0..num_prefixes {
+        let start = prefix * suffix_len;
+        let take = (witness_len - start).min(suffix_len);
+        let factor = fold_eq.eval(prefix);
+        kernels::scale_to_uninit(isa, &mut spare[start..start + take], &disclosed[..take], factor);
+    }
+    unsafe { weights.set_len(witness_len) };
+    assert_eq!(weights.len(), witness_len);
+    weights
 }
 
 fn split_matrix_entries<F: Field>(
@@ -288,10 +407,11 @@ impl<F: Field> R1cs<F> {
         if alpha.len() != self.rounds {
             return Err(Error::InvalidInput("public input evaluation point has the wrong dimension"));
         }
+        let cpu = default_cpu();
         let total_entries: usize = self.public_entries.iter().map(Vec::len).sum();
-        let row_eq = EqEvaluator::new(alpha, total_entries);
+        let row_eq = EqEvaluator::new(&cpu, alpha, total_entries);
         let products = std::array::from_fn(|index| {
-            eval_public_entries(&self.public_entries[index], &self.public_input, &row_eq)
+            eval_public_entries(cpu.isa(), &self.public_entries[index], &self.public_input, &row_eq)
         });
         assert_eq!(alpha.len(), self.rounds);
         assert!(self.public_input.len() <= self.half_len);
@@ -309,19 +429,30 @@ impl<F: Field> R1cs<F> {
         }
         assert_eq!(query.reduced.alpha.len(), self.rounds);
         assert!(self.witness_len <= self.half_len);
+        let cpu = default_cpu();
+        let isa = cpu.isa();
         let total_entries: usize = self.witness_entries.iter().map(Vec::len).sum();
-        let row_eq = EqEvaluator::new(&query.reduced.alpha, total_entries);
-        let fold_eq = EqEvaluator::new(&query.folding_challenges, total_entries);
+        let row_eq = EqEvaluator::new(&cpu, &query.reduced.alpha, total_entries);
+        let fold_eq = EqEvaluator::new(&cpu, &query.folding_challenges, total_entries);
         let disclosed = &query.disclosed_main;
         assert!(disclosed.len().is_power_of_two());
         let suffix_bits = disclosed.len().ilog2() as usize;
         let suffix_mask = disclosed.len() - 1;
+        let col_weights = (self.witness_len > 0
+            && self.witness_len <= COL_WEIGHTS_PRECOMPUTE_MAX
+            && total_entries.saturating_mul(2) >= self.witness_len)
+            .then(|| build_column_weights(isa, self.witness_len, &fold_eq, disclosed));
         let mut value = F::ZERO;
         for (entries, &batching) in self.witness_entries.iter().zip(&query.reduced.batching) {
             if batching == F::ZERO || entries.is_empty() {
                 continue;
             }
-            let sum = eval_witness_entries(entries, &row_eq, &fold_eq, disclosed, suffix_bits, suffix_mask);
+            let sum = match col_weights.as_deref() {
+                Some(weights) => eval_witness_slice_precomputed(isa, entries, &row_eq, weights),
+                None => {
+                    eval_witness_slice(isa, entries, &row_eq, &fold_eq, disclosed, suffix_bits, suffix_mask)
+                }
+            };
             value += batching * sum;
         }
         Ok(WitnessMatrixEvaluation { identity: Arc::clone(&query.identity), value })
@@ -401,32 +532,8 @@ impl<F: Field> R1cs<F> {
     }
 }
 
-fn eval_public_slice<F: Field>(
-    entries: &[SparseEntry<F>],
-    public_input: &[F],
-    row_eq: &EqEvaluator<'_, F>,
-) -> F {
-    let mut total = F::ZERO;
-    let mut current_row = usize::MAX;
-    let mut row_acc = F::ZERO;
-    for entry in entries {
-        if entry.row != current_row {
-            if current_row != usize::MAX {
-                total += row_eq.eval(current_row) * row_acc;
-            }
-            current_row = entry.row;
-            row_acc = F::ZERO;
-        }
-        let input = public_input[entry.column];
-        row_acc += if input == F::ONE { entry.value } else { scale_by_entry(entry.value, input) };
-    }
-    if current_row != usize::MAX {
-        total += row_eq.eval(current_row) * row_acc;
-    }
-    total
-}
-
 fn eval_public_entries<F: Field>(
+    isa: Isa,
     entries: &[SparseEntry<F>],
     public_input: &[F],
     row_eq: &EqEvaluator<'_, F>,
@@ -434,17 +541,21 @@ fn eval_public_entries<F: Field>(
     if entries.is_empty() {
         return F::ZERO;
     }
-    if entries.len() < PARALLEL_ENTRIES_THRESHOLD {
-        return eval_public_slice(entries, public_input, row_eq);
+    let mut acc = RowEqAcc::new(isa, row_eq);
+    let mut current_row = entries[0].row;
+    let mut row_acc = F::ZERO;
+    for entry in entries {
+        if entry.row != current_row {
+            acc.push_row(current_row, row_acc);
+            current_row = entry.row;
+            row_acc = F::ZERO;
+        }
+        let input = public_input[entry.column];
+        row_acc += if input == F::ONE { entry.value } else { scale_by_entry(entry.value, input) };
     }
-    parallel::fold_pieces(
-        entries.len(),
-        PARALLEL_ENTRIES_PIECE_MIN,
-        || F::ZERO,
-        |acc, range| *acc += eval_public_slice(&entries[range], public_input, row_eq),
-    )
-    .into_iter()
-    .fold(F::ZERO, |sum, part| sum + part)
+    acc.push_row(current_row, row_acc);
+    assert!(current_row < usize::MAX);
+    acc.finish()
 }
 
 fn eval_public_entries_table<F: Field>(entries: &[SparseEntry<F>], public_input: &[F], weights: &[F]) -> F {
@@ -468,7 +579,31 @@ fn eval_public_entries_table<F: Field>(entries: &[SparseEntry<F>], public_input:
     total
 }
 
+fn eval_witness_slice_precomputed<F: Field>(
+    isa: Isa,
+    entries: &[SparseEntry<F>],
+    row_eq: &EqEvaluator<'_, F>,
+    col_weights: &[F],
+) -> F {
+    assert!(!entries.is_empty());
+    let mut acc = RowEqAcc::new(isa, row_eq);
+    let mut current_row = entries[0].row;
+    let mut row_acc = F::ZERO;
+    for entry in entries {
+        if entry.row != current_row {
+            acc.push_row(current_row, row_acc);
+            current_row = entry.row;
+            row_acc = F::ZERO;
+        }
+        row_acc += scale_by_entry(entry.value, col_weights[entry.column]);
+    }
+    acc.push_row(current_row, row_acc);
+    assert!(current_row < usize::MAX);
+    acc.finish()
+}
+
 fn eval_witness_slice<F: Field>(
+    isa: Isa,
     entries: &[SparseEntry<F>],
     row_eq: &EqEvaluator<'_, F>,
     fold_eq: &EqEvaluator<'_, F>,
@@ -478,14 +613,12 @@ fn eval_witness_slice<F: Field>(
 ) -> F {
     assert_eq!(disclosed.len(), suffix_mask + 1);
     assert_eq!(1usize << suffix_bits, disclosed.len());
-    let mut total = F::ZERO;
-    let mut current_row = usize::MAX;
+    let mut acc = RowEqAcc::new(isa, row_eq);
+    let mut current_row = entries[0].row;
     let mut row_acc = F::ZERO;
     for entry in entries {
         if entry.row != current_row {
-            if current_row != usize::MAX {
-                total += row_eq.eval(current_row) * row_acc;
-            }
+            acc.push_row(current_row, row_acc);
             current_row = entry.row;
             row_acc = F::ZERO;
         }
@@ -494,36 +627,8 @@ fn eval_witness_slice<F: Field>(
         let column_weight = fold_eq.eval(prefix) * disclosed[suffix];
         row_acc += scale_by_entry(entry.value, column_weight);
     }
-    if current_row != usize::MAX {
-        total += row_eq.eval(current_row) * row_acc;
-    }
-    total
-}
-
-fn eval_witness_entries<F: Field>(
-    entries: &[SparseEntry<F>],
-    row_eq: &EqEvaluator<'_, F>,
-    fold_eq: &EqEvaluator<'_, F>,
-    disclosed: &[F],
-    suffix_bits: usize,
-    suffix_mask: usize,
-) -> F {
-    if entries.is_empty() {
-        return F::ZERO;
-    }
-    if entries.len() < PARALLEL_ENTRIES_THRESHOLD {
-        return eval_witness_slice(entries, row_eq, fold_eq, disclosed, suffix_bits, suffix_mask);
-    }
-    parallel::fold_pieces(
-        entries.len(),
-        PARALLEL_ENTRIES_PIECE_MIN,
-        || F::ZERO,
-        |acc, range| {
-            *acc += eval_witness_slice(&entries[range], row_eq, fold_eq, disclosed, suffix_bits, suffix_mask);
-        },
-    )
-    .into_iter()
-    .fold(F::ZERO, |sum, part| sum + part)
+    acc.push_row(current_row, row_acc);
+    acc.finish()
 }
 
 fn accumulate_witness_coefficients<F: Field>(

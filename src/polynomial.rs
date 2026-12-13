@@ -9,7 +9,7 @@ const MIN_PIECE: usize = 1 << 13;
 const EQ_OUTER_MIN_VARS: usize = 14;
 const EQ_LO_VARS: usize = 10;
 
-fn eq_table_doubling<F: Field>(isa: Isa, point: &[F]) -> Vec<F> {
+fn eq_table_doubling<F: Field>(isa: Isa, point: &[F], allow_parallel: bool) -> Vec<F> {
     let total = 1usize << point.len();
     let mut table = Vec::with_capacity(total);
     table.push(F::ONE);
@@ -25,7 +25,7 @@ fn eq_table_doubling<F: Field>(isa: Isa, point: &[F]) -> Vec<F> {
                 )
             }
         };
-        if half < PARALLEL_THRESHOLD {
+        if !allow_parallel || half < PARALLEL_THRESHOLD {
             kernels::eq_extend_uninit(isa, low, high, coordinate);
         } else {
             parallel::for_each_pair_mut(low, high, MIN_PIECE, |low_piece, high_piece| {
@@ -123,15 +123,23 @@ impl Cpu {
         assert_eq!(values.len(), half);
     }
 
+    pub(crate) fn eq_table_serial<F: Field>(&self, point: &[F]) -> Vec<F> {
+        let isa = self.isa();
+        assert!(point.len() < usize::BITS as usize);
+        let table = eq_table_doubling(isa, point, false);
+        assert_eq!(table.len(), 1usize << point.len());
+        table
+    }
+
     pub fn eq_table<F: Field>(&self, point: &[F]) -> Vec<F> {
         let isa = self.isa();
         if point.len() < EQ_OUTER_MIN_VARS {
-            return eq_table_doubling(isa, point);
+            return eq_table_doubling(isa, point, true);
         }
         let total = 1usize << point.len();
         let (hi_point, lo_point) = point.split_at(point.len() - EQ_LO_VARS);
-        let eq_hi = eq_table_doubling(isa, hi_point);
-        let eq_lo = eq_table_doubling(isa, lo_point);
+        let eq_hi = eq_table_doubling(isa, hi_point, true);
+        let eq_lo = eq_table_doubling(isa, lo_point, true);
         let lo_len = eq_lo.len();
         assert_eq!(eq_hi.len() * lo_len, total);
         let mut table: Vec<F> = Vec::with_capacity(total);
@@ -142,6 +150,27 @@ impl Cpu {
         unsafe { table.set_len(total) };
         assert_eq!(table.len(), total);
         table
+    }
+
+    pub(crate) fn fold_rows_serial<F: Field>(&self, table: &[F], weights: &[F]) -> Vec<F> {
+        assert!(!weights.is_empty() && table.len().is_multiple_of(weights.len()));
+        let width = table.len() / weights.len();
+        if width == 0 {
+            return Vec::new();
+        }
+        let isa = self.isa();
+        if width == 1 {
+            return vec![kernels::inner_product(isa, table, weights)];
+        }
+        let tile_len = self.profile().fold_rows_tile_len::<F>();
+        let mut folded: Vec<F> = Vec::with_capacity(width);
+        let spare = &mut folded.spare_capacity_mut()[..width];
+        for (index, tile) in spare.chunks_mut(tile_len).enumerate() {
+            fold_rows_tile_uninit(isa, table, weights, index * tile_len, tile);
+        }
+        unsafe { folded.set_len(width) };
+        assert_eq!(folded.len(), width);
+        folded
     }
 
     pub fn fold_rows<F: Field>(&self, table: &[F], weights: &[F]) -> Vec<F> {

@@ -517,6 +517,15 @@ macro_rules! define_gf2_isa_kernels {
         }
 
         $($(#[$attr])+)?
+        pub(crate) unsafe fn add_powers_slice_next_128(
+            target: &mut [Gf2_128],
+            x: Gf2_128,
+            scale: Gf2_128,
+        ) -> Gf2_128 {
+            unsafe { k128::add_powers_slice_next::<$lane>(target, x, scale) }
+        }
+
+        $($(#[$attr])+)?
         pub(crate) unsafe fn xor_slice_128(dst: &mut [Gf2_128], src: &[Gf2_128]) {
             unsafe { k128::xor_slice::<$lane>(dst, src) };
         }
@@ -524,6 +533,15 @@ macro_rules! define_gf2_isa_kernels {
         $($(#[$attr])+)?
         pub(crate) unsafe fn eval_horner_base_128(coefficients: &[Gf2_128], x: u128) -> Gf2_128 {
             unsafe { k128::eval_horner_base::<$lane, Hooks>(coefficients, x) }
+        }
+
+        $($(#[$attr])+)?
+        pub(crate) unsafe fn eval_horner_base_batch_128(
+            coefficients: &[Gf2_128],
+            points: &[u128],
+            out: &mut [Gf2_128],
+        ) {
+            unsafe { k128::eval_horner_base_batch::<$lane, Hooks>(coefficients, points, out) };
         }
 
         $($(#[$attr])+)?
@@ -829,6 +847,15 @@ macro_rules! define_gf2_isa_kernels {
         }
 
         $($(#[$attr])+)?
+        pub(crate) unsafe fn add_powers_slice_next_256(
+            target: &mut [Gf2_256],
+            x: Gf2_256,
+            scale: Gf2_256,
+        ) -> Gf2_256 {
+            unsafe { k256::add_powers_slice_next::<$lane>(target, x, scale) }
+        }
+
+        $($(#[$attr])+)?
         pub(crate) unsafe fn xor_slice_256(dst: &mut [Gf2_256], src: &[Gf2_256]) {
             unsafe { k256::xor_slice::<$lane>(dst, src) };
         }
@@ -836,6 +863,15 @@ macro_rules! define_gf2_isa_kernels {
         $($(#[$attr])+)?
         pub(crate) unsafe fn eval_horner_base_256(coefficients: &[Gf2_256], x: u128) -> Gf2_256 {
             unsafe { k256::eval_horner_base::<$lane, Hooks>(coefficients, x) }
+        }
+
+        $($(#[$attr])+)?
+        pub(crate) unsafe fn eval_horner_base_batch_256(
+            coefficients: &[Gf2_256],
+            points: &[u128],
+            out: &mut [Gf2_256],
+        ) {
+            unsafe { k256::eval_horner_base_batch::<$lane, Hooks>(coefficients, points, out) };
         }
 
         $($(#[$attr])+)?

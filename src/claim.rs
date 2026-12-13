@@ -7,8 +7,6 @@ use crate::reed_solomon::RsField;
 use crate::witness::Row;
 use std::mem::MaybeUninit;
 
-const EVAL_PARALLEL_OPS: usize = 1 << 17;
-const EVAL_TERMS_PIECE_MIN: usize = 4;
 const STACK_TERM_HALF_MAX: usize = 256;
 const PARALLEL_EQ_DOT_MIN: usize = 1 << 14;
 
@@ -497,7 +495,8 @@ struct PowerTerm<F> {
     scale: F,
     base: F,
     position: Option<usize>,
-    squares_start: usize,
+    added_at_challenge: usize,
+    added_at_scale: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -506,7 +505,8 @@ pub struct LinearForm<F> {
     min_variables: usize,
     terms: Vec<Term<F>>,
     power_terms: Vec<PowerTerm<F>>,
-    squares: Vec<F>,
+    folded_challenges: Vec<F>,
+    scales: Vec<F>,
 }
 
 #[derive(Clone, Debug)]
@@ -558,36 +558,34 @@ fn eval_term<F: Field>(isa: Isa, term: &Term<F>, values: &[F]) -> F {
     eval_term_in_buffer(isa, term, &mut folded, &values[half..])
 }
 
-fn eval_power_terms<F: Field>(
-    terms: &[PowerTerm<F>],
-    values: &[F],
-    eval_one: impl Fn(&PowerTerm<F>, &[F]) -> F + Sync,
-) -> F {
-    assert!(!values.is_empty());
-    if terms.is_empty() {
-        return F::ZERO;
+fn merge_positioned_scales<F: Field>(positioned: &mut [(usize, F)]) -> (Vec<usize>, Vec<F>) {
+    assert!(!positioned.is_empty());
+    positioned.sort_unstable_by_key(|&(pos, _)| pos);
+    let mut positions = Vec::with_capacity(positioned.len());
+    let mut scales = Vec::with_capacity(positioned.len());
+    let mut i = 0;
+    for _ in 0..positioned.len() {
+        if i >= positioned.len() {
+            break;
+        }
+        let pos = positioned[i].0;
+        let mut scale = positioned[i].1;
+        let mut j = i + 1;
+        for _ in i + 1..positioned.len() {
+            if j >= positioned.len() || positioned[j].0 != pos {
+                break;
+            }
+            scale += positioned[j].1;
+            j += 1;
+        }
+        if scale != F::ZERO {
+            positions.push(pos);
+            scales.push(scale);
+        }
+        i = j;
     }
-    if values.len() == 1 {
-        let sum: F = terms.iter().map(|term| term.scale).sum();
-        assert!(terms.len() <= isize::MAX as usize);
-        return sum * values[0];
-    }
-    let eval_slice =
-        |slice: &[PowerTerm<F>]| -> F { slice.iter().map(|term| term.scale * eval_one(term, values)).sum() };
-    let ops = terms.len().saturating_mul(values.len());
-    assert!(values.len() >= 2);
-    if ops < EVAL_PARALLEL_OPS || terms.len() < EVAL_TERMS_PIECE_MIN {
-        eval_slice(terms)
-    } else {
-        parallel::fold_pieces(
-            terms.len(),
-            EVAL_TERMS_PIECE_MIN,
-            || F::ZERO,
-            |acc, range| *acc += eval_slice(&terms[range]),
-        )
-        .into_iter()
-        .sum()
-    }
+    assert_eq!(positions.len(), scales.len());
+    (positions, scales)
 }
 
 impl<F: Field> LinearForm<F> {
@@ -598,7 +596,14 @@ impl<F: Field> LinearForm<F> {
     pub(crate) fn zero_with_min_vars(num_variables: usize, min_variables: usize) -> Self {
         assert!(min_variables <= num_variables);
         assert!(num_variables <= 60);
-        Self { num_variables, min_variables, terms: Vec::new(), power_terms: Vec::new(), squares: Vec::new() }
+        Self {
+            num_variables,
+            min_variables,
+            terms: Vec::new(),
+            power_terms: Vec::new(),
+            folded_challenges: Vec::new(),
+            scales: Vec::new(),
+        }
     }
 
     pub(crate) fn evaluation_with_min_vars(point: &[F], min_variables: usize) -> Self {
@@ -609,7 +614,8 @@ impl<F: Field> LinearForm<F> {
             min_variables,
             terms: vec![Term { scale: F::ONE, factors }],
             power_terms: Vec::new(),
-            squares: Vec::new(),
+            folded_challenges: Vec::new(),
+            scales: Vec::new(),
         };
         assert_eq!(form.num_variables, point.len());
         form
@@ -627,17 +633,9 @@ impl<F: Field> LinearForm<F> {
             }
             term.scale *= factor;
         }
-        let start_off = new_vars - self.min_variables;
-        let end_off = old_vars - self.min_variables;
-        for term in &mut self.power_terms {
-            let mut factor = batching;
-            if !challenges.is_empty() {
-                let powers = &self.squares[term.squares_start + start_off..term.squares_start + end_off];
-                for (&power, &challenge) in powers.iter().zip(challenges.iter().rev()) {
-                    factor *= F::ONE + (power - F::ONE) * challenge;
-                }
-            }
-            term.scale *= factor;
+        self.folded_challenges.extend_from_slice(challenges);
+        if batching != F::ONE {
+            self.scales.push(batching);
         }
         self.num_variables = new_vars;
         assert!(self.terms.iter().all(|term| term.factors.len() == self.num_variables));
@@ -651,9 +649,34 @@ impl<F: Field> LinearForm<F> {
         for term in &mut self.terms {
             term.scale *= factor;
         }
-        for term in &mut self.power_terms {
-            term.scale *= factor;
+        if factor != F::ONE {
+            self.scales.push(factor);
         }
+    }
+
+    fn scale_suffixes(&self) -> Vec<F> {
+        let len = self.scales.len();
+        let mut suffixes = vec![F::ONE; len + 1];
+        for i in (0..len).rev() {
+            suffixes[i] = suffixes[i + 1] * self.scales[i];
+        }
+        assert_eq!(suffixes.len(), len + 1);
+        assert_eq!(suffixes[len], F::ONE);
+        suffixes
+    }
+
+    fn resolve_power_scale(&self, term: &PowerTerm<F>, suffixes: &[F]) -> F {
+        assert!(term.added_at_scale < suffixes.len());
+        assert!(term.added_at_challenge <= self.folded_challenges.len());
+        let scale = term.scale * suffixes[term.added_at_scale];
+        if scale == F::ZERO {
+            return F::ZERO;
+        }
+        let ch = &self.folded_challenges[term.added_at_challenge..];
+        if ch.is_empty() {
+            return scale;
+        }
+        scale * kernels::fold_power_factor(term.base, self.num_variables, ch)
     }
 
     pub fn evaluate(&self, cpu: &Cpu, values: &[F]) -> F {
@@ -664,10 +687,21 @@ impl<F: Field> LinearForm<F> {
         for term in &self.terms {
             total += eval_term(isa, term, values);
         }
+        if self.power_terms.is_empty() {
+            return total;
+        }
+        let suffixes = self.scale_suffixes();
+        if values.len() == 1 {
+            let sum: F = self.power_terms.iter().map(|t| self.resolve_power_scale(t, &suffixes)).sum();
+            return total + sum * values[0];
+        }
+        for term in &self.power_terms {
+            let scale = self.resolve_power_scale(term, &suffixes);
+            if scale != F::ZERO {
+                total += scale * kernels::eval_horner(isa, values, term.base);
+            }
+        }
         total
-            + eval_power_terms(&self.power_terms, values, |term, vals| {
-                kernels::eval_horner(isa, vals, term.base)
-            })
     }
 
     pub fn to_dense(&self, cpu: &Cpu) -> Vec<F> {
@@ -686,9 +720,18 @@ impl<F: Field> LinearForm<F> {
             }
             dense.iter_mut().zip(&tensor).for_each(|(entry, &value)| *entry += value);
         }
-        let power_rows: Vec<PowerRow<F>> =
-            self.power_terms.iter().map(|term| PowerRow { scale: term.scale, base: term.base }).collect();
-        dense.add_power_rows(cpu, &power_rows);
+        if !self.power_terms.is_empty() {
+            let suffixes = self.scale_suffixes();
+            let power_rows: Vec<PowerRow<F>> = self
+                .power_terms
+                .iter()
+                .filter_map(|term| {
+                    let scale = self.resolve_power_scale(term, &suffixes);
+                    (scale != F::ZERO).then_some(PowerRow { scale, base: term.base })
+                })
+                .collect();
+            dense.add_power_rows(cpu, &power_rows);
+        }
         assert_eq!(dense.len(), 1 << self.num_variables);
         dense
     }
@@ -697,28 +740,14 @@ impl<F: Field> LinearForm<F> {
         if row.scale == F::ZERO {
             return;
         }
-        if let Some(existing) = self.power_terms.iter_mut().find(|term| term.base == row.base) {
-            existing.scale += row.scale;
-            if existing.position.is_none() {
-                existing.position = position;
-            }
-            return;
-        }
-        let vars = self.num_variables;
-        let min_vars = self.min_variables;
-        assert!(min_vars <= vars);
-        let squares_start = self.squares.len();
-        let mut power = row.base;
-        for step in 0..vars {
-            if step >= min_vars {
-                self.squares.push(power);
-            }
-            if step + 1 < vars {
-                power = power.square();
-            }
-        }
-        assert_eq!(self.squares.len(), squares_start + (vars - min_vars));
-        self.power_terms.push(PowerTerm { scale: row.scale, base: row.base, position, squares_start });
+        assert!(self.min_variables <= self.num_variables);
+        self.power_terms.push(PowerTerm {
+            scale: row.scale,
+            base: row.base,
+            position,
+            added_at_challenge: self.folded_challenges.len(),
+            added_at_scale: self.scales.len(),
+        });
     }
 }
 
@@ -731,35 +760,54 @@ impl<F: RsField> LinearForm<F> {
         for term in &self.terms {
             total += eval_term(isa, term, values);
         }
+        if self.power_terms.is_empty() {
+            return total;
+        }
+        let suffixes = self.scale_suffixes();
+        if values.len() == 1 {
+            let sum: F = self.power_terms.iter().map(|t| self.resolve_power_scale(t, &suffixes)).sum();
+            return total + sum * values[0];
+        }
+        let mut positioned: Vec<(usize, F)> = Vec::with_capacity(self.power_terms.len());
+        for term in &self.power_terms {
+            let scale = self.resolve_power_scale(term, &suffixes);
+            if scale == F::ZERO {
+                continue;
+            }
+            match term.position {
+                Some(pos) => positioned.push((pos, scale)),
+                None => total += scale * kernels::eval_horner(isa, values, term.base),
+            }
+        }
+        if !positioned.is_empty() {
+            let (positions, scales) = merge_positioned_scales(&mut positioned);
+            if !positions.is_empty() {
+                let mut evals = vec![F::ZERO; positions.len()];
+                kernels::evaluate_at_batch(isa, cpu.profile(), values, &positions, &mut evals);
+                total += kernels::inner_product(isa, &scales, &evals);
+            }
+        }
         total
-            + eval_power_terms(&self.power_terms, values, |term, vals| match term.position {
-                Some(pos) => kernels::evaluate_at(isa, vals, pos),
-                None => kernels::eval_horner(isa, vals, term.base),
-            })
     }
 }
 
 impl<F: Field> MainCoefficients<F> for LinearForm<F> {
     fn add_power_rows(&mut self, _cpu: &Cpu, rows: &[PowerRow<F>]) {
-        let stored = self.num_variables - self.min_variables;
         self.power_terms.reserve(rows.len());
-        self.squares.reserve(rows.len().saturating_mul(stored));
         for &row in rows {
             self.push_power_term(row, None);
         }
-        assert!(self.squares.len() >= self.power_terms.len() * stored);
         assert!(self.power_terms.len() <= self.power_terms.capacity());
+        assert!(self.min_variables <= self.num_variables);
     }
 
     fn add_power_rows_positioned(&mut self, _cpu: &Cpu, rows: &[(PowerRow<F>, Option<usize>)]) {
-        let stored = self.num_variables - self.min_variables;
         self.power_terms.reserve(rows.len());
-        self.squares.reserve(rows.len().saturating_mul(stored));
         for &(row, position) in rows {
             self.push_power_term(row, position);
         }
-        assert!(self.squares.len() >= self.power_terms.len() * stored);
         assert!(self.power_terms.len() <= self.power_terms.capacity());
+        assert!(self.min_variables <= self.num_variables);
     }
 }
 

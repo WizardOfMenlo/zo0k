@@ -8,7 +8,7 @@ use crate::error::Result;
 use crate::field::Field;
 use crate::gpu::Gpu;
 use crate::hash::{Digest, Hasher};
-use crate::oracle::{Opening, Oracle};
+use crate::oracle::{Opening, Oracle, distinct_positions};
 use crate::parameters::{MASK_LEN, Stage};
 use crate::reed_solomon::RsField;
 use crate::rng::Rng;
@@ -52,26 +52,38 @@ fn square_pow2<F: Field>(mut value: F, log_exp: u32) -> F {
     value
 }
 
-fn merged_queries<'a, F: Field>(
-    positions: &'a [usize],
+fn fold_opening<F: Field>(cpu: &Cpu, opening: &Opening<F>, fold_challenges: &[F]) -> Vec<F> {
+    let weights = cpu.eq_table_serial(fold_challenges);
+    let isa = cpu.isa();
+    let (_, columns) = opening.entries();
+    let folded: Vec<F> = columns.iter().map(|col| kernels::inner_product(isa, col, &weights)).collect();
+    assert_eq!(folded.len(), columns.len());
+    assert_eq!(weights.len(), 1usize << fold_challenges.len());
+    folded
+}
+
+fn merged_folded_queries<F: Field>(
+    positions: &[usize],
     batching: F,
-    opening: &'a Opening<F>,
-) -> Vec<(usize, F, &'a [F])> {
-    assert!(!positions.is_empty());
+    unique: &[usize],
+    folded: &[F],
+) -> Vec<(usize, F, F)> {
+    assert!(!positions.is_empty() && unique.len() == folded.len());
     let mut coefficient = batching;
-    let mut entries: Vec<(usize, F, &'a [F])> = Vec::with_capacity(positions.len());
-    for (column, &position) in opening.columns(positions).zip(positions) {
+    let mut entries: Vec<(usize, F, F)> = Vec::with_capacity(positions.len());
+    for &position in positions {
+        let index = unique.binary_search(&position).expect("the position was opened");
         coefficient *= batching;
-        entries.push((position, coefficient, column));
+        entries.push((position, coefficient, folded[index]));
     }
     entries.sort_unstable_by_key(|entry| entry.0);
     let mut write = 0usize;
     for read in 0..entries.len() {
-        let (pos, coeff, col) = entries[read];
+        let (pos, coeff, val) = entries[read];
         if write > 0 && entries[write - 1].0 == pos {
             entries[write - 1].1 += coeff;
         } else {
-            entries[write] = (pos, coeff, col);
+            entries[write] = (pos, coeff, val);
             write += 1;
         }
     }
@@ -162,7 +174,9 @@ impl CodeSwitch<'_> {
     ) -> (ProverClaim<F>, Witness<F>) {
         let (challenges, ood_answer, witness) = self.commit_next(None, transcript, row, rng);
         let opening = oracle.open(self.cpu, transcript, &challenges.positions, self.source.rows());
-        let next = self.next_claim(claim, &challenges, ood_answer, &opening, fold_challenges);
+        let (unique, _) = opening.entries();
+        let folded = fold_opening(self.cpu, &opening, fold_challenges);
+        let next = self.next_claim(claim, &challenges, ood_answer, unique, &folded);
         (next, witness)
     }
 
@@ -189,59 +203,64 @@ impl CodeSwitch<'_> {
         transcript.check_work(self.query_pow_bits)?;
         let positions = transcript.challenge_positions(self.source.domain_size, self.source.queries);
         let batching = transcript.challenge_field();
-        let opening = Opening::read(
+        let unique = distinct_positions(&positions);
+        let weights = self.cpu.eq_table_serial(fold_challenges);
+        let folded = Opening::verify_folded(
             self.cpu,
             transcript,
             root,
             self.source.domain_size,
-            &positions,
+            &unique,
             self.source.rows(),
-            |_, _| Vec::new(),
+            &weights,
+            None,
         )?;
 
         let challenges = SwitchChallenges { ood_point, pad_coefficients, positions, batching };
-        Ok((self.next_claim(claim, &challenges, ood_answer, &opening, fold_challenges), next_root))
+        Ok((self.next_claim(claim, &challenges, ood_answer, &unique, &folded), next_root))
     }
 
     fn build_baseline_rows<F: RsField>(
         &self,
         mut target: F,
-        opened: (&SwitchChallenges<F>, F, &Opening<F>),
-        fold_challenges: &[F],
+        challenges: &SwitchChallenges<F>,
+        ood_answer: F,
+        unique: &[usize],
+        folded: &[F],
     ) -> ClaimParts<F> {
-        let (challenges, ood_answer, opening) = opened;
         assert!(!self.source.is_zero_knowledge() && !self.next.is_zero_knowledge());
         assert!(self.next.aux_len == 0 && challenges.pad_coefficients.is_empty());
         let ood_coeff = challenges.batching;
-        let queries = merged_queries(&challenges.positions, ood_coeff, opening);
+        let queries = merged_folded_queries(&challenges.positions, ood_coeff, unique, folded);
         let mut main_rows = Vec::with_capacity(1 + queries.len());
         main_rows.push((PowerRow { scale: ood_coeff, base: challenges.ood_point }, None));
         target += ood_coeff * ood_answer;
-        let weights = self.cpu.eq_table(fold_challenges);
-        for (position, coefficient, column) in queries {
+        for (position, coefficient, value) in queries {
             main_rows.push((PowerRow { scale: coefficient, base: F::point(position) }, Some(position)));
-            target += coefficient * kernels::inner_product(self.cpu.isa(), column, &weights);
+            target += coefficient * value;
         }
         assert!(!main_rows.is_empty());
         ClaimParts { aux: Vec::new(), main_rows, target }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_aux_and_rows<F: RsField>(
         &self,
         aux_form: &[F],
         mask_form: Option<&[F; MASK_LEN]>,
         mut target: F,
-        opened: (&SwitchChallenges<F>, F, &Opening<F>),
-        fold_challenges: &[F],
+        challenges: &SwitchChallenges<F>,
+        ood_answer: F,
+        unique: &[usize],
+        folded: &[F],
     ) -> ClaimParts<F> {
         let source = self.source;
         assert_eq!(source.is_zero_knowledge(), self.next.is_zero_knowledge());
         assert_eq!(mask_form.is_some(), source.is_zero_knowledge());
         let Some(mask_form) = mask_form else {
             assert!(aux_form.is_empty());
-            return self.build_baseline_rows(target, opened, fold_challenges);
+            return self.build_baseline_rows(target, challenges, ood_answer, unique, folded);
         };
-        let (challenges, ood_answer, opening) = opened;
         let isa = self.cpu.isa();
         assert_eq!(source.mask_len, MASK_LEN);
         assert!(source.main_len.is_power_of_two());
@@ -256,18 +275,16 @@ impl CodeSwitch<'_> {
 
         let ood_coeff = challenges.batching;
         let x = challenges.ood_point;
-        let queries = merged_queries(&challenges.positions, ood_coeff, opening);
+        let queries = merged_folded_queries(&challenges.positions, ood_coeff, unique, folded);
         let mut main_rows = Vec::with_capacity(1 + queries.len());
         main_rows.push((PowerRow { scale: ood_coeff, base: x }, None));
         kernels::add_powers_slice(isa, &mut aux[..pad_at], x, ood_coeff * square_pow2(x, main_log));
         kernels::add_scaled_slice(isa, &mut aux[pad_at..], &challenges.pad_coefficients, ood_coeff);
         target += ood_coeff * ood_answer;
 
-        let weights = self.cpu.eq_table(fold_challenges);
-        for (position, coefficient, column) in queries {
+        for (position, coefficient, value) in queries {
             let z = F::point(position);
-            kernels::add_powers_slice(isa, &mut aux[seed_at..pad_at], z, coefficient);
-            let after_seed = coefficient * z.pow(source.seed_len as u64);
+            let after_seed = kernels::add_powers_next(isa, &mut aux[seed_at..pad_at], z, coefficient);
             aux[mask_at] += after_seed;
             let after_mask_one = after_seed * z;
             aux[mask_at + 1] += after_mask_one;
@@ -277,7 +294,7 @@ impl CodeSwitch<'_> {
                 let aux_scale = after_mask * square_pow2(z, main_log);
                 kernels::add_powers_slice(isa, &mut aux[..mask_at], z, aux_scale);
             }
-            target += coefficient * kernels::inner_product(isa, column, &weights);
+            target += coefficient * value;
         }
         ClaimParts { aux, main_rows, target }
     }
@@ -287,16 +304,18 @@ impl CodeSwitch<'_> {
         claim: FoldedClaim<F, M>,
         challenges: &SwitchChallenges<F>,
         ood_answer: F,
-        opening: &Opening<F>,
-        fold_challenges: &[F],
+        unique: &[usize],
+        folded: &[F],
     ) -> Claim<F, M> {
         let FoldedClaim { mut main, aux: aux_form, mask: mask_form, target } = claim;
         let parts = self.build_aux_and_rows(
             &aux_form,
             mask_form.as_ref(),
             target,
-            (challenges, ood_answer, opening),
-            fold_challenges,
+            challenges,
+            ood_answer,
+            unique,
+            folded,
         );
         main.add_power_rows_positioned(self.cpu, &parts.main_rows);
         Claim { main, aux: parts.aux, target: parts.target }
@@ -310,12 +329,16 @@ impl CodeSwitch<'_> {
         next_main: &[F],
     ) -> (ProverClaim<F>, (F, F)) {
         assert_eq!(claim.eq.len(), next_main.len());
+        let (unique, _) = opened.opening.entries();
+        let folded = fold_opening(self.cpu, &opened.opening, fold_challenges);
         let parts = self.build_aux_and_rows(
             &[],
             claim.mask.as_ref(),
             claim.target,
-            (&opened.challenges, opened.ood_answer, &opened.opening),
-            fold_challenges,
+            &opened.challenges,
+            opened.ood_answer,
+            unique,
+            &folded,
         );
         let (main, round0) = claim::materialize_and_round_from_eq(
             self.cpu,
@@ -338,12 +361,16 @@ impl CodeSwitch<'_> {
     ) -> (ProverClaim<F>, (F, F)) {
         let FoldedClaim { mut main, aux: aux_form, mask: mask_form, target } = claim;
         assert_eq!(main.len(), next_main.len());
+        let (unique, _) = opened.opening.entries();
+        let folded = fold_opening(self.cpu, &opened.opening, fold_challenges);
         let parts = self.build_aux_and_rows(
             &aux_form,
             mask_form.as_ref(),
             target,
-            (&opened.challenges, opened.ood_answer, &opened.opening),
-            fold_challenges,
+            &opened.challenges,
+            opened.ood_answer,
+            unique,
+            &folded,
         );
         let round0 =
             claim::scale_add_powers_and_round(self.cpu, &mut main, main_scale, &parts.main_rows, next_main);

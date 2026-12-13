@@ -735,7 +735,112 @@ pub fn scenario(ctx: &mut Ctx) -> Result<(), Failure> {
         outer_transposes::<Gf2_128>(prng, octant_len)?;
         butterflies::<Gf2_256>(prng, len, w, quad)?;
         outer_transposes::<Gf2_256>(prng, octant_len)
+    })?;
+    ctx.check("isa_verifier_kernels", |prng| {
+        verifier_kernels::<Gf2_128>(prng)?;
+        verifier_kernels::<Gf2_256>(prng)
     })
+}
+
+fn eval_batch_case<F: RsField>(prng: &mut Prng, coeffs: &[F], positions: &[usize]) -> Result<(), String> {
+    let expected: Vec<F> = positions.iter().map(|&pos| horner(coeffs, F::point(pos))).collect();
+    let profile = prng.pick(&small_profiles());
+    for &isa in Isa::available() {
+        let mut out = vec![F::ZERO; positions.len()];
+        kernels::evaluate_at_batch(isa, profile, coeffs, positions, &mut out);
+        ensure(out == expected, || {
+            format!(
+                "{}: evaluate_at_batch len {} at {} positions on {} ({})",
+                F::NAME,
+                coeffs.len(),
+                positions.len(),
+                isa.name(),
+                profile.name
+            )
+        })?;
+    }
+    assert_eq!(expected.len(), positions.len());
+    Ok(())
+}
+
+fn verifier_eval_batches<F: RsField>(prng: &mut Prng) -> Result<(), String> {
+    let small_len = prng.pick(&[0usize, 1, 17, 73, 145, 256]);
+    let small_coeffs: Vec<F> = uniforms(prng, small_len);
+    let scattered: Vec<usize> = (0..prng.range(0, 20)).map(|_| prng.below(1 << 18)).collect();
+    eval_batch_case(prng, &small_coeffs, &scattered)?;
+
+    let (count, half) = prng.pick(&[(64usize, 64usize), (512, 512), (549, 512), (1091, 1024)]);
+    let coeffs: Vec<F> = uniforms(prng, count);
+    let cosets = [0usize, 1, 2, 3 + prng.below(60)];
+    let mut dense = Vec::with_capacity(40);
+    for &c in &cosets[..3] {
+        let base = c * half;
+        for oct in 0..8 {
+            dense.push(base + oct * (half / 8) + prng.below(half / 8));
+        }
+    }
+    dense.push(dense[0]);
+    dense.reverse();
+    eval_batch_case(prng, &coeffs, &dense)?;
+
+    let mut sparse = Vec::with_capacity(12);
+    for &c in &cosets[..2] {
+        let base = c * half;
+        sparse.push(base + prng.below(half / 8));
+        sparse.push(base + half - 1 - prng.below(half / 8));
+        sparse.push(base + half / 2 + prng.below(half / 8));
+        sparse.push(base + half / 4 + prng.below(half / 8));
+    }
+    sparse.push(sparse[1]);
+    eval_batch_case(prng, &coeffs, &sparse)
+}
+
+fn verifier_kernels<F: RsField>(prng: &mut Prng) -> Result<(), String> {
+    let len = kernel_len(prng);
+    let base: Vec<F> = uniforms(prng, len);
+    let src: Vec<F> = uniforms(prng, len);
+    let scale: F = scalar(prng);
+    let narrow_scale: F = base_scalar(prng);
+    let expected_scaled: Vec<F> = base.iter().zip(&src).map(|(&d, &s)| d + s * narrow_scale).collect();
+    for &isa in Isa::available() {
+        let mut dst = base.clone();
+        kernels::add_scaled_slice(isa, &mut dst, &src, narrow_scale);
+        ensure(dst == expected_scaled, || label::<F>("add_scaled_slice_base", len, isa))?;
+    }
+    for x in [scalar::<F>(prng), base_scalar::<F>(prng)] {
+        let mut expected = base.clone();
+        let mut power = scale;
+        for entry in &mut expected {
+            *entry += power;
+            power *= x;
+        }
+        for &isa in Isa::available() {
+            let mut dst = base.clone();
+            let next = kernels::add_powers_next(isa, &mut dst, x, scale);
+            ensure(dst == expected && next == power, || label::<F>("add_powers_next", len, isa))?;
+        }
+    }
+    let num_vars = prng.range(0, 14);
+    let ch_len = prng.range(0, 8);
+    let ch: Vec<F> = uniforms(prng, ch_len);
+    for base_pt in [scalar::<F>(prng), base_scalar::<F>(prng)] {
+        let mut power = base_pt;
+        for _ in 0..num_vars {
+            power = power.square();
+        }
+        let mut expected = F::ONE;
+        for (idx, &c) in ch.iter().rev().enumerate() {
+            expected *= F::ONE + (power - F::ONE) * c;
+            if idx + 1 < ch.len() {
+                power = power.square();
+            }
+        }
+        let got = kernels::fold_power_factor(base_pt, num_vars, &ch);
+        ensure(got == expected, || {
+            format!("{}: fold_power_factor vars={num_vars} ch={}", F::NAME, ch.len())
+        })?;
+    }
+    verifier_eval_batches::<F>(prng)
 }
 
 type Combination = (Isa, CacheProfile);
@@ -1171,5 +1276,29 @@ pub fn butterfly_tails() -> Result<(), String> {
         outer_transposes::<Gf2_128>(&mut prng, len.max(1))?;
         outer_transposes::<Gf2_256>(&mut prng, len.max(1))?;
     }
+    Ok(())
+}
+
+pub fn keccak_streaming() -> Result<(), String> {
+    let mut prng = Prng::new(0x5eed_0035);
+    let lens = [0usize, 1, 103, 104, 105, 135, 136, 137, 272, 544, 1089, 4136];
+    let splits = [1usize, 7, 136, 272, 500];
+    for &len in &lens {
+        let input = prng.bytes(len);
+        let expected = portable_hash::<Keccak256>(Domain::Transcript, &input);
+        let mut whole = Keccak256::new(Domain::Transcript);
+        whole.update(&input);
+        ensure(whole.finalize() == expected, || format!("keccak streaming whole len {len}"))?;
+        for &step in &splits {
+            let mut streamed = Keccak256::new(Domain::Transcript);
+            for chunk in input.chunks(step) {
+                streamed.update(chunk);
+            }
+            ensure(streamed.finalize() == expected, || {
+                format!("keccak streaming len {len} in steps of {step}")
+            })?;
+        }
+    }
+    assert!(lens.len() == 12 && splits.len() == 5);
     Ok(())
 }

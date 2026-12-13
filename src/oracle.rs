@@ -1,16 +1,16 @@
 use crate::arch::{Isa, kernels};
 use crate::backend::Cpu;
 use crate::error::{Error, Result};
-use crate::field::Field;
+use crate::field::{Field, Gf2_128, Gf2_256};
 use crate::gpu::{DeviceRows, Gpu};
 use crate::hash::{Digest, Domain, Hasher};
 use crate::merkle::{self, MerkleTree};
 use crate::parallel;
 use crate::transcript::{ProverTranscript, VerifierTranscript};
+use std::any::TypeId;
 
 const PARALLEL_THRESHOLD: usize = 1 << 12;
 const LEAF_BATCH_MAX: usize = Isa::HASH_LANES_MAX;
-const PARALLEL_LEAF_MIN: usize = 8;
 const POINTER_BITS_MIN: u32 = 16;
 
 const DEVICE_LIES: &str = "the gpu reads back blocks that its commitment does not hold";
@@ -325,30 +325,9 @@ impl<F: Field> Opening<F> {
         let positions = distinct(positions);
         let columns = positions.iter().map(|_| transcript.read_fields(width)).collect::<Result<Vec<_>>>()?;
         assert!(columns.len() == positions.len() && columns.iter().all(|column| column.len() == width));
-        let rests: Vec<Vec<F>> = if positions.len() * width < PARALLEL_THRESHOLD {
-            positions.iter().zip(&columns).map(|(&position, column)| complete(position, column)).collect()
-        } else {
-            parallel::map_range(positions.len(), 1, |index| complete(positions[index], &columns[index]))
-        };
-        let leaves: Vec<(usize, Digest)> = if positions.len() * width < PARALLEL_THRESHOLD {
-            hash_leaf_slice::<H, F>(isa, &positions, &columns, &rests, width, usize::BITS)
-        } else {
-            let pieces = parallel::map_pieces(positions.len(), PARALLEL_LEAF_MIN, |range| {
-                hash_leaf_slice::<H, F>(
-                    isa,
-                    &positions[range.clone()],
-                    &columns[range.clone()],
-                    &rests[range],
-                    width,
-                    usize::BITS,
-                )
-            });
-            let mut flat = Vec::with_capacity(positions.len());
-            for piece in pieces {
-                flat.extend(piece);
-            }
-            flat
-        };
+        let rests: Vec<Vec<F>> =
+            positions.iter().zip(&columns).map(|(&position, column)| complete(position, column)).collect();
+        let leaves = hash_leaf_slice::<H, F>(isa, &positions, &columns, &rests, width, usize::BITS);
         assert!(leaves.len() == positions.len() && rests.len() == positions.len());
         let computed = merkle::root_from_opening::<H>(cpu, len, &leaves, || transcript.read_digest())?;
         if computed != *root {
@@ -369,6 +348,151 @@ impl<F: Field> Opening<F> {
             &self.columns[index][..]
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_folded<H: Hasher>(
+        cpu: &Cpu,
+        transcript: &mut VerifierTranscript<H>,
+        root: &Digest,
+        len: usize,
+        unique: &[usize],
+        width: usize,
+        weights: &[F],
+        mask_extra: Option<(&[F], F)>,
+    ) -> Result<Vec<F>> {
+        assert_eq!(weights.len(), width);
+        assert!(unique.windows(2).all(|pair| pair[0] < pair[1]));
+        if let Some((evals, _)) = mask_extra {
+            assert_eq!(evals.len(), unique.len());
+        }
+        let col_bytes = width.checked_mul(F::BYTES).ok_or(Error::InvalidProof("the proof is too short"))?;
+        let rest_len = usize::from(mask_extra.is_some());
+        let isa = cpu.isa();
+        let lanes = isa.hash_lanes();
+        let batched = (!unique.is_empty()).then(|| leaf_len_bytes::<F>(width, rest_len)).flatten().and_then(
+            |len_bytes| {
+                let batch = leaf_scratch_batch(lanes, unique.len(), len_bytes, usize::BITS);
+                (batch > 0).then_some((batch, len_bytes as usize))
+            },
+        );
+        let (leaves, folded) = match batched {
+            Some((leaf_batch, leaf_bytes)) => hash_folded_leaves_batched::<H, F>(
+                isa, transcript, unique, width, col_bytes, weights, mask_extra, leaf_batch, leaf_bytes,
+            )?,
+            None => hash_folded_leaves_stream::<H, F>(
+                isa, transcript, unique, width, col_bytes, weights, mask_extra,
+            )?,
+        };
+        assert!(leaves.len() == unique.len() && folded.len() == unique.len());
+        let computed = merkle::root_from_opening::<H>(cpu, len, &leaves, || transcript.read_digest())?;
+        if computed != *root {
+            return Err(Error::InvalidProof("an opening does not match its commitment"));
+        }
+        Ok(folded)
+    }
+}
+
+fn parse_column_into<F: Field>(raw: &[u8], col_buf: &mut [F]) -> Result<()> {
+    assert_eq!(raw.len(), col_buf.len() * F::BYTES);
+    for (dst, chunk) in col_buf.iter_mut().zip(raw.chunks_exact(F::BYTES)) {
+        *dst =
+            F::from_bytes(chunk).ok_or(Error::InvalidProof("a field element is not encoded canonically"))?;
+    }
+    assert_eq!(raw.len(), col_buf.len() * F::BYTES);
+    Ok(())
+}
+
+type FoldedLeaves<F> = (Vec<(usize, Digest)>, Vec<F>);
+
+#[allow(clippy::too_many_arguments)]
+fn hash_folded_leaves_batched<H: Hasher, F: Field>(
+    isa: Isa,
+    transcript: &mut VerifierTranscript<H>,
+    unique: &[usize],
+    width: usize,
+    col_bytes: usize,
+    weights: &[F],
+    mask_extra: Option<(&[F], F)>,
+    leaf_batch: usize,
+    leaf_bytes: usize,
+) -> Result<FoldedLeaves<F>> {
+    assert!(!unique.is_empty() && (1..=LEAF_BATCH_MAX).contains(&leaf_batch));
+    assert!(leaf_bytes >= 8 + col_bytes);
+    let raw_canonical =
+        TypeId::of::<F>() == TypeId::of::<Gf2_128>() || TypeId::of::<F>() == TypeId::of::<Gf2_256>();
+    let mut col_buf = vec![F::ZERO; width];
+    let mut scratch = vec![0u8; leaf_batch * leaf_bytes];
+    let mut digests = [[0u8; 32]; LEAF_BATCH_MAX];
+    let mut leaves = Vec::with_capacity(unique.len());
+    let mut folded = Vec::with_capacity(unique.len());
+    let steps = unique.len().div_ceil(leaf_batch);
+    for step in 0..steps {
+        let done = step * leaf_batch;
+        let batch = (unique.len() - done).min(leaf_batch);
+        for lane in 0..batch {
+            let index = done + lane;
+            let raw = transcript.read_bytes(col_bytes)?;
+            parse_column_into(raw, &mut col_buf)?;
+            let dot = kernels::inner_product(isa, &col_buf, weights);
+            folded.push(dot);
+            let base = lane * leaf_bytes;
+            scratch[base..base + 8].copy_from_slice(&(unique[index] as u64).to_le_bytes());
+            if raw_canonical {
+                scratch[base + 8..base + 8 + col_bytes].copy_from_slice(raw);
+            } else {
+                let mut offset = base + 8;
+                for &element in &col_buf {
+                    element.write_bytes(&mut scratch[offset..offset + F::BYTES]);
+                    offset += F::BYTES;
+                }
+            }
+            if let Some((evals, combination)) = mask_extra {
+                let extra = evals[index] - dot * combination;
+                extra.write_bytes(&mut scratch[base + 8 + col_bytes..base + leaf_bytes]);
+            }
+        }
+        kernels::hash_equal_len_batch::<H>(
+            isa,
+            Domain::MerkleLeaf,
+            &scratch[..batch * leaf_bytes],
+            leaf_bytes,
+            &mut digests[..batch],
+        );
+        for (lane, &digest) in digests[..batch].iter().enumerate() {
+            leaves.push((unique[done + lane], digest));
+        }
+    }
+    Ok((leaves, folded))
+}
+
+fn hash_folded_leaves_stream<H: Hasher, F: Field>(
+    isa: Isa,
+    transcript: &mut VerifierTranscript<H>,
+    unique: &[usize],
+    width: usize,
+    col_bytes: usize,
+    weights: &[F],
+    mask_extra: Option<(&[F], F)>,
+) -> Result<FoldedLeaves<F>> {
+    assert_eq!(weights.len(), width);
+    let mut col_buf = vec![F::ZERO; width];
+    let mut leaves = Vec::with_capacity(unique.len());
+    let mut folded = Vec::with_capacity(unique.len());
+    for (index, &pos) in unique.iter().enumerate() {
+        let raw = transcript.read_bytes(col_bytes)?;
+        parse_column_into(raw, &mut col_buf)?;
+        let dot = kernels::inner_product(isa, &col_buf, weights);
+        folded.push(dot);
+        let extra = mask_extra.map(|(evals, combination)| evals[index] - dot * combination);
+        let digest = merkle::leaf_digest::<H, F>(pos, col_buf.iter().copied().chain(extra));
+        leaves.push((pos, digest));
+    }
+    assert_eq!(leaves.len(), unique.len());
+    Ok((leaves, folded))
+}
+
+pub(crate) fn distinct_positions(positions: &[usize]) -> Vec<usize> {
+    distinct(positions)
 }
 
 fn distinct(positions: &[usize]) -> Vec<usize> {
