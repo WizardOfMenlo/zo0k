@@ -93,6 +93,11 @@ and links nothing more. It loads the system frameworks at run time, when a GPU
 is first asked for, which takes about 25 ms, and compiles a hash kernel when it
 is first used, which takes about 0.1 s the first time and a few milliseconds
 once the system has cached the kernel.
+Threads may share one `Gpu`. A thread that holds the lock of the Metal device
+does no work on the thread pool: a proof-of-work search holds it for one
+command, and a Merkle commitment only to take its staging buffers and to put
+them back. Commitments of several threads copy their rows side by side, each
+into buffers of its own, and the device keeps one set of buffers afterwards.
 
 On Linux on x86-64 with an NVIDIA GPU the same `--gpu` and `Gpu::detect()`
 offload proofs of work of at least 16 bits, through OpenCL, and, through

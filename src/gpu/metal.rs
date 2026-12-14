@@ -4,9 +4,9 @@ use crate::error::{Error, Result};
 use crate::hash::Digest;
 use crate::parallel;
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::mem::transmute;
+use std::mem::{self, transmute};
 use std::ptr;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 type Id = *mut c_void;
 type Sel = *mut c_void;
@@ -201,11 +201,13 @@ struct SharedBuffer {
     gpu_addr: u64,
 }
 
+#[derive(Default)]
 struct MerkleSlot {
     staging: Option<SharedBuffer>,
     out: Option<SharedBuffer>,
 }
 
+#[derive(Default)]
 struct Workspace {
     slots: [MerkleSlot; 2],
 }
@@ -224,6 +226,36 @@ impl Drop for InFlight {
             unsafe { msg!(self.command.runtime, (), self.command.object, c"waitUntilCompleted") }
         }
     }
+}
+
+struct Held<'a> {
+    workspace: MutexGuard<'a, Workspace>,
+    _bar: parallel::Bar,
+}
+
+struct Lease<'a> {
+    device: &'a Device,
+    inflight: Option<InFlight>,
+    workspace: Workspace,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        drop(self.inflight.take());
+        assert!(self.inflight.is_none());
+        let spare = self.device.shelve(mem::take(&mut self.workspace));
+        drop(spare);
+    }
+}
+
+fn keep_larger(kept: &mut Option<SharedBuffer>, back: &mut Option<SharedBuffer>) {
+    let cap_bytes = |slot: &Option<SharedBuffer>| slot.as_ref().map_or(0, |buf| buf.cap_bytes);
+    let (kept_bytes, back_bytes) = (cap_bytes(kept), cap_bytes(back));
+    if back_bytes > kept_bytes {
+        mem::swap(kept, back);
+    }
+    assert!(cap_bytes(kept) == kept_bytes.max(back_bytes));
+    assert!(cap_bytes(back) == kept_bytes.min(back_bytes));
 }
 
 struct RowSources<'a>(&'a [(*const u8, usize)]);
@@ -245,40 +277,6 @@ pub(super) struct Device {
 
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
-
-fn ensure_buffer<'a>(
-    runtime: &'static Runtime,
-    device: Id,
-    slot: &'a mut Option<SharedBuffer>,
-    need_bytes: usize,
-    need_addr: bool,
-) -> Result<&'a SharedBuffer> {
-    assert!(need_bytes > 0);
-    if slot.as_ref().is_none_or(|buf| buf.cap_bytes < need_bytes) {
-        let cap_bytes = need_bytes.next_power_of_two().max(4096);
-        let raw = unsafe {
-            msg!(
-                runtime,
-                Id,
-                device,
-                c"newBufferWithLength:options:",
-                cap_bytes => usize,
-                STORAGE_MODE_SHARED => usize,
-            )
-        };
-        let buffer = runtime.owned(raw).ok_or_else(|| Error::Device("metal gave no shared buffer".into()))?;
-        let contents = unsafe { msg!(runtime, *mut c_void, buffer.object, c"contents") }.cast::<u8>();
-        if contents.is_null() {
-            return Err(Error::Device("metal gave a null buffer mapping".into()));
-        }
-        let gpu_addr =
-            if need_addr { unsafe { msg!(runtime, u64, buffer.object, c"gpuAddress") } } else { 0 };
-        *slot = Some(SharedBuffer { buffer, contents, cap_bytes, gpu_addr });
-    }
-    let buf = slot.as_ref().expect("buffer allocated");
-    assert!(buf.cap_bytes >= need_bytes && !buf.contents.is_null());
-    Ok(buf)
-}
 
 fn patch_merkle_params(
     template: &[u8; MERKLE_PARAMS_BYTES],
@@ -359,13 +357,12 @@ impl Device {
             msg!(runtime, u8, best.object, c"respondsToSelector:", sel => Sel) != 0
         };
         let name = unsafe { text(runtime, msg!(runtime, Id, device.object, c"name")) };
-        let empty_slot = || MerkleSlot { staging: None, out: None };
         Some(Self {
             runtime,
             name,
             has_gpu_address,
             pipelines: [const { OnceLock::new() }; PIPELINES],
-            dispatch: Mutex::new(Workspace { slots: [empty_slot(), empty_slot()] }),
+            dispatch: Mutex::new(Workspace::default()),
             meter: Meter::new(),
             best_contents,
             best,
@@ -472,7 +469,11 @@ impl Device {
             assert!(!reason.is_empty());
             return Err(Error::Device(reason));
         }
-        match self.pipelines[slot].get_or_init(|| self.compile(kernel, "")) {
+        let compiled = self.pipelines[slot].get_or_init(|| {
+            let _bar = parallel::bar();
+            self.compile(kernel, "")
+        });
+        match compiled {
             Ok(pipeline) => {
                 assert!((1..=GROUP_THREADS_MAX).contains(&pipeline.group_threads));
                 assert!(!pipeline.state.object.is_null());
@@ -480,6 +481,28 @@ impl Device {
             }
             Err(reason) => Err(Error::Device(reason.clone())),
         }
+    }
+
+    fn hold(&self) -> Held<'_> {
+        let bar = parallel::bar();
+        let workspace = self.dispatch.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(parallel::is_barred());
+        Held { workspace, _bar: bar }
+    }
+
+    fn lease(&self) -> Lease<'_> {
+        let workspace = mem::take(&mut *self.hold().workspace);
+        Lease { device: self, inflight: None, workspace }
+    }
+
+    fn shelve(&self, mut back: Workspace) -> Workspace {
+        let mut held = self.hold();
+        for (kept, mine) in held.workspace.slots.iter_mut().zip(back.slots.iter_mut()) {
+            keep_larger(&mut kept.staging, &mut mine.staging);
+            keep_larger(&mut kept.out, &mut mine.out);
+        }
+        drop(held);
+        back
     }
 
     pub(super) fn search(&self, kernel: Kernel, params: &[u8], threads: usize) -> Result<Option<u32>> {
@@ -495,7 +518,7 @@ impl Device {
         let group_threads = threads.min(pipeline.group_threads);
         let groups = MtlSize { width: threads.div_ceil(group_threads), height: 1, depth: 1 };
         let group = MtlSize { width: group_threads, height: 1, depth: 1 };
-        let _dispatch = self.dispatch.lock().unwrap_or_else(PoisonError::into_inner);
+        let _held = self.hold();
         let _pool = runtime.pool();
         let command = unsafe { msg!(runtime, Id, self.queue.object, c"commandBuffer") };
         if command.is_null() {
@@ -546,6 +569,42 @@ impl Device {
         let best = unsafe { self.best_contents.read_volatile() };
         self.meter.complete()?;
         Ok((best != NOT_FOUND).then_some(best))
+    }
+
+    fn buffer<'a>(
+        &self,
+        slot: &'a mut Option<SharedBuffer>,
+        need_bytes: usize,
+        need_addr: bool,
+    ) -> Result<&'a SharedBuffer> {
+        assert!(need_bytes > 0);
+        let runtime = self.runtime;
+        if slot.as_ref().is_none_or(|buf| buf.cap_bytes < need_bytes) {
+            let cap_bytes = need_bytes.next_power_of_two().max(4096);
+            let raw = unsafe {
+                msg!(
+                    runtime,
+                    Id,
+                    self.device.object,
+                    c"newBufferWithLength:options:",
+                    cap_bytes => usize,
+                    STORAGE_MODE_SHARED => usize,
+                )
+            };
+            let buffer =
+                runtime.owned(raw).ok_or_else(|| Error::Device("metal gave no shared buffer".into()))?;
+            let contents = unsafe { msg!(runtime, *mut c_void, buffer.object, c"contents") }.cast::<u8>();
+            if contents.is_null() {
+                return Err(Error::Device("metal gave a null buffer mapping".into()));
+            }
+            let gpu_addr =
+                if need_addr { unsafe { msg!(runtime, u64, buffer.object, c"gpuAddress") } } else { 0 };
+            *slot = Some(SharedBuffer { buffer, contents, cap_bytes, gpu_addr });
+            self.meter.makes_buffer();
+        }
+        let buf = slot.as_ref().expect("buffer allocated");
+        assert!(buf.cap_bytes >= need_bytes && !buf.contents.is_null());
+        Ok(buf)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -652,11 +711,11 @@ impl Device {
         let out_bytes = chunk_blocks * size_of::<Digest>();
         let col_start = start + done * block_size;
         let (staging_ptr, staging_addr, staging_obj) = {
-            let s = ensure_buffer(self.runtime, self.device.object, &mut slot.staging, staging_bytes, true)?;
+            let s = self.buffer(&mut slot.staging, staging_bytes, true)?;
             (s.contents, s.gpu_addr, s.buffer.object)
         };
         stage_rows(rows, col_start * elem_bytes, chunk_row_bytes, staging_ptr, staging_addr, row_addrs);
-        let out_buf = ensure_buffer(self.runtime, self.device.object, &mut slot.out, out_bytes, false)?;
+        let out_buf = self.buffer(&mut slot.out, out_bytes, false)?;
         let params = patch_merkle_params(params_template, col_start as u64, chunk_blocks as u32);
         self.submit_merkle(
             pipeline,
@@ -693,18 +752,17 @@ impl Device {
         }
         let block_size = 1usize << skip_levels;
         let pipeline = self.pipeline(kernel)?;
-        let mut workspace = self.dispatch.lock().unwrap_or_else(PoisonError::into_inner);
         let blocks_per_chunk = super::merkle_chunk_blocks(out.len(), rows.len(), elem_bytes, skip_levels);
         let steps = out.len().div_ceil(blocks_per_chunk);
         let mut row_addrs = vec![0u64; rows.len()];
-        let mut inflight: Option<InFlight> = None;
+        let mut lease = self.lease();
         let mut done = 0usize;
         for step in 0..steps {
             let slot_idx = step & 1;
             let chunk_blocks = (out.len() - done).min(blocks_per_chunk);
             let next = self.stage_and_submit_chunk(
                 pipeline,
-                &mut workspace.slots[slot_idx],
+                &mut lease.workspace.slots[slot_idx],
                 slot_idx,
                 params_template,
                 rows,
@@ -715,14 +773,14 @@ impl Device {
                 block_size,
                 elem_bytes,
             )?;
-            if let Some(prev) = inflight.replace(next) {
-                self.finish_merkle(prev, &workspace, out)?;
+            if let Some(prev) = lease.inflight.replace(next) {
+                self.finish_merkle(prev, &lease.workspace, out)?;
             }
             done += chunk_blocks;
         }
         assert_eq!(done, out.len());
-        if let Some(last) = inflight {
-            self.finish_merkle(last, &workspace, out)?;
+        if let Some(last) = lease.inflight.take() {
+            self.finish_merkle(last, &lease.workspace, out)?;
         }
         Ok(())
     }

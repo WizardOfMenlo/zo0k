@@ -114,7 +114,7 @@ fn probe_bits(gpu: &Gpu) -> u32 {
     bits
 }
 
-fn reference<H: Hasher>(seed: &Digest, bits: u32, start: u64, count: u64) -> Option<u64> {
+pub fn reference<H: Hasher>(seed: &Digest, bits: u32, start: u64, count: u64) -> Option<u64> {
     assert!(count == 0 || start <= u64::MAX - (count - 1));
     let isa = Cpu::detect().isa();
     let chunks = count.div_ceil(REFERENCE_CHUNK_NONCES);
@@ -528,7 +528,7 @@ fn random_search<H: Hasher>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {
     })
 }
 
-fn cpu_merkle_blocks<H: Hasher, F: Field>(
+pub fn cpu_merkle_blocks<H: Hasher, F: Field>(
     cpu: &Cpu,
     rows: &[Vec<F>],
     start: usize,

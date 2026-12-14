@@ -363,6 +363,7 @@ pub(crate) struct Meter {
     between: AtomicU64,
     crossings: AtomicU64,
     marks: AtomicU64,
+    buffers: AtomicU64,
     pow_proven: [OnceLock<std::result::Result<(), String>>; limits::HASHES],
 }
 
@@ -397,6 +398,7 @@ impl Meter {
             between: AtomicU64::new(0),
             crossings: AtomicU64::new(0),
             marks: AtomicU64::new(0),
+            buffers: AtomicU64::new(0),
             pow_proven: [const { OnceLock::new() }; limits::HASHES],
         };
         assert!(meter.dispatches() == 0 && !meter.is_retired());
@@ -432,6 +434,12 @@ impl Meter {
         }
         let before = self.crossings.fetch_add(1, Ordering::Relaxed);
         assert!(before < u64::MAX && self.crossings.load(Ordering::Relaxed) > 0);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn makes_buffer(&self) {
+        let before = self.buffers.fetch_add(1, Ordering::Relaxed);
+        assert!(before < u64::MAX && self.buffers.load(Ordering::Relaxed) > 0);
     }
 
     pub(crate) fn dispatches(&self) -> u64 {
@@ -916,6 +924,10 @@ impl Gpu {
 
     pub fn marks(&self) -> u64 {
         self.device.meter().marks.load(Ordering::Relaxed)
+    }
+
+    pub fn merkle_buffers(&self) -> u64 {
+        self.device.meter().buffers.load(Ordering::Relaxed)
     }
 
     pub fn has_power_kernel<F: Field>() -> bool {

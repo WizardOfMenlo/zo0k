@@ -267,6 +267,56 @@ host lacks, the run under Rosetta 2, `nm`, the wasm steps.
   the sim has passed on a machine with an NVIDIA GPU with that check as its
   only failure, and take the digest of `sim --gpu-text KERNEL opencl` from an
   implementation that is not this crate.
+  A thread that holds the lock of the Metal device stays out of the thread
+  pool. `Device::dispatch` (`src/gpu/metal.rs`) guards the answer buffer of a
+  search and the staging buffers of the Merkle path. A thread that waits for
+  its own job in the pool runs open pieces of the jobs of other threads
+  (`help_slot_until_done` in `src/parallel.rs`); when such a piece calls the
+  same device, the thread asks for the lock that it holds and the process
+  hangs for good. `merkle_blocks` used to copy its rows on the pool under that
+  lock. The lock is now taken in one place, `Device::hold`, which first bars
+  the thread (`parallel::bar`), so pool use under it fails at once and without
+  a race. A search holds it for its one command. `merkle_blocks` holds it
+  twice and briefly: to take the buffers out (`Device::lease`) and to put them
+  back (`Lease::drop`, which first waits for a command that is still in
+  flight, also after an error or a panic). It stages and submits with no lock
+  held. A call that finds no buffers makes its own, so two calls never share a
+  staging or an output buffer. Of the buffers that come back the device keeps
+  the larger one at each of its four places and frees the other outside the
+  lock: it holds one set at rest, as before, and one more for each call that
+  runs meanwhile. The build of a pipeline runs under a bar too. The dispatch
+  counts and the proof bytes are unchanged.
+  `gpu_metal_lock_bars_the_pool` (`src/bin/sim/confined.rs`) reads `metal.rs`
+  on every machine, because only a Mac compiles it: the lock is taken once, in
+  `hold`, after the bar; `hold` is called once each by `search`, `lease` and
+  `shelve` and by nothing else, and none of the three names the pool or the
+  staging; `Lease::drop` waits before it puts the buffers back. It reads
+  spellings: pool use in a function that a holder calls is seen only by the
+  bar, on a Mac. No run sees the order in `Lease::drop`: a command is in
+  flight there only after an error, and the one error that the sim can inject
+  there (`Fault::Fail`) retires the `Gpu`, so no later call takes the buffers.
+  `gpu_merkle_threads_share_the_device` (`src/bin/sim/gpu_shared.rs`) runs the
+  race on a machine with Metal, in a child process
+  (`sim --gpu-merkle-shared`). On one `Gpu`, three threads hash Merkle blocks
+  of 6 to 16 MiB of rows, each its own rows, in two to five chunks; two prove,
+  over GF(2^256) with BLAKE3 and over GF(2^128) with Keccak-256, with a Merkle
+  commitment and a proof of work that go to the GPU; and eight run joins whose
+  pieces hash Merkle blocks and search nonces, after random pauses. Every
+  root, nonce and proof must be the CPU's, the dispatches must be the sum of
+  what each call takes alone, and the `Gpu` stays in use. Before and after the
+  race a second pass over the shapes must make no buffer
+  (`Gpu::merkle_buffers`): that is what sees a call that does not put its
+  buffers back. The parent stops the child after 120 s and fails with a
+  message that says no progress; a run takes about 1 s. With the lock held
+  around the staging, as it was, the child stopped in 30 runs of 30, after 0
+  to 144 of its 248 steps; with a bar under that lock
+  `gpu_merkle_matches_cpu`, `gpu_merkle_chunks_match_cpu` and `cli_gpu_flag`
+  panic as well. With calls that share the buffers of the device the first
+  roots differ from the CPU's. Which buffer the device keeps when two come
+  back changes only how often a buffer is made, and no check pins it. The
+  OpenCL backend has no Merkle path, and it holds its lock without a bar:
+  `gpu_opencl_names_no_pool` (`src/bin/sim/confined.rs`) reads its modules
+  on every machine and requires that none names the thread pool.
 - **The device commit computes what the CPU encode and Merkle tree compute.**
   On an NVIDIA GPU `Gpu::encode_rows` gives the codeword of
   `kernels::encode_batch` and leaves it on the device (`DeviceRows`);

@@ -14,6 +14,7 @@ mod gpu_faults;
 mod gpu_mains;
 mod gpu_power;
 mod gpu_prover;
+mod gpu_shared;
 mod gpu_steps;
 mod gpu_text;
 mod growth;
@@ -49,7 +50,7 @@ const WASM_FRESH_SEEDS: usize = 200;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
-const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --gpu-ptx MODULE | sim --gpu-lost | sim --gpu-lost-prover N | sim --gpu-lost-queued | sim --gpu-refused-warm | sim --gpu-shared | sim --wasm [--fresh N] | sim --growth | sim --trap main|worker";
+const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --gpu-ptx MODULE | sim --gpu-lost | sim --gpu-lost-prover N | sim --gpu-lost-queued | sim --gpu-refused-warm | sim --gpu-shared | sim --gpu-merkle-shared | sim --wasm [--fresh N] | sim --growth | sim --trap main|worker";
 const TRAP_MESSAGE: &str = "sim --trap asks for this panic";
 const UNKNOWN_ISA: &str = "x86_64-avx99";
 const FORCED_CHILD_SEED: u64 = 0xa;
@@ -172,6 +173,9 @@ fn one_off_checks() -> Vec<OneOff> {
         ("gpu_prover_refused_warm_up_tries_again", gpu_prover::refused_warm_up_tries_again),
         ("gpu_prover_survives_device_loss", gpu_prover::device_loss_is_survived),
         ("gpu_prover_threads_share_the_device", gpu_prover::threads_share_the_device),
+        ("gpu_merkle_threads_share_the_device", gpu_shared::threads_share_the_device),
+        ("gpu_metal_lock_bars_the_pool", confined::metal_lock_bars_the_pool),
+        ("gpu_opencl_names_no_pool", confined::opencl_names_no_pool),
         ("cli_gpu_hidden_device", cli::gpu_hidden_device),
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),
@@ -209,6 +213,7 @@ enum Mode {
     GpuLostQueued,
     GpuRefusedWarm,
     GpuShared,
+    GpuMerkleShared,
     Guard(guard::Stage),
     Wasm { fresh: usize },
     Growth,
@@ -248,6 +253,7 @@ fn parse_mode(words: &[&str]) -> Result<Mode, String> {
         ["--gpu-lost-queued"] => Ok(Mode::GpuLostQueued),
         ["--gpu-refused-warm"] => Ok(Mode::GpuRefusedWarm),
         ["--gpu-shared"] => Ok(Mode::GpuShared),
+        ["--gpu-merkle-shared"] => Ok(Mode::GpuMerkleShared),
         ["--guard", stage] => guard::Stage::from_name(stage).map(Mode::Guard),
         ["--wasm"] => Ok(Mode::Wasm { fresh: WASM_FRESH_SEEDS }),
         ["--wasm", "--fresh", count] => Ok(Mode::Wasm { fresh: number(count)? as usize }),
@@ -449,10 +455,37 @@ fn corpus_tokens() -> Result<(), String> {
     Ok(())
 }
 
+const REJECTED_ARGUMENTS: [&[&str]; 23] = [
+    &["--gpu-merkle-shared", "7"],
+    &["--gpu-shared", "7"],
+    &["--gpu-lost-queued", "7"],
+    &["--gpu-lost", "50"],
+    &["--gpu-lost-prover"],
+    &["--gpu-lost-prover", "soon"],
+    &["--gpu-lost-prover", "7", "8"],
+    &["--gpu-refused-warm", "7"],
+    &["--gpu-ptx"],
+    &["--gpu-ptx", "bogus"],
+    &["--wasm", "50"],
+    &["--isa", "portable", "--wasm"],
+    &["--growth", "50"],
+    &["--isa", "portable", "--growth"],
+    &["--trap"],
+    &["--trap", "thread"],
+    &["--isa", "portable", "--trap", "main"],
+    &["--isa"],
+    &["--fresh", "50", "--isa"],
+    &["--isa", "portable", "--isa", "portable"],
+    &["--isa", UNKNOWN_ISA],
+    &["--isa", "portable", "--guard", "kernels"],
+    &["--isa", "portable", "--bogus"],
+];
+
 fn argument_forms() -> Result<(), String> {
     const { assert!(GATE_FRESH_SEEDS != 50 && HUNT_SECONDS_DEFAULT != 20 && WASM_FRESH_SEEDS != 50) };
     let portable = Some(Isa::Portable);
-    let accepted: [(&[&str], Mode, Option<Isa>); 17] = [
+    let accepted: [(&[&str], Mode, Option<Isa>); 18] = [
+        (&["--gpu-merkle-shared"], Mode::GpuMerkleShared, None),
         (&["--gpu-lost"], Mode::GpuLost, None),
         (&["--gpu-lost-prover", "7"], Mode::GpuLostProver(7), None),
         (&["--gpu-lost-queued"], Mode::GpuLostQueued, None),
@@ -471,30 +504,6 @@ fn argument_forms() -> Result<(), String> {
         (&["--hunt", "--isa", "portable"], Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }, portable),
         (&["--hunt", "--seconds", "20", "--isa", "portable"], Mode::Hunt { seconds: 20 }, portable),
     ];
-    let rejected: [&[&str]; 22] = [
-        &["--gpu-shared", "7"],
-        &["--gpu-lost-queued", "7"],
-        &["--gpu-lost", "50"],
-        &["--gpu-lost-prover"],
-        &["--gpu-lost-prover", "soon"],
-        &["--gpu-lost-prover", "7", "8"],
-        &["--gpu-refused-warm", "7"],
-        &["--gpu-ptx"],
-        &["--gpu-ptx", "bogus"],
-        &["--wasm", "50"],
-        &["--isa", "portable", "--wasm"],
-        &["--growth", "50"],
-        &["--isa", "portable", "--growth"],
-        &["--trap"],
-        &["--trap", "thread"],
-        &["--isa", "portable", "--trap", "main"],
-        &["--isa"],
-        &["--fresh", "50", "--isa"],
-        &["--isa", "portable", "--isa", "portable"],
-        &["--isa", UNKNOWN_ISA],
-        &["--isa", "portable", "--guard", "kernels"],
-        &["--isa", "portable", "--bogus"],
-    ];
     let parse = |words: &[&str]| {
         let arguments: Vec<String> = words.iter().map(|word| word.to_string()).collect();
         parse_arguments(&arguments)
@@ -503,7 +512,7 @@ fn argument_forms() -> Result<(), String> {
         let parsed = parse(words);
         ensure(parsed == Ok((mode, forced)), || format!("the arguments {words:?} parse as {parsed:?}"))?;
     }
-    for words in rejected {
+    for words in REJECTED_ARGUMENTS {
         let parsed = parse(words);
         ensure(parsed.is_err(), || format!("the arguments {words:?} parse as {parsed:?}"))?;
     }
@@ -781,6 +790,7 @@ fn main() -> ExitCode {
         Mode::GpuLostQueued => return gpu_steps::lost_between_child(),
         Mode::GpuRefusedWarm => return gpu_prover::refused_warm_child(),
         Mode::GpuShared => return gpu_prover::shared_child(),
+        Mode::GpuMerkleShared => return gpu_shared::child(),
         Mode::Guard(stage) => return guard::run_child(stage),
         Mode::Wasm { fresh } => run_wasm(fresh),
         Mode::Growth => growth::run(),

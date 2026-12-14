@@ -49,6 +49,20 @@ const WAIT_ORDERS: [(&str, &str, [&str; 2]); 6] = [
     ("gpu/mod.rs", "pub struct QueuedRows {", ["queued: cuda::Queued,", "gap: Gap,"]),
 ];
 const BODY_ENDS: [&str; 2] = ["\n    }\n", "\n}\n"];
+const METAL_MODULE: &str = "gpu/metal.rs";
+const METAL_LOCK: &str = "self.dispatch.lock()";
+const METAL_HOLD: &str = ".hold()";
+const METAL_HOLDERS: [&str; 3] = ["fn search(", "fn lease(&self)", "fn shelve("];
+const METAL_POOL_TOKENS: [&str; 3] = ["parallel::", "stage_rows(", "stage_and_submit_chunk("];
+const METAL_ORDERS: [(&str, [&str; 2]); 4] = [
+    ("fn hold(&self)", ["let bar = parallel::bar();", METAL_LOCK]),
+    ("struct Held<'a> {", ["workspace: MutexGuard<'a, Workspace>,", "_bar: parallel::Bar,"]),
+    ("impl Drop for Lease<'_> {", ["drop(self.inflight.take());", "self.device.shelve("]),
+    ("fn pipeline(", ["let _bar = parallel::bar();", "self.compile(kernel, \"\")"]),
+];
+const OPENCL_DIR: &str = "gpu/opencl/";
+const OPENCL_MODULES_MIN: usize = 4;
+const POOL_TOKEN: &str = "parallel::";
 const ARCH_TOKENS: [&str; 7] =
     ["target_feature", "feature_detected", "core::arch", "std::arch", "x86_64::", "aarch64::", "wasm32::"];
 const ARCH_COUNTS: [(&str, [usize; 7]); 1] = [("growth.rs", [0, 0, 1, 0, 0, 0, 1])];
@@ -205,23 +219,60 @@ fn body_of<'a>(source: &'a str, head: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
+fn stands_in_order(name: &str, source: &str, head: &str, [first, then]: [&str; 2]) -> Result<(), String> {
+    assert!(!name.is_empty() && first != then);
+    let body = body_of(source, head).ok_or_else(|| format!("{name} does not hold `{head}` once"))?;
+    let places = [first, then].map(|token| (body.matches(token).count(), body.find(token)));
+    let ordered = places.iter().all(|&(count, _)| count == 1) && places[0].1 < places[1].1;
+    ensure(ordered, || {
+        format!(
+            "{name}: in `{head}` the token `{first}` does not stand once before `{then}`: they stand at {places:?}"
+        )
+    })
+}
+
+fn library_source(name: &str) -> Result<String, String> {
+    assert!(name.ends_with(".rs"));
+    ensure(module_names()?.iter().any(|found| found == name), || format!("{name} is not a library module"))?;
+    fs::read_to_string(format!("{SOURCE_DIR}/{name}")).map_err(|e| format!("{name}: {e}"))
+}
+
 pub fn device_waits_before_it_frees() -> Result<(), String> {
-    let names = module_names()?;
-    for (name, head, [first, then]) in WAIT_ORDERS {
-        ensure(names.iter().any(|found| found == name), || format!("{name} is not a library module"))?;
-        let source =
-            fs::read_to_string(format!("{SOURCE_DIR}/{name}")).map_err(|e| format!("{name}: {e}"))?;
-        let body = body_of(&source, head).ok_or_else(|| format!("{name} does not hold `{head}` once"))?;
-        let places = [first, then].map(|token| (body.matches(token).count(), body.find(token)));
-        let ordered = places.iter().all(|&(count, _)| count == 1) && places[0].1 < places[1].1;
-        ensure(ordered, || {
-            format!(
-                "{name}: in `{head}` the token `{first}` does not stand once before `{then}`: they stand at {places:?}"
-            )
-        })?;
+    for (name, head, order) in WAIT_ORDERS {
+        stands_in_order(name, &library_source(name)?, head, order)?;
     }
     assert!(WAIT_ORDERS.iter().all(|(_, head, order)| !head.is_empty() && order[0] != order[1]));
     assert!(BODY_ENDS.iter().all(|token| token.ends_with("}\n")));
+    Ok(())
+}
+
+pub fn metal_lock_bars_the_pool() -> Result<(), String> {
+    let name = METAL_MODULE;
+    let source = library_source(name)?;
+    for (head, order) in METAL_ORDERS {
+        stands_in_order(name, &source, head, order)?;
+    }
+    let locks = source.matches(METAL_LOCK).count();
+    ensure(locks == 1, || {
+        format!("{name} takes the lock of the device in {locks} places: only `hold` takes it, under a bar")
+    })?;
+    let mut holds = 0;
+    for head in METAL_HOLDERS {
+        let body = body_of(&source, head).ok_or_else(|| format!("{name} does not hold `{head}` once"))?;
+        let found = body.matches(METAL_HOLD).count();
+        let pooled: Vec<&str> = METAL_POOL_TOKENS.into_iter().filter(|token| body.contains(token)).collect();
+        ensure(found == 1 && pooled.is_empty(), || {
+            format!(
+                "{name}: `{head}` holds the lock of the device {found} times and names {pooled:?}: a holder takes it once and names neither the thread pool nor the staging"
+            )
+        })?;
+        holds += found;
+    }
+    let all = source.matches(METAL_HOLD).count();
+    ensure(holds == all, || {
+        format!("{name} holds the lock of the device in {all} places, {holds} of them in {METAL_HOLDERS:?}")
+    })?;
+    assert!(METAL_ORDERS[0].1[1] == METAL_LOCK && holds == METAL_HOLDERS.len());
     Ok(())
 }
 
@@ -250,6 +301,30 @@ pub fn marks_wait_for_the_copy() -> Result<(), String> {
     }
     assert!(MARKS_ORDER[1].ends_with(MARKS_CALL));
     ensure(calls == 1, || format!("the library computes the marks of the main rows in {calls} places"))
+}
+
+pub fn opencl_names_no_pool() -> Result<(), String> {
+    let names: Vec<String> =
+        module_names()?.into_iter().filter(|name| name.starts_with(OPENCL_DIR)).collect();
+    ensure(names.len() >= OPENCL_MODULES_MIN, || {
+        format!(
+            "{} modules stand under {OPENCL_DIR}, at least {OPENCL_MODULES_MIN} are expected",
+            names.len()
+        )
+    })?;
+    for name in &names {
+        let source =
+            fs::read_to_string(format!("{SOURCE_DIR}/{name}")).map_err(|e| format!("{name}: {e}"))?;
+        let found = source.matches(POOL_TOKEN).count();
+        ensure(found == 0, || {
+            format!(
+                "{name} names the thread pool {found} times: the opencl backend holds its lock without a bar and stays out of the pool"
+            )
+        })?;
+    }
+    assert!(OPENCL_DIR.ends_with('/') && METAL_POOL_TOKENS.contains(&POOL_TOKEN));
+    assert!(names.iter().all(|name| name.ends_with(".rs")));
+    Ok(())
 }
 
 fn token_counts<const N: usize>(source: &str, tokens: [&str; N]) -> [usize; N] {
