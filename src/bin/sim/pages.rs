@@ -11,8 +11,8 @@ const ADVISED_NAMES: [&str; 2] = ["vec_with_capacity", "advise_huge"];
 const ADVISED_PATH: &str = "pages::";
 const ADVISED_CALLS: [&str; 2] = ["(", "::<"];
 const ADVICE: &str = "madvise";
-const ADVISED_SITES: [(&str, usize); 3] =
-    [("bin/zo0k/bench.rs", 1), ("reed_solomon.rs", 3), ("witness.rs", 1)];
+const ADVISED_SITES: [(&str, usize); 4] =
+    [("bin/zo0k/bench.rs", 1), ("gpu/mod.rs", 2), ("reed_solomon.rs", 3), ("witness.rs", 1)];
 const HUGE_PAGE_BYTES: usize = 2 << 20;
 const HUGE_ADVISE_BYTES_MIN: usize = 8 << 20;
 const BUFFER_BYTES: usize = 16 << 20;

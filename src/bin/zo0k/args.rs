@@ -151,7 +151,8 @@ const PROVER: &[Spec] = &[Spec::new(
     "gpu",
     "",
     Kind::Flag,
-    "Accelerate proofs of work and commitments (encoding, Merkle trees) on the GPU of this machine",
+    "Accelerate proofs of work and commitments (encoding, Merkle trees) on the GPU of this machine and, on an \
+     NVIDIA GPU, the power rows of every stage and the two passes over the first message",
 )];
 
 const VERIFIER: &[Spec] =

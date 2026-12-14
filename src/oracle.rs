@@ -85,6 +85,15 @@ impl<F: Field> Oracle<F> {
         }
     }
 
+    pub(crate) fn kept(&self) -> Option<&DeviceRows> {
+        let held = match &self.rows {
+            Rows::Device(held) if held.kept_main().is_some() => Some(held),
+            _ => None,
+        };
+        assert!(held.is_none() || self.is_on_device());
+        held
+    }
+
     pub(crate) fn distrust(&self) {
         if let Rows::Device(held) = &self.rows {
             held.distrust();

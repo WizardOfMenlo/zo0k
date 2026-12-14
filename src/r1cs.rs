@@ -1157,7 +1157,7 @@ fn prove_unreleased<F: RsField, H: Hasher>(
         let mut table = vec![F::ZERO; instance.baseline_commitment_len];
         assert!(witness.len() <= table.len());
         table[..witness.len()].copy_from_slice(witness);
-        let (commitment, committed_witness) = protocol.commit(table, rng)?;
+        let (commitment, committed_witness) = protocol.commit_unmarked(table, rng)?;
         let mut transcript = ProverTranscript::new(&statement).with_gpu(protocol.gpu().cloned());
         transcript.send_digest(&commitment.0);
         let reduced = prove_baseline_reduction(cpu, &mut transcript, products, instance.rounds);
@@ -1177,7 +1177,7 @@ fn prove_unreleased<F: RsField, H: Hasher>(
         let start = offset + MATRIX_COUNT + index * OUTER_POWERS;
         table[start..start + OUTER_POWERS].copy_from_slice(mask);
     }
-    let (commitment, committed_witness) = protocol.commit(table, rng)?;
+    let (commitment, committed_witness) = protocol.commit_unmarked(table, rng)?;
     let mut transcript = ProverTranscript::new(&statement).with_gpu(protocol.gpu().cloned());
     transcript.send_digest(&commitment.0);
     let reduced = prove_reduction(cpu, &mut transcript, products, inner_masks, &outer_masks)?;

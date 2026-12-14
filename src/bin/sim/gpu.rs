@@ -69,6 +69,8 @@ const LIMITS_RECORDED: [(Class, limits::Limits); 2] = [
             pow_bits_min: [Some(22); 2],
             merkle_bytes_min: [Some(8 << 20); 2],
             commit_bytes_min: [None; 2],
+            power_terms_min: None,
+            main_terms_min: None,
         },
     ),
     (
@@ -77,6 +79,8 @@ const LIMITS_RECORDED: [(Class, limits::Limits); 2] = [
             pow_bits_min: [Some(16); 2],
             merkle_bytes_min: [None; 2],
             commit_bytes_min: [Some(4 << 20), None],
+            power_terms_min: Some(1 << 23),
+            main_terms_min: Some(1 << 20),
         },
     ),
 ];
@@ -732,6 +736,16 @@ fn limits_are_present(class: Class, found: limits::Limits, tag: &str) -> Result<
     let wanted = [class == Class::Discrete, false];
     ensure(commit.map(|entry| entry.is_some()) == wanted, || {
         format!("{tag}: device commit minimums of {commit:?}")
+    })?;
+    let terms = found.power_terms_min;
+    let floored = terms.is_none_or(|terms| terms >= limits::POWER_TERMS_FLOOR);
+    ensure(terms.is_some() == (class == Class::Discrete) && floored, || {
+        format!("{tag}: a power rows minimum of {terms:?} terms")
+    })?;
+    let mains = found.main_terms_min;
+    let floored = mains.is_none_or(|terms| terms >= limits::MAIN_TERMS_FLOOR);
+    ensure(mains.is_some() == (class == Class::Discrete) && floored, || {
+        format!("{tag}: a kept rows minimum of {mains:?} terms")
     })
 }
 
@@ -774,6 +788,22 @@ fn limit_accessors_agree(gpu: &Gpu, isa: Isa, threads: usize, tag: &str) -> Resu
     ];
     ensure(other == [None; 2] && table.commit_bytes_min[limits::KECCAK256].is_none(), || {
         format!("{tag}: a hash without a device commit has minimums {other:?}")
+    })?;
+    let terms = [gpu.power_terms_min::<Gf2_128>(isa, threads), gpu.power_terms_min::<Gf2_256>(isa, threads)];
+    let terms_wanted = table
+        .power_terms_min
+        .filter(|_| live && commit_wanted.is_some())
+        .map(|terms| terms.max(limits::POWER_TERMS_FLOOR));
+    ensure(terms == [terms_wanted; 2], || {
+        format!("{tag}: the gpu reports power rows minimums {terms:?} for {terms_wanted:?}")
+    })?;
+    let mains = [gpu.main_terms_min::<Gf2_128>(isa, threads), gpu.main_terms_min::<Gf2_256>(isa, threads)];
+    let mains_wanted = table
+        .main_terms_min
+        .filter(|_| live && commit_wanted.is_some())
+        .map(|terms| terms.max(limits::MAIN_TERMS_FLOOR));
+    ensure(mains == [mains_wanted; 2], || {
+        format!("{tag}: the gpu reports kept rows minimums {mains:?} for {mains_wanted:?}")
     })
 }
 

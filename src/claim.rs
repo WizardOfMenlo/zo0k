@@ -1,6 +1,8 @@
 use crate::arch::{Isa, kernels};
 use crate::backend::Cpu;
+use crate::blake3;
 use crate::field::Field;
+use crate::gpu::Gpu;
 use crate::parallel;
 use crate::parameters::MASK_LEN;
 use crate::reed_solomon::RsField;
@@ -11,6 +13,9 @@ const EVAL_PARALLEL_OPS: usize = 1 << 17;
 const EVAL_TERMS_PIECE_MIN: usize = 4;
 const STACK_TERM_HALF_MAX: usize = 256;
 const PARALLEL_EQ_DOT_MIN: usize = 1 << 14;
+const POWER_CHECK_DOMAIN: &[u8] = b"zo0k/power-rows/check-point/";
+const POWER_CHECK_BIT: u8 = 2;
+const MAIN_MARK_DOMAIN: &[u8] = b"zo0k/main-rows/mark-point/";
 
 #[derive(Clone, Debug)]
 pub struct Claim<F, M> {
@@ -336,6 +341,121 @@ fn should_use_transposed<F: Field>(n: usize, positioned: &[(PowerRow<F>, Option<
     count >= cosets.len().saturating_mul(threshold)
 }
 
+pub fn power_rows_point<F: Field>(rows: &[PowerRow<F>], len: usize) -> F {
+    assert!(F::BYTES <= blake3::OUT_LEN && len >= 1);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(POWER_CHECK_DOMAIN).update(&(len as u64).to_le_bytes());
+    let mut encoding = [0u8; blake3::OUT_LEN];
+    for row in rows {
+        row.scale.write_bytes(&mut encoding[..F::BYTES]);
+        hasher.update(&encoding[..F::BYTES]);
+        row.base.write_bytes(&mut encoding[..F::BYTES]);
+        hasher.update(&encoding[..F::BYTES]);
+    }
+    let mut digest = hasher.finalize();
+    digest[0] |= POWER_CHECK_BIT;
+    let point = F::from_bytes(&digest[..F::BYTES]).expect("every string of the field length is an element");
+    assert!(point != F::ZERO && point != F::ONE);
+    point
+}
+
+pub fn power_rows_agree<F: Field>(cpu: &Cpu, rows: &[PowerRow<F>], sums: &[F]) -> bool {
+    let len = sums.len();
+    assert!(!rows.is_empty());
+    assert!(len.is_power_of_two() && len <= isize::MAX as usize);
+    let point = power_rows_point(rows, len);
+    let mut expected = F::ZERO;
+    for row in rows {
+        let mut power = row.base * point;
+        let mut product = row.scale;
+        for _ in 0..len.trailing_zeros() {
+            product *= F::ONE + power;
+            power = power.square();
+        }
+        expected += product;
+    }
+    cpu.evaluate(sums, point) == expected
+}
+
+pub fn main_mark_point<F: Field>(rows: usize, main_len: usize) -> Vec<F> {
+    assert!(F::BYTES <= blake3::OUT_LEN && rows >= 1 && main_len.is_power_of_two());
+    let point: Vec<F> = (0..main_len.trailing_zeros())
+        .map(|coordinate| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(MAIN_MARK_DOMAIN).update(F::NAME.as_bytes());
+            hasher.update(&(rows as u64).to_le_bytes()).update(&(main_len as u64).to_le_bytes());
+            hasher.update(&u64::from(coordinate).to_le_bytes());
+            let mut digest = hasher.finalize();
+            digest[0] |= POWER_CHECK_BIT;
+            F::from_bytes(&digest[..F::BYTES]).expect("every string of the field length is an element")
+        })
+        .collect();
+    assert!(point.len() == main_len.trailing_zeros() as usize);
+    assert!(point.iter().all(|&coordinate| coordinate != F::ZERO && coordinate != F::ONE));
+    point
+}
+
+pub(crate) fn eq_dot_agrees<F: Field>(
+    cpu: &Cpu,
+    eq: &EqFactor<F>,
+    folded_main: &[F],
+    weights: &[F],
+    values: &[F],
+) -> bool {
+    assert!(eq.len() == folded_main.len() && weights.len() == values.len());
+    assert!(!weights.is_empty());
+    eq.inner_product(cpu, folded_main) == cpu.inner_product(weights, values)
+}
+
+pub fn folded_main_agrees<F: Field>(
+    cpu: &Cpu,
+    point: &[F],
+    folded_main: &[F],
+    weights: &[F],
+    values: &[F],
+) -> bool {
+    assert!(point.len() < usize::BITS as usize && folded_main.len() == 1 << point.len());
+    assert!(weights.len() == values.len());
+    eq_dot_agrees(cpu, &EqFactor::new(cpu, point), folded_main, weights, values)
+}
+
+fn device_takes<F: Field>(cpu: &Cpu, gpu: Option<&Gpu>, rows: usize, len: usize) -> bool {
+    assert!(len >= 1);
+    let Some(terms_min) = gpu.and_then(|gpu| gpu.power_terms_min::<F>(cpu.isa(), parallel::threads())) else {
+        return false;
+    };
+    rows >= 1 && rows.saturating_mul(len) >= terms_min
+}
+
+fn device_power_rows<F: Field>(cpu: &Cpu, gpu: &Gpu, rows: &[PowerRow<F>], len: usize) -> Option<Vec<F>> {
+    assert!(!rows.is_empty() && len.is_power_of_two());
+    let pairs: Vec<(F, F)> = rows.iter().map(|row| (row.scale, row.base)).collect();
+    let sums = gpu.power_rows(&pairs, len).ok()?;
+    if sums.len() != len || !power_rows_agree(cpu, rows, &sums) {
+        gpu.retire();
+        assert!(gpu.is_retired());
+        return None;
+    }
+    Some(sums)
+}
+
+fn add_device_power_rows<F: Field>(
+    cpu: &Cpu,
+    main_form: &mut [F],
+    rows: &[PowerRow<F>],
+    sums: Option<Vec<F>>,
+) {
+    let isa = cpu.isa();
+    assert!(!rows.is_empty() && !main_form.is_empty());
+    let Some(sums) = sums else {
+        return add_power_rows_slice(cpu, main_form, rows);
+    };
+    assert_eq!(sums.len(), main_form.len());
+    parallel::for_each_piece_mut(main_form, 1 << 11, |start, piece| {
+        kernels::xor_slice(isa, piece, &sums[start..start + piece.len()]);
+    });
+}
+
 fn materialize_fused_from_eq<F: Field>(
     isa: Isa,
     eq: &EqFactor<F>,
@@ -391,6 +511,7 @@ fn materialize_fused_from_eq<F: Field>(
 
 pub(crate) fn materialize_and_round_from_eq<F: RsField>(
     cpu: &Cpu,
+    gpu: Option<&Gpu>,
     eq: &EqFactor<F>,
     scale: F,
     positioned: &[(PowerRow<F>, Option<usize>)],
@@ -399,6 +520,14 @@ pub(crate) fn materialize_and_round_from_eq<F: RsField>(
     let total = eq.len();
     assert_eq!(next_main.len(), total);
     assert!(total >= 2 && total.is_power_of_two());
+    if let Some(gpu) = gpu.filter(|_| device_takes::<F>(cpu, gpu, positioned.len(), total)) {
+        let rows: Vec<PowerRow<F>> = positioned.iter().map(|&(row, _)| row).collect();
+        let (sums, mut main_form) =
+            parallel::join(|| device_power_rows(cpu, gpu, &rows, total), || eq.to_dense_scaled(cpu, scale));
+        add_device_power_rows(cpu, &mut main_form, &rows, sums);
+        let r0 = cpu.round_coefficients(&main_form, next_main);
+        return (main_form, r0);
+    }
     if should_use_transposed::<F>(total, positioned) {
         let (unpositioned, queries) = split_positioned(positioned);
         let mut main_form = eq.to_dense_scaled(cpu, scale);
@@ -468,6 +597,7 @@ fn scale_add_fused<F: Field>(
 
 pub(crate) fn scale_add_powers_and_round<F: RsField>(
     cpu: &Cpu,
+    gpu: Option<&Gpu>,
     main_form: &mut [F],
     scale: F,
     positioned: &[(PowerRow<F>, Option<usize>)],
@@ -476,6 +606,15 @@ pub(crate) fn scale_add_powers_and_round<F: RsField>(
     let total = main_form.len();
     assert_eq!(next_main.len(), total);
     assert!(total >= 2 && total.is_power_of_two());
+    if let Some(gpu) = gpu.filter(|_| device_takes::<F>(cpu, gpu, positioned.len(), total)) {
+        let rows: Vec<PowerRow<F>> = positioned.iter().map(|&(row, _)| row).collect();
+        let (sums, ()) = parallel::join(
+            || device_power_rows(cpu, gpu, &rows, total),
+            || scale_slice_parallel(cpu.isa(), main_form, scale),
+        );
+        add_device_power_rows(cpu, main_form, &rows, sums);
+        return cpu.round_coefficients(main_form, next_main);
+    }
     if should_use_transposed::<F>(total, positioned) {
         let (unpositioned, queries) = split_positioned(positioned);
         scale_slice_parallel(cpu.isa(), main_form, scale);

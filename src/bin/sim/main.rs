@@ -11,7 +11,10 @@ mod gpu;
 mod gpu_commit;
 mod gpu_commit_model;
 mod gpu_faults;
+mod gpu_mains;
+mod gpu_power;
 mod gpu_prover;
+mod gpu_steps;
 mod gpu_text;
 mod growth;
 mod guard;
@@ -46,7 +49,7 @@ const WASM_FRESH_SEEDS: usize = 200;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
-const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --gpu-ptx MODULE | sim --gpu-lost | sim --gpu-lost-prover N | sim --gpu-refused-warm | sim --wasm [--fresh N] | sim --growth | sim --trap main|worker";
+const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --gpu-ptx MODULE | sim --gpu-lost | sim --gpu-lost-prover N | sim --gpu-lost-queued | sim --gpu-refused-warm | sim --gpu-shared | sim --wasm [--fresh N] | sim --growth | sim --trap main|worker";
 const TRAP_MESSAGE: &str = "sim --trap asks for this panic";
 const UNKNOWN_ISA: &str = "x86_64-avx99";
 const FORCED_CHILD_SEED: u64 = 0xa;
@@ -107,6 +110,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("protocol_baseline_schedules_and_threads", fixed_protocol::baseline_schedules_and_threads),
         ("protocol_fields_and_hashes_bind", fixed_protocol::fields_and_hashes_bind),
         ("single_thread_scope", threads::single_thread_scope),
+        ("parallel_bar_keeps_a_thread_out_of_the_pool", threads::bar_keeps_a_thread_out_of_the_pool),
         ("protocol_proofs_independent_of_threads", fixed_protocol::threads_agree),
         ("protocol_proofs_independent_of_cpu", fixed_protocol::cpus_agree),
         ("sim_isa_flag_and_corpus_token", isa_flag_and_corpus_token),
@@ -138,15 +142,36 @@ fn one_off_checks() -> Vec<OneOff> {
         ("gpu_commit_offsets_above_4_gib_match_cpu", gpu_commit::far_offsets_match_cpu),
         ("gpu_commit_faults_are_refused", gpu_commit::faults_are_refused),
         ("gpu_commit_device_choice_names_its_reason", gpu_commit::device_choice_names_its_reason),
+        ("gpu_commit_two_steps_match_cpu", gpu_steps::two_steps_match_cpu),
+        ("gpu_commit_dropped_step_frees_the_device", gpu_steps::dropped_step_frees_the_device),
+        ("gpu_commit_failures_between_steps_fall_back", gpu_steps::failures_between_steps_fall_back),
+        ("gpu_commit_waits_before_it_frees", confined::device_waits_before_it_frees),
+        ("gpu_power_host_check_catches_a_wrong_element", gpu_power::host_check_catches_a_wrong_element),
+        ("gpu_power_table_matches_cpu", gpu_power::table_matches_cpu),
+        ("gpu_power_rows_match_cpu", gpu_power::device_matches_cpu),
+        ("gpu_power_faults_are_refused", gpu_power::faults_are_refused),
+        ("gpu_power_limit_seam_only_lowers", gpu_power::limit_seam_only_lowers),
+        ("gpu_main_host_checks_catch_a_wrong_value", gpu_mains::host_checks_catch_a_wrong_value),
+        ("gpu_main_models_match_cpu", gpu_mains::models_match_cpu),
+        ("gpu_main_passes_match_cpu", gpu_mains::passes_match_cpu),
+        ("gpu_main_faults_are_refused", gpu_mains::faults_are_refused),
+        ("gpu_main_limit_seam_only_lowers", gpu_mains::limit_seam_only_lowers),
         ("gpu_commit_limit_seam_only_lowers", gpu_prover::seam_only_lowers),
         ("gpu_prover_commits_above_the_limit", gpu_prover::commits_above_the_limit),
+        ("gpu_prover_keeps_above_the_limit", gpu_prover::keeps_above_the_limit),
         ("gpu_prover_dispatch_failures_fall_back", gpu_prover::dispatch_failures_fall_back),
         ("gpu_prover_lying_gather_is_caught", gpu_prover::lying_gather_is_caught),
+        ("gpu_prover_lying_power_rows_are_caught", gpu_prover::lying_powers_are_caught),
+        ("gpu_prover_lying_passes_are_caught", gpu_prover::lying_passes_are_caught),
+        ("gpu_prover_lone_lying_pass_is_caught", gpu_prover::lone_lying_pass_is_caught),
+        ("gpu_prover_refused_copy_falls_back", gpu_prover::refused_copy_falls_back),
+        ("gpu_prover_marks_wait_for_the_copy", confined::marks_wait_for_the_copy),
         ("gpu_prover_wrong_codeword_is_an_error", gpu_prover::wrong_codeword_is_an_error),
         ("gpu_prover_wrong_codeword_is_not_released", gpu_prover::wrong_codeword_is_not_released),
         ("gpu_prover_memory_refusals_fall_back", gpu_prover::memory_refusals_fall_back),
         ("gpu_prover_refused_warm_up_tries_again", gpu_prover::refused_warm_up_tries_again),
         ("gpu_prover_survives_device_loss", gpu_prover::device_loss_is_survived),
+        ("gpu_prover_threads_share_the_device", gpu_prover::threads_share_the_device),
         ("cli_gpu_hidden_device", cli::gpu_hidden_device),
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),
@@ -181,7 +206,9 @@ enum Mode {
     GpuPtx(zo0k::gpu::cuda::Module),
     GpuLost,
     GpuLostProver(u64),
+    GpuLostQueued,
     GpuRefusedWarm,
+    GpuShared,
     Guard(guard::Stage),
     Wasm { fresh: usize },
     Growth,
@@ -218,7 +245,9 @@ fn parse_mode(words: &[&str]) -> Result<Mode, String> {
         ["--gpu-ptx", module] => gpu_text::parse_ptx(module).map(Mode::GpuPtx),
         ["--gpu-lost"] => Ok(Mode::GpuLost),
         ["--gpu-lost-prover", after] => Ok(Mode::GpuLostProver(number(after)?)),
+        ["--gpu-lost-queued"] => Ok(Mode::GpuLostQueued),
         ["--gpu-refused-warm"] => Ok(Mode::GpuRefusedWarm),
+        ["--gpu-shared"] => Ok(Mode::GpuShared),
         ["--guard", stage] => guard::Stage::from_name(stage).map(Mode::Guard),
         ["--wasm"] => Ok(Mode::Wasm { fresh: WASM_FRESH_SEEDS }),
         ["--wasm", "--fresh", count] => Ok(Mode::Wasm { fresh: number(count)? as usize }),
@@ -292,7 +321,7 @@ fn entropy_seed() -> u64 {
 
 pub fn run_scenario(seed: u64, verbose: bool, forced: Option<Isa>) -> Result<usize, Failure> {
     type Module = fn(&mut Ctx) -> Result<(), Failure>;
-    let modules: [(u64, Module); 14] = [
+    let modules: [(u64, Module); 16] = [
         (1, fields::scenario),
         (2, primitives::scenario),
         (3, algebra::scenario),
@@ -307,6 +336,8 @@ pub fn run_scenario(seed: u64, verbose: bool, forced: Option<Isa>) -> Result<usi
         (12, gpu::scenario),
         (13, gpu_commit::scenario),
         (14, gpu_prover::scenario),
+        (15, gpu_power::scenario),
+        (16, gpu_mains::scenario),
     ];
     let mut checks = 0;
     for (stream, module) in modules {
@@ -421,10 +452,12 @@ fn corpus_tokens() -> Result<(), String> {
 fn argument_forms() -> Result<(), String> {
     const { assert!(GATE_FRESH_SEEDS != 50 && HUNT_SECONDS_DEFAULT != 20 && WASM_FRESH_SEEDS != 50) };
     let portable = Some(Isa::Portable);
-    let accepted: [(&[&str], Mode, Option<Isa>); 15] = [
+    let accepted: [(&[&str], Mode, Option<Isa>); 17] = [
         (&["--gpu-lost"], Mode::GpuLost, None),
         (&["--gpu-lost-prover", "7"], Mode::GpuLostProver(7), None),
+        (&["--gpu-lost-queued"], Mode::GpuLostQueued, None),
         (&["--gpu-refused-warm"], Mode::GpuRefusedWarm, None),
+        (&["--gpu-shared"], Mode::GpuShared, None),
         (&["--gpu-ptx", "common"], Mode::GpuPtx(zo0k::gpu::cuda::Module::Common), None),
         (&["--wasm"], Mode::Wasm { fresh: WASM_FRESH_SEEDS }, None),
         (&["--growth"], Mode::Growth, None),
@@ -438,7 +471,9 @@ fn argument_forms() -> Result<(), String> {
         (&["--hunt", "--isa", "portable"], Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }, portable),
         (&["--hunt", "--seconds", "20", "--isa", "portable"], Mode::Hunt { seconds: 20 }, portable),
     ];
-    let rejected: [&[&str]; 20] = [
+    let rejected: [&[&str]; 22] = [
+        &["--gpu-shared", "7"],
+        &["--gpu-lost-queued", "7"],
         &["--gpu-lost", "50"],
         &["--gpu-lost-prover"],
         &["--gpu-lost-prover", "soon"],
@@ -743,7 +778,9 @@ fn main() -> ExitCode {
         Mode::GpuPtx(module) => gpu_text::print_ptx(module),
         Mode::GpuLost => return gpu_faults::lost_device_child(),
         Mode::GpuLostProver(after) => return gpu_prover::lost_child(after),
+        Mode::GpuLostQueued => return gpu_steps::lost_between_child(),
         Mode::GpuRefusedWarm => return gpu_prover::refused_warm_child(),
+        Mode::GpuShared => return gpu_prover::shared_child(),
         Mode::Guard(stage) => return guard::run_child(stage),
         Mode::Wasm { fresh } => run_wasm(fresh),
         Mode::Growth => growth::run(),

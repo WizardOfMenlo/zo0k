@@ -461,6 +461,25 @@ pub fn self_test_covers_every_entry() -> Result<(), String> {
             if several_chunks {
                 ran.push("leaf_parent".into());
             }
+            let (wide, narrow, len) = cuda::SELF_TEST_POWERS;
+            let windows = plan::Powers::new(wide + narrow, len).map(|powers| powers.windows);
+            ensure(windows.is_some_and(|windows| windows >= 2), || {
+                format!("the power rows of the self-test take {windows:?} windows")
+            })?;
+            ran.extend(
+                cuda::power_entries(words, wide, narrow).into_iter().map(|(entry, _, _)| entry.to_string()),
+            );
+            let (rows, _, len, tiles) = cuda::SELF_TEST_MAINS;
+            let mains = plan::Mains::new(rows, len).ok_or("the kept rows of the self-test have no plan")?;
+            let scratch =
+                tiles.map(|tile| mains.partials(tile).map(|partials| partials > mains.partials_kept()));
+            let split = mains.piece(tiles[0]).is_some_and(|piece| piece < tiles[0]);
+            ensure(scratch == [Some(false), Some(false), Some(true)] && split, || {
+                format!(
+                    "the partial dots of the self-test leave the kept buffer: {scratch:?}, pieces: {split}"
+                )
+            })?;
+            ran.extend([cuda::DOTS_ENTRY, cuda::FOLD_ENTRY].map(str::to_string));
             let modules = [Module::Common, Module::Field { tier, words }];
             for entry in modules.into_iter().flat_map(cuda::entries) {
                 let other_width = entry.ends_with(if words == 2 { "_4" } else { "_2" });

@@ -1,10 +1,14 @@
-use super::plan::{self, Layout, Step, Target};
-use super::runtime::{Args, Loaded, Runtime, Session};
-use super::{FIELDS, Input, Module, Tier, entries, field_slot, selftest, step_entry};
+use super::plan::{self, Layout, Mains, Step, Target};
+use super::runtime::{Args, Loaded, Runtime, Scratch, Session};
+use super::{
+    DOTS_ENTRY, FIELDS, FOLD_ENTRY, Input, Module, PowerJob, Tier, entries, field_slot, power_entries,
+    selftest, step_entry,
+};
 use crate::error::{Error, Result};
 use crate::field::{Gf2_128, Gf2_256};
 use crate::gpu::{MERKLE_ROWS_MAX, MERKLE_SKIP_MAX, Meter};
 use crate::hash::Digest;
+use crate::parallel;
 use std::fmt::Write;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +20,10 @@ const WARM_BYTES: usize = 64 << 20;
 const LOST: &str = "the cuda device is lost";
 const SHAPE: &str = "the gpu device commit does not take this shape";
 const NO_TIER: &str = "the gpu device commit has no proven tier:";
+const POWER_SHAPE: &str = "the gpu power rows do not take this shape";
+const KEEP_SHAPE: &str = "the gpu does not keep rows of this shape";
+const NOT_KEPT: &str = "the gpu does not keep the main rows of this codeword";
+const MAIN_SHAPE: &str = "the kept rows of the gpu do not take this shape";
 
 struct Kit<'k> {
     common: &'k Loaded,
@@ -36,11 +44,44 @@ pub(crate) struct Companion {
     warming: Mutex<()>,
 }
 
+struct Kept {
+    pointer: u64,
+    plan: Mains,
+    tier: Tier,
+}
+
 pub(crate) struct Rows {
     runtime: &'static Runtime,
     pointer: u64,
     layout: Layout,
     words: usize,
+    kept: Option<Kept>,
+}
+
+struct Owned {
+    runtime: &'static Runtime,
+    pointer: u64,
+}
+
+pub(crate) struct Queued {
+    rows: Rows,
+    quotient: Option<Owned>,
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        assert!(self.pointer != 0);
+        self.runtime.release(self.pointer);
+    }
+}
+
+impl Owned {
+    fn into_pointer(self) -> u64 {
+        let pointer = self.pointer;
+        std::mem::forget(self);
+        assert!(pointer != 0);
+        pointer
+    }
 }
 
 impl Drop for Companion {
@@ -57,6 +98,10 @@ impl Drop for Companion {
 impl Drop for Rows {
     fn drop(&mut self) {
         assert!(self.pointer != 0);
+        if let Some(kept) = &self.kept {
+            assert!(kept.pointer != 0 && kept.pointer != self.pointer);
+            self.runtime.release(kept.pointer);
+        }
         self.runtime.release(self.pointer);
     }
 }
@@ -107,6 +152,55 @@ fn upload_rows(
         assert_eq!(offset, row * stride_bytes + layout.count * elem_bytes);
     }
     Ok(())
+}
+
+fn kept_plan(input: &Input<'_>, layout: &Layout, elem_bytes: usize) -> Result<Option<(Mains, usize)>> {
+    assert!(input.per_row >= 1 && input.parts.len() == layout.rows * input.per_row);
+    let Some((part, rows)) = input.keep else {
+        return Ok(None);
+    };
+    if part >= input.per_row || rows == 0 || rows > layout.rows {
+        return Err(Error::InvalidInput(KEEP_SHAPE));
+    }
+    let offset_of = |row: usize| -> usize {
+        input.parts[row * input.per_row..][..part].iter().map(|before| before.len()).sum()
+    };
+    let bytes_of = |row: usize| input.parts[row * input.per_row + part].len();
+    let (offset_bytes, main_bytes) = (offset_of(0), bytes_of(0));
+    let uniform = (0..rows).all(|row| offset_of(row) == offset_bytes && bytes_of(row) == main_bytes);
+    if !uniform || main_bytes == 0 || !main_bytes.is_multiple_of(elem_bytes) {
+        return Err(Error::InvalidInput(KEEP_SHAPE));
+    }
+    let plan = Mains::new(rows, main_bytes / elem_bytes).ok_or(Error::InvalidInput(KEEP_SHAPE))?;
+    assert!(offset_bytes + main_bytes <= layout.count * elem_bytes && plan.rows == rows);
+    Ok(Some((plan, offset_bytes)))
+}
+
+fn keep_main<'s>(
+    session: &'s Session<'_>,
+    layout: &Layout,
+    source: u64,
+    plan: &Mains,
+    elem_bytes: usize,
+) -> Result<Option<Scratch<'s>>> {
+    assert!(source != 0 && plan.rows <= layout.rows && plan.len <= layout.count);
+    let bytes = plan.elements() * elem_bytes;
+    if session.require(bytes).is_err() {
+        return Ok(None);
+    }
+    let Ok(held) = session.alloc(bytes) else {
+        return Ok(None);
+    };
+    let (row_bytes, stride_bytes) = (plan.len * elem_bytes, layout.region * elem_bytes);
+    for row in 0..plan.rows {
+        let target = held.pointer() + (row * row_bytes) as u64;
+        session.copy(target, source + (row * stride_bytes) as u64, row_bytes)?;
+    }
+    if session.meter().corrupts_kept() {
+        corrupt(session, held.pointer())?;
+    }
+    assert!(row_bytes >= elem_bytes && held.pointer() != source);
+    Ok(Some(held))
 }
 
 fn run_step(
@@ -293,6 +387,7 @@ impl Companion {
         assert!(words == 2 || words == 4);
         let slot = &self.proven[field_slot(words)];
         let _warming = self.warming.lock().unwrap_or_else(PoisonError::into_inner);
+        let _bar = parallel::bar();
         if let Some(proven) = slot.get() {
             return proven.clone();
         }
@@ -332,21 +427,86 @@ impl Companion {
         self.ready(name, meter, words).map(|_| ())
     }
 
-    pub(crate) fn encode(&self, name: &str, meter: &Meter, words: usize, input: &Input<'_>) -> Result<Rows> {
+    pub(crate) fn queue(&self, name: &str, meter: &Meter, words: usize, input: &Input<'_>) -> Result<Queued> {
         let (runtime, tier) = self.ready(name, meter, words)?;
-        self.encode_with(runtime, meter, tier, words, input)
+        self.queue_with(runtime, meter, (tier, words), input)
+    }
+
+    pub(crate) fn power<'h>(
+        &self,
+        name: &str,
+        meter: &Meter,
+        words: usize,
+        job: &PowerJob<'_>,
+        host: impl FnOnce() -> &'h mut [u8],
+    ) -> Result<()> {
+        let (runtime, tier) = self.ready(name, meter, words)?;
+        self.power_with(runtime, meter, tier, words, job, host)
+    }
+
+    pub(super) fn power_with<'h>(
+        &self,
+        runtime: &'static Runtime,
+        meter: &Meter,
+        tier: Tier,
+        words: usize,
+        job: &PowerJob<'_>,
+        host: impl FnOnce() -> &'h mut [u8],
+    ) -> Result<()> {
+        assert!(words == 2 || words == 4);
+        let elem_bytes = 8 * words;
+        let (plan, rows) = (job.plan, job.wide + job.narrow);
+        let stride_bytes = plan.stride() * elem_bytes;
+        let sums_bytes = plan.padded_len() * elem_bytes;
+        if rows == 0 || job.table.len() != rows * stride_bytes {
+            return Err(Error::InvalidInput(POWER_SHAPE));
+        }
+        let session = runtime.enter(meter)?;
+        let field = self.field_module(&session, tier, words).map_err(Error::Device)?;
+        session.require(sums_bytes + job.table.len())?;
+        let (sums, table) = (session.alloc(sums_bytes)?, session.alloc(job.table.len())?);
+        session.upload(table.pointer(), job.table)?;
+        let mut fresh = 1u32;
+        for (entry, start, count) in power_entries(words, job.wide, job.narrow) {
+            let args = Args::new()
+                .wide(sums.pointer())
+                .wide(table.pointer() + (start * stride_bytes) as u64)
+                .wide(count as u64)
+                .wide(plan.blocks() as u64)
+                .wide(plan.stride() as u64)
+                .narrow(plan.windows as u32)
+                .narrow(fresh);
+            session.launch(field.function(entry), plan.blocks(), 1, &args)?;
+            fresh = 0;
+        }
+        assert!(fresh == 0 && sums.pointer() != table.pointer());
+        let out = host();
+        if out.len() != plan.len * elem_bytes {
+            return Err(Error::InvalidInput(POWER_SHAPE));
+        }
+        session.download(sums.pointer(), out)
     }
 
     pub(super) fn encode_with(
         &self,
         runtime: &'static Runtime,
         meter: &Meter,
-        tier: Tier,
-        words: usize,
+        proven: (Tier, usize),
         input: &Input<'_>,
     ) -> Result<Rows> {
+        self.queue_with(runtime, meter, proven, input)?.finish(meter)
+    }
+
+    pub(super) fn queue_with(
+        &self,
+        runtime: &'static Runtime,
+        meter: &Meter,
+        (tier, words): (Tier, usize),
+        input: &Input<'_>,
+    ) -> Result<Queued> {
         let layout = layout_of(input, words)?;
         let elem_bytes = 8 * words;
+        let keep = kept_plan(input, &layout, elem_bytes)?;
         let session = runtime.enter(meter)?;
         let kit = self.kit(&session, tier, words)?;
         let code_bytes = layout.rows * layout.region * elem_bytes;
@@ -358,21 +518,131 @@ impl Companion {
         let buffers =
             Buffers { code: code.pointer(), quotient: quotient.as_ref().map_or(0, |held| held.pointer()) };
         upload_rows(&session, &layout, buffers.code, input, elem_bytes)?;
+        let main = buffers.code + keep.map_or(0, |(_, offset_bytes)| offset_bytes as u64);
+        if meter.corrupts_upload() {
+            corrupt(&session, main)?;
+        }
+        let held = match &keep {
+            Some((plan, _)) => keep_main(&session, &layout, main, plan, elem_bytes)?,
+            None => None,
+        };
         for step in plan::encode_steps(&layout, tier.radix_max()) {
             run_step(&session, &kit, &layout, &buffers, step)?;
         }
+        assert!(buffers.code != 0 && layout.len == input.len);
+        let kept = held.zip(keep).map(|(held, (plan, _))| Kept { pointer: held.keep(), plan, tier });
+        let (pointer, quotient) = (code.keep(), quotient.map(Scratch::keep));
+        session.leave_queued();
+        let quotient = quotient.map(|pointer| Owned { runtime, pointer });
+        Ok(Queued { rows: Rows { runtime, pointer, layout, words, kept }, quotient })
+    }
+
+    pub(crate) fn dots(&self, meter: &Meter, rows: &Rows, lo: &[u8], out: &mut [u8]) -> Result<()> {
+        let Some(kept) = &rows.kept else {
+            return Err(Error::InvalidInput(NOT_KEPT));
+        };
+        let (plan, elem_bytes) = (kept.plan, 8 * rows.words);
+        assert!(kept.pointer != 0 && (elem_bytes == 16 || elem_bytes == 32));
+        let tile = lo.len() / elem_bytes;
+        let shape = plan.piece(tile).zip(plan.partials(tile)).filter(|_| lo.len() == tile * elem_bytes);
+        let Some((piece, partials)) = shape.filter(|&(_, partials)| out.len() == partials * elem_bytes)
+        else {
+            return Err(Error::InvalidInput(MAIN_SHAPE));
+        };
+        let session = rows.runtime.enter(meter)?;
+        let field = self.field_module(&session, kept.tier, rows.words).map_err(Error::Device)?;
+        let table = kept.pointer + (plan.folded_offset() * elem_bytes) as u64;
+        session.upload(table, lo)?;
+        let scratch = if partials > plan.partials_kept() {
+            session.require(out.len())?;
+            Some(session.alloc(out.len())?)
+        } else {
+            None
+        };
+        let target = match &scratch {
+            Some(scratch) => scratch.pointer(),
+            None => kept.pointer + (plan.partials_offset() * elem_bytes) as u64,
+        };
+        let pieces = plan.len / piece;
+        assert!(pieces * plan.rows == partials && target != table && tile >= piece);
+        let args = Args::new()
+            .wide(target)
+            .wide(kept.pointer)
+            .wide(table)
+            .wide(pieces as u64)
+            .wide(plan.len as u64)
+            .wide(piece as u64)
+            .wide(tile as u64 - 1);
+        session.launch(field.function(DOTS_ENTRY), pieces, plan.rows, &args)?;
+        session.download(target, out)
+    }
+
+    pub(crate) fn fold<'h>(
+        &self,
+        meter: &Meter,
+        rows: &Rows,
+        weights: &[u8],
+        host: impl FnOnce() -> &'h mut [u8],
+    ) -> Result<()> {
+        let Some(kept) = &rows.kept else {
+            return Err(Error::InvalidInput(NOT_KEPT));
+        };
+        let (plan, elem_bytes) = (kept.plan, 8 * rows.words);
+        assert!(kept.pointer != 0 && (elem_bytes == 16 || elem_bytes == 32));
+        if weights.len() != plan.rows * elem_bytes {
+            return Err(Error::InvalidInput(MAIN_SHAPE));
+        }
+        let session = rows.runtime.enter(meter)?;
+        let field = self.field_module(&session, kept.tier, rows.words).map_err(Error::Device)?;
+        let target = kept.pointer + (plan.folded_offset() * elem_bytes) as u64;
+        let table = kept.pointer + (plan.partials_offset() * elem_bytes) as u64;
+        session.upload(table, weights)?;
+        let args = Args::new()
+            .wide(target)
+            .wide(kept.pointer)
+            .wide(table)
+            .wide(plan.len as u64)
+            .wide(plan.rows as u64);
+        assert!(target != table && plan.partials_kept() >= plan.rows);
+        session.launch(field.function(FOLD_ENTRY), plan.len, 1, &args)?;
+        let out = host();
+        if out.len() != plan.len * elem_bytes {
+            return Err(Error::InvalidInput(MAIN_SHAPE));
+        }
+        session.download(target, out)
+    }
+}
+
+impl Queued {
+    pub(crate) fn shape(&self) -> (usize, usize) {
+        self.rows.shape()
+    }
+
+    pub(crate) fn words(&self) -> usize {
+        self.rows.words()
+    }
+
+    pub(crate) fn kept(&self) -> Option<Mains> {
+        self.rows.kept()
+    }
+
+    pub(crate) fn finish(self, meter: &Meter) -> Result<Rows> {
+        let Self { rows, quotient } = self;
+        let elem_bytes = 8 * rows.words;
+        assert!(rows.pointer != 0 && (elem_bytes == 16 || elem_bytes == 32));
+        let session = rows.runtime.enter(meter)?;
+        let quotient = quotient.map(|owned| session.adopt(owned.into_pointer()));
+        session.wait_queued()?;
         if meter.corrupts() {
-            corrupt(&session, buffers.code)?;
+            corrupt(&session, rows.pointer)?;
         }
         if meter.corrupts_row() {
-            corrupt_row(&session, buffers.code, layout.len, elem_bytes)?;
+            corrupt_row(&session, rows.pointer, rows.layout.len, elem_bytes)?;
         }
-        session.synchronize()?;
         drop(quotient);
-        let pointer = code.keep();
         drop(session);
-        assert!(pointer != 0 && layout.len == input.len);
-        Ok(Rows { runtime, pointer, layout, words })
+        assert!(rows.layout.len >= 2 && rows.layout.rows >= 1);
+        Ok(rows)
     }
 }
 
@@ -385,6 +655,12 @@ impl Rows {
     pub(crate) fn words(&self) -> usize {
         assert!(self.words == 2 || self.words == 4);
         self.words
+    }
+
+    pub(crate) fn kept(&self) -> Option<Mains> {
+        let plan = self.kept.as_ref().map(|kept| kept.plan);
+        assert!(plan.is_none_or(|plan| plan.rows <= self.layout.rows && plan.len <= self.layout.count));
+        plan
     }
 
     fn leaves(&self, session: &Session<'_>, common: &Loaded, chunks: usize, out: u64) -> Result<()> {

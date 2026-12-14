@@ -2,7 +2,7 @@ use crate::arch::kernels;
 use crate::backend::Cpu;
 use crate::error::{Error, Result};
 use crate::field::Field;
-use crate::gpu::{DeviceRows, Gpu, MERKLE_ROWS_MAX};
+use crate::gpu::{Gpu, MERKLE_ROWS_MAX, QueuedRows};
 use crate::hash::Hasher;
 use crate::mask::Mask;
 use crate::oracle::{Opening, Oracle};
@@ -11,6 +11,7 @@ use crate::parallel;
 use crate::parameters::{MASK_LEN, Stage};
 use crate::reed_solomon::RsField;
 use crate::rng::Rng;
+use crate::sumcheck;
 use crate::transcript::ProverTranscript;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,18 +109,21 @@ fn copied<F: Field>(source: &[F]) -> Vec<F> {
 trait Encoder<F: RsField> {
     type Code;
 
-    fn encode<const P: usize>(self, parts: &[[&[F]; P]], len: usize) -> Self::Code;
+    fn encode<const P: usize>(self, parts: &[[&[F]; P]], len: usize, main_part: usize) -> Self::Code;
 }
 
 struct OnCpu<'a>(&'a Cpu);
 
-struct OnDevice<'a>(&'a Gpu);
+struct OnDevice<'a> {
+    gpu: &'a Gpu,
+    kept_rows: Option<usize>,
+}
 
 impl<F: RsField> Encoder<F> for OnCpu<'_> {
     type Code = Vec<Vec<F>>;
 
-    fn encode<const P: usize>(self, parts: &[[&[F]; P]], len: usize) -> Vec<Vec<F>> {
-        assert!(!parts.is_empty() && P >= 1);
+    fn encode<const P: usize>(self, parts: &[[&[F]; P]], len: usize, main_part: usize) -> Vec<Vec<F>> {
+        assert!(!parts.is_empty() && main_part < P);
         let encoded = kernels::encode_batch(self.0.isa(), self.0.profile(), parts, len);
         assert_eq!(encoded.len(), parts.len());
         encoded
@@ -127,13 +131,14 @@ impl<F: RsField> Encoder<F> for OnCpu<'_> {
 }
 
 impl<F: RsField> Encoder<F> for OnDevice<'_> {
-    type Code = Result<DeviceRows>;
+    type Code = Result<QueuedRows>;
 
-    fn encode<const P: usize>(self, parts: &[[&[F]; P]], len: usize) -> Result<DeviceRows> {
-        assert!(!parts.is_empty() && P >= 1);
-        let held = self.0.encode_rows(parts, len)?;
-        assert!(held.shape() == (parts.len(), len));
-        Ok(held)
+    fn encode<const P: usize>(self, parts: &[[&[F]; P]], len: usize, main_part: usize) -> Result<QueuedRows> {
+        assert!(!parts.is_empty() && main_part < P);
+        let keep = self.kept_rows.map(|rows| (main_part, rows));
+        let queued = self.gpu.queue_rows(parts, len, keep)?;
+        assert!(queued.shape() == (parts.len(), len));
+        Ok(queued)
     }
 }
 
@@ -169,7 +174,7 @@ impl<F: RsField> Message<F> {
             let width = stage.main_len;
             let row_parts: Vec<[&[F]; 1]> =
                 (0..rows).map(|row| [&self.main[row * width..(row + 1) * width]]).collect();
-            return encoder.encode(&row_parts, stage.domain_size);
+            return encoder.encode(&row_parts, stage.domain_size, 0);
         };
         let masks = mask.rows();
         fn of_row<F>(table: &[F], rows: usize, row: usize) -> &[F] {
@@ -190,7 +195,7 @@ impl<F: RsField> Message<F> {
             row_parts.push([&extra.seed[..], &extra_mask[..], &extra.main[..], &extra.aux[..]]);
         }
         assert_eq!(row_parts.len(), total_rows);
-        encoder.encode(&row_parts, stage.domain_size)
+        encoder.encode(&row_parts, stage.domain_size, 2)
     }
 
     pub(crate) fn copy_before_fold(&self) -> Self {
@@ -215,13 +220,22 @@ impl<F: RsField> Message<F> {
         (Some(main), None)
     }
 
+    fn main_offered(cpu: &Cpu, gpu: &Gpu, stage: &Stage) -> bool {
+        assert!(stage.rows() >= 1 && stage.main_len >= 1);
+        let Some(terms_min) = gpu.main_terms_min::<F>(cpu.isa(), parallel::threads()) else {
+            return false;
+        };
+        stage.main_len.is_power_of_two() && stage.rows().saturating_mul(stage.main_len) >= terms_min
+    }
+
     fn commit_on_device<H: Hasher>(
         &self,
         cpu: &Cpu,
         gpu: &Gpu,
         stage: &Stage,
         extra_row: Option<&Row<F>>,
-    ) -> Option<Oracle<F>> {
+        marked: bool,
+    ) -> Option<(Oracle<F>, Option<Vec<F>>)> {
         let rows = stage.rows() + usize::from(extra_row.is_some());
         assert!(rows >= 1 && stage.domain_size >= 1);
         let bytes_min = gpu.commit_bytes_min::<H, F>(cpu.isa(), parallel::threads())?;
@@ -229,10 +243,13 @@ impl<F: RsField> Message<F> {
         if bytes < bytes_min || rows > MERKLE_ROWS_MAX {
             return None;
         }
-        let held = self.encode_with(stage, extra_row, OnDevice(gpu)).ok()?;
-        let oracle = Oracle::commit_device::<H>(cpu, held).ok()?;
+        let kept_rows = (marked && Self::main_offered(cpu, gpu, stage)).then_some(stage.rows());
+        let queued = self.encode_with(stage, extra_row, OnDevice { gpu, kept_rows }).ok()?;
+        let marks = queued.marks_with(|| sumcheck::main_marks(cpu, &self.main, stage.rows()));
+        let oracle = Oracle::commit_device::<H>(cpu, queued.finish().ok()?).ok()?;
         assert!(oracle.is_on_device() && oracle.shape() == (rows, stage.domain_size));
-        Some(oracle)
+        assert!(marks.is_some() == oracle.kept().is_some() && (marked || marks.is_none()));
+        Some((oracle, marks))
     }
 }
 
@@ -240,6 +257,7 @@ pub struct Witness<F> {
     pub(crate) message: Message<F>,
     pub(crate) oracle: Oracle<F>,
     pub(crate) base_case_mask: Option<Row<F>>,
+    pub(crate) marks: Option<Vec<F>>,
 }
 
 impl<F: RsField> Witness<F> {
@@ -263,21 +281,50 @@ impl<F: RsField> Witness<F> {
         is_last: bool,
         rng: &mut Rng,
     ) -> Self {
+        let witness = Self::commit_with::<H>(cpu, gpu, stage, message, is_last, rng, false);
+        assert!(witness.marks.is_none() && witness.oracle.kept().is_none());
+        witness
+    }
+
+    pub(crate) fn commit_marked<H: Hasher>(
+        cpu: &Cpu,
+        gpu: Option<&Gpu>,
+        stage: &Stage,
+        message: Message<F>,
+        is_last: bool,
+        rng: &mut Rng,
+    ) -> Self {
+        let witness = Self::commit_with::<H>(cpu, gpu, stage, message, is_last, rng, true);
+        assert!(witness.marks.is_some() == witness.oracle.kept().is_some());
+        assert!(witness.marks.as_ref().is_none_or(|marks| marks.len() == stage.rows()));
+        witness
+    }
+
+    fn commit_with<H: Hasher>(
+        cpu: &Cpu,
+        gpu: Option<&Gpu>,
+        stage: &Stage,
+        message: Message<F>,
+        is_last: bool,
+        rng: &mut Rng,
+        marked: bool,
+    ) -> Self {
         let has_mask = is_last && stage.is_zero_knowledge();
         assert!(message.main.len() == stage.rows() * stage.main_len && stage.domain_size >= 1);
         let base_case_mask = has_mask.then(|| Row::sample(stage, rng));
-        let on_device =
-            gpu.and_then(|gpu| message.commit_on_device::<H>(cpu, gpu, stage, base_case_mask.as_ref()));
-        let oracle = match on_device {
-            Some(oracle) => oracle,
+        let extra = base_case_mask.as_ref();
+        let total_rows = stage.rows() + usize::from(has_mask);
+        let on_device = gpu.and_then(|gpu| message.commit_on_device::<H>(cpu, gpu, stage, extra, marked));
+        let (oracle, marks) = match on_device {
+            Some(committed) => committed,
             None => {
-                let rows = message.encode(cpu, stage, base_case_mask.as_ref());
-                assert_eq!(rows.len(), stage.rows() + usize::from(has_mask));
-                Oracle::commit_with_gpu::<H>(cpu, gpu, rows)
+                let rows = message.encode(cpu, stage, extra);
+                assert_eq!(rows.len(), total_rows);
+                (Oracle::commit_with_gpu::<H>(cpu, gpu, rows), None)
             }
         };
-        assert!(oracle.shape() == (stage.rows() + usize::from(has_mask), stage.domain_size));
-        Self { oracle, message, base_case_mask }
+        assert!(oracle.shape() == (total_rows, stage.domain_size));
+        Self { oracle, message, base_case_mask, marks }
     }
 }
 

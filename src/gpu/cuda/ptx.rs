@@ -84,6 +84,16 @@ impl Body {
         r
     }
 
+    pub(super) fn copy(&mut self, into: &str, from: &str) {
+        assert!(into.starts_with("%q") && !from.is_empty());
+        self.line(format_args!("mov.u64 {into}, {from}"));
+    }
+
+    pub(super) fn update(&mut self, name: &str, target: &str, operand: &str) {
+        assert!(!name.is_empty() && target.starts_with('%') && !operand.is_empty());
+        self.line(format_args!("{name} {target}, {target}, {operand}"));
+    }
+
     pub(super) fn param64(&mut self, name: &str) -> Reg {
         let r = self.q();
         self.line(format_args!("ld.param.u64 {r}, [{name}]"));

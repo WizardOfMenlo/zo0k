@@ -3,6 +3,8 @@ use crate::arch::{Isa, kernels};
 use crate::error::{Error, Result};
 use crate::field::{Field, Gf2_128, Gf2_256};
 use crate::hash::{Blake3, Digest, Domain, Hasher, Keccak256};
+use crate::pages;
+use crate::parallel;
 use crate::reed_solomon::RsField;
 use std::any::TypeId;
 use std::fmt;
@@ -56,6 +58,10 @@ const RETIRED: &str = "the gpu is retired";
 const NO_COMMIT_FIELD: &str = "the gpu has no device commit for this field";
 const NO_COMMIT_HASH: &str = "the gpu device commit has no merkle kernel for this hash";
 const OTHER_FIELD: &str = "the device rows hold another field";
+const POWER_SHAPE: &str = "the gpu power rows do not take this shape";
+const NOT_KEPT: &str = "the gpu does not keep the main rows of this codeword";
+const MAIN_SHAPE: &str = "the kept rows of the gpu do not take this shape";
+const DOTS_DECLINED: &str = "an injected fault declines the dots of the kept rows";
 
 pub(crate) const fn interleave_u64(x: u64) -> [u32; 2] {
     const fn compact(mut v: u32) -> u32 {
@@ -316,10 +322,17 @@ pub enum Fault {
     LieNonce { from_dispatch: u64 },
     LieWindow { from_dispatch: u64 },
     LieBlocks { from_dispatch: u64 },
+    LiePowers { from_dispatch: u64 },
+    LieDots { from_dispatch: u64 },
+    LieFold { from_dispatch: u64 },
     Refuse { from_request: u64 },
+    RefuseOnce { at_request: u64 },
     Build,
     Corrupt,
     CorruptRow,
+    CorruptKept,
+    CorruptUpload,
+    DeclineDots,
 }
 
 pub(crate) struct Meter {
@@ -329,15 +342,27 @@ pub(crate) struct Meter {
     lie_nonce_from: AtomicU64,
     lie_window_from: AtomicU64,
     lie_blocks_from: AtomicU64,
+    lie_powers_from: AtomicU64,
+    lie_dots_from: AtomicU64,
+    lie_fold_from: AtomicU64,
     requests: AtomicU64,
     refuse_from: AtomicU64,
+    refuse_at: AtomicU64,
     refusals: AtomicU64,
     poison_build: AtomicBool,
     corrupt: AtomicBool,
     corrupt_row: AtomicBool,
+    corrupt_kept: AtomicBool,
+    corrupt_upload: AtomicBool,
+    decline_dots: AtomicBool,
     retired: AtomicBool,
     commit_bytes_seam: AtomicUsize,
+    power_terms_seam: AtomicUsize,
+    main_terms_seam: AtomicUsize,
     commits: AtomicU64,
+    between: AtomicU64,
+    crossings: AtomicU64,
+    marks: AtomicU64,
     pow_proven: [OnceLock<std::result::Result<(), String>>; limits::HASHES],
 }
 
@@ -351,15 +376,27 @@ impl Meter {
             lie_nonce_from: AtomicU64::new(FAULT_NEVER),
             lie_window_from: AtomicU64::new(FAULT_NEVER),
             lie_blocks_from: AtomicU64::new(FAULT_NEVER),
+            lie_powers_from: AtomicU64::new(FAULT_NEVER),
+            lie_dots_from: AtomicU64::new(FAULT_NEVER),
+            lie_fold_from: AtomicU64::new(FAULT_NEVER),
             requests: AtomicU64::new(0),
             refuse_from: AtomicU64::new(FAULT_NEVER),
+            refuse_at: AtomicU64::new(FAULT_NEVER),
             refusals: AtomicU64::new(0),
             poison_build: AtomicBool::new(false),
             corrupt: AtomicBool::new(false),
             corrupt_row: AtomicBool::new(false),
+            corrupt_kept: AtomicBool::new(false),
+            corrupt_upload: AtomicBool::new(false),
+            decline_dots: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             commit_bytes_seam: AtomicUsize::new(usize::MAX),
+            power_terms_seam: AtomicUsize::new(usize::MAX),
+            main_terms_seam: AtomicUsize::new(usize::MAX),
             commits: AtomicU64::new(0),
+            between: AtomicU64::new(0),
+            crossings: AtomicU64::new(0),
+            marks: AtomicU64::new(0),
             pow_proven: [const { OnceLock::new() }; limits::HASHES],
         };
         assert!(meter.dispatches() == 0 && !meter.is_retired());
@@ -379,13 +416,22 @@ impl Meter {
     pub(crate) fn admits(&self) -> bool {
         let index = self.requests.fetch_add(1, Ordering::Relaxed);
         assert!(index < u64::MAX);
-        index < self.refuse_from.load(Ordering::Relaxed)
+        index < self.refuse_from.load(Ordering::Relaxed) && index != self.refuse_at.load(Ordering::Relaxed)
     }
 
     #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
     pub(crate) fn starve(&self) {
         let before = self.refusals.fetch_add(1, Ordering::Relaxed);
         assert!(before < u64::MAX && self.refusals() > 0);
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn enters(&self) {
+        if self.between.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let before = self.crossings.fetch_add(1, Ordering::Relaxed);
+        assert!(before < u64::MAX && self.crossings.load(Ordering::Relaxed) > 0);
     }
 
     pub(crate) fn dispatches(&self) -> u64 {
@@ -442,6 +488,16 @@ impl Meter {
         self.corrupt_row.load(Ordering::Relaxed)
     }
 
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn corrupts_kept(&self) -> bool {
+        self.corrupt_kept.load(Ordering::Relaxed)
+    }
+
+    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+    pub(crate) fn corrupts_upload(&self) -> bool {
+        self.corrupt_upload.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn loses(&self) -> bool {
         self.dispatches() >= self.lose_from.load(Ordering::Relaxed)
     }
@@ -456,6 +512,22 @@ impl Meter {
 
     fn blocks_lie(&self) -> bool {
         self.dispatches() > self.lie_blocks_from.load(Ordering::Relaxed)
+    }
+
+    fn powers_lie(&self) -> bool {
+        self.dispatches() > self.lie_powers_from.load(Ordering::Relaxed)
+    }
+
+    fn dots_lie(&self) -> bool {
+        self.dispatches() > self.lie_dots_from.load(Ordering::Relaxed)
+    }
+
+    fn fold_lies(&self) -> bool {
+        self.dispatches() > self.lie_fold_from.load(Ordering::Relaxed)
+    }
+
+    fn declines_dots(&self) -> bool {
+        self.decline_dots.load(Ordering::Relaxed)
     }
 }
 
@@ -482,10 +554,26 @@ pub struct DeviceRows {
     field: TypeId,
 }
 
+struct Gap(Gpu);
+
+pub struct QueuedRows {
+    queued: cuda::Queued,
+    gap: Gap,
+    field: TypeId,
+}
+
 const _: fn() = || {
     fn shared<T: Send + Sync>() {}
     shared::<DeviceRows>();
+    shared::<QueuedRows>();
 };
+
+impl Drop for Gap {
+    fn drop(&mut self) {
+        let before = self.0.device.meter().between.fetch_sub(1, Ordering::Relaxed);
+        assert!(before >= 1);
+    }
+}
 
 impl fmt::Debug for Gpu {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -543,10 +631,19 @@ impl Gpu {
             Fault::LieBlocks { from_dispatch } => {
                 meter.lie_blocks_from.store(from_dispatch, Ordering::Relaxed);
             }
+            Fault::LiePowers { from_dispatch } => {
+                meter.lie_powers_from.store(from_dispatch, Ordering::Relaxed);
+            }
+            Fault::LieDots { from_dispatch } => meter.lie_dots_from.store(from_dispatch, Ordering::Relaxed),
+            Fault::LieFold { from_dispatch } => meter.lie_fold_from.store(from_dispatch, Ordering::Relaxed),
             Fault::Refuse { from_request } => meter.refuse_from.store(from_request, Ordering::Relaxed),
+            Fault::RefuseOnce { at_request } => meter.refuse_at.store(at_request, Ordering::Relaxed),
             Fault::Build => meter.poison_build.store(true, Ordering::Relaxed),
             Fault::Corrupt => meter.corrupt.store(true, Ordering::Relaxed),
             Fault::CorruptRow => meter.corrupt_row.store(true, Ordering::Relaxed),
+            Fault::CorruptKept => meter.corrupt_kept.store(true, Ordering::Relaxed),
+            Fault::CorruptUpload => meter.corrupt_upload.store(true, Ordering::Relaxed),
+            Fault::DeclineDots => meter.decline_dots.store(true, Ordering::Relaxed),
         }
         assert!(!matches!(fault, Fault::Build) || meter.poisoned());
         assert!(!matches!(fault, Fault::Corrupt) || meter.corrupts());
@@ -809,6 +906,95 @@ impl Gpu {
         self.device.meter().commits.load(Ordering::Relaxed)
     }
 
+    pub fn queued_commits(&self) -> u64 {
+        self.device.meter().between.load(Ordering::Relaxed)
+    }
+
+    pub fn crossings(&self) -> u64 {
+        self.device.meter().crossings.load(Ordering::Relaxed)
+    }
+
+    pub fn marks(&self) -> u64 {
+        self.device.meter().marks.load(Ordering::Relaxed)
+    }
+
+    pub fn has_power_kernel<F: Field>() -> bool {
+        cuda::field_words::<F>().is_some()
+    }
+
+    pub fn power_terms_min<F: Field>(&self, isa: Isa, threads: usize) -> Option<usize> {
+        if self.is_retired() {
+            return None;
+        }
+        let words = cuda::field_words::<F>()?;
+        assert!(words == 2 || words == 4);
+        let entry = limits::of(self.class(), isa, threads).power_terms_min?;
+        if self.commit.failed(words) {
+            return None;
+        }
+        let terms = entry.max(limits::POWER_TERMS_FLOOR);
+        assert!(terms >= limits::POWER_TERMS_FLOOR && terms >= entry);
+        Some(terms.min(self.device.meter().power_terms_seam.load(Ordering::Relaxed)))
+    }
+
+    pub fn lower_power_terms_min(&self, terms: usize) {
+        let seam = &self.device.meter().power_terms_seam;
+        let lowered = seam.fetch_min(terms, Ordering::Relaxed).min(terms);
+        assert!(lowered <= terms && seam.load(Ordering::Relaxed) <= lowered);
+    }
+
+    pub fn main_terms_min<F: Field>(&self, isa: Isa, threads: usize) -> Option<usize> {
+        if self.is_retired() {
+            return None;
+        }
+        let words = cuda::field_words::<F>()?;
+        assert!(words == 2 || words == 4);
+        let entry = limits::of(self.class(), isa, threads).main_terms_min?;
+        if self.commit.failed(words) {
+            return None;
+        }
+        let terms = entry.max(limits::MAIN_TERMS_FLOOR);
+        assert!(terms >= limits::MAIN_TERMS_FLOOR && terms >= entry);
+        Some(terms.min(self.device.meter().main_terms_seam.load(Ordering::Relaxed)))
+    }
+
+    pub fn lower_main_terms_min(&self, terms: usize) {
+        let seam = &self.device.meter().main_terms_seam;
+        let lowered = seam.fetch_min(terms, Ordering::Relaxed).min(terms);
+        assert!(lowered <= terms && seam.load(Ordering::Relaxed) <= lowered);
+    }
+
+    pub fn power_rows<F: Field>(&self, rows: &[(F, F)], len: usize) -> Result<Vec<F>> {
+        let Some(words) = cuda::field_words::<F>() else {
+            return Err(Error::InvalidInput(NO_COMMIT_FIELD));
+        };
+        if self.is_retired() {
+            return Err(Error::Device(RETIRED.into()));
+        }
+        let Some(plan) = cuda::plan::Powers::new(rows.len(), len) else {
+            return Err(Error::InvalidInput(POWER_SHAPE));
+        };
+        let (sorted, wide) = cuda::power_groups(rows);
+        let table = cuda::plan::power_table(&plan, &sorted);
+        let mut sums: Vec<F> = pages::vec_with_capacity(len);
+        let job = cuda::PowerJob { table: cuda::bytes_of(&table), wide, narrow: rows.len() - wide, plan };
+        let meter = self.device.meter();
+        assert!(wide <= rows.len() && (words == 2 || words == 4));
+        let host = &mut sums;
+        self.commit.power(self.name(), meter, words, &job, move || {
+            let filled = host;
+            filled.resize(len, F::ZERO);
+            cuda::bytes_of_mut(filled)
+        })?;
+        if meter.powers_lie()
+            && let Some(byte) = cuda::bytes_of_mut(&mut sums).first_mut()
+        {
+            *byte ^= 1;
+        }
+        assert_eq!(sums.len(), len);
+        Ok(sums)
+    }
+
     pub fn commit_soft_only(&self) {
         self.commit.force_soft();
     }
@@ -857,6 +1043,24 @@ impl Gpu {
         parts: &[[&[F]; P]],
         len: usize,
     ) -> Result<DeviceRows> {
+        self.encode_rows_keeping(parts, len, None)
+    }
+
+    pub fn encode_rows_keeping<F: RsField, const P: usize>(
+        &self,
+        parts: &[[&[F]; P]],
+        len: usize,
+        keep: Option<(usize, usize)>,
+    ) -> Result<DeviceRows> {
+        self.queue_rows(parts, len, keep)?.finish()
+    }
+
+    pub fn queue_rows<F: RsField, const P: usize>(
+        &self,
+        parts: &[[&[F]; P]],
+        len: usize,
+        keep: Option<(usize, usize)>,
+    ) -> Result<QueuedRows> {
         let Some(words) = cuda::field_words::<F>() else {
             return Err(Error::InvalidInput(NO_COMMIT_FIELD));
         };
@@ -865,10 +1069,50 @@ impl Gpu {
         }
         let flat: Vec<&[u8]> = parts.iter().flatten().map(|part| cuda::bytes_of(part)).collect();
         assert!(flat.len() == parts.len() * P && (words == 2 || words == 4));
-        let input = cuda::Input { parts: &flat, per_row: P, len };
-        let rows = self.commit.encode(self.name(), self.device.meter(), words, &input)?;
-        assert!(rows.shape() == (parts.len(), len) && rows.words() == words);
-        Ok(DeviceRows { gpu: self.clone(), rows, field: TypeId::of::<F>() })
+        let input = cuda::Input { parts: &flat, per_row: P, len, keep };
+        let queued = self.commit.queue(self.name(), self.device.meter(), words, &input)?;
+        assert!(queued.shape() == (parts.len(), len) && queued.words() == words);
+        let before = self.device.meter().between.fetch_add(1, Ordering::Relaxed);
+        assert!(before < u64::MAX);
+        Ok(QueuedRows { queued, gap: Gap(self.clone()), field: TypeId::of::<F>() })
+    }
+}
+
+impl fmt::Debug for QueuedRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("QueuedRows").field(&self.queued.shape()).finish()
+    }
+}
+
+impl QueuedRows {
+    pub fn shape(&self) -> (usize, usize) {
+        let (rows, len) = self.queued.shape();
+        assert!(rows >= 1 && len >= 2);
+        (rows, len)
+    }
+
+    pub fn kept_main(&self) -> Option<(usize, usize)> {
+        let kept = self.queued.kept().map(|plan| (plan.rows, plan.len));
+        assert!(kept.is_none_or(|(rows, len)| rows >= 1 && rows <= self.shape().0 && len.is_power_of_two()));
+        kept
+    }
+
+    pub fn marks_with<T>(&self, marks: impl FnOnce() -> T) -> Option<T> {
+        let (rows, len) = self.kept_main()?;
+        assert!(rows >= 1 && len >= 1 && !parallel::is_barred());
+        let before = self.gap.0.device.meter().marks.fetch_add(1, Ordering::Relaxed);
+        assert!(before < u64::MAX);
+        Some(marks())
+    }
+
+    pub fn finish(self) -> Result<DeviceRows> {
+        let Self { queued, gap, field } = self;
+        let gpu = gap.0.clone();
+        drop(gap);
+        let (shape, words) = (queued.shape(), queued.words());
+        let rows = queued.finish(gpu.device.meter())?;
+        assert!(rows.shape() == shape && rows.words() == words);
+        Ok(DeviceRows { gpu, rows, field })
     }
 }
 
@@ -883,6 +1127,63 @@ impl DeviceRows {
         let (rows, len) = self.rows.shape();
         assert!(rows >= 1 && len >= 2);
         (rows, len)
+    }
+
+    pub fn kept_main(&self) -> Option<(usize, usize)> {
+        let kept = self.rows.kept().map(|plan| (plan.rows, plan.len));
+        assert!(kept.is_none_or(|(rows, len)| rows >= 1 && rows <= self.shape().0 && len.is_power_of_two()));
+        kept
+    }
+
+    pub fn row_dots<F: Field>(&self, lo: &[F]) -> Result<Vec<F>> {
+        self.holds::<F>()?;
+        let Some(plan) = self.rows.kept() else {
+            return Err(Error::InvalidInput(NOT_KEPT));
+        };
+        let Some(partials) = plan.partials(lo.len()) else {
+            return Err(Error::InvalidInput(MAIN_SHAPE));
+        };
+        let mut dots = vec![F::ZERO; partials];
+        let meter = self.gpu.device.meter();
+        assert!(partials >= plan.rows && partials <= plan.rows * plan.len);
+        if meter.declines_dots() {
+            return Err(Error::Device(DOTS_DECLINED.into()));
+        }
+        self.gpu.commit.dots(meter, &self.rows, cuda::bytes_of(lo), cuda::bytes_of_mut(&mut dots))?;
+        if meter.dots_lie()
+            && let Some(byte) = cuda::bytes_of_mut(&mut dots).first_mut()
+        {
+            *byte ^= 1;
+        }
+        assert_eq!(dots.len(), partials);
+        Ok(dots)
+    }
+
+    pub fn fold_rows<F: Field>(&self, weights: &[F]) -> Result<Vec<F>> {
+        self.holds::<F>()?;
+        let Some(plan) = self.rows.kept() else {
+            return Err(Error::InvalidInput(NOT_KEPT));
+        };
+        if weights.len() != plan.rows {
+            return Err(Error::InvalidInput(MAIN_SHAPE));
+        }
+        let len = plan.len;
+        assert!(plan.rows >= 1 && weights.len() == plan.rows);
+        let mut folded: Vec<F> = pages::vec_with_capacity(len);
+        let meter = self.gpu.device.meter();
+        let host = &mut folded;
+        self.gpu.commit.fold(meter, &self.rows, cuda::bytes_of(weights), move || {
+            let filled = host;
+            filled.resize(len, F::ZERO);
+            cuda::bytes_of_mut(filled)
+        })?;
+        if meter.fold_lies()
+            && let Some(byte) = cuda::bytes_of_mut(&mut folded).first_mut()
+        {
+            *byte ^= 1;
+        }
+        assert!(folded.len() == len && len.is_power_of_two());
+        Ok(folded)
     }
 
     pub(crate) fn committed(&self) {

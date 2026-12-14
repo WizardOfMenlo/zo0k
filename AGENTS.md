@@ -316,7 +316,9 @@ host lacks, the run under Rosetta 2, `nm`, the wasm steps.
   the codeword has at least that many bytes (rows times length times element
   bytes, with the extra row of the base case) and at most `MERKLE_ROWS_MAX`
   rows. It gives the row parts of
-  `Message::encode` to `Gpu::encode_rows`, takes the block roots at the skip
+  `Message::encode` to `Gpu::queue_rows` and ends the encode with
+  `QueuedRows::finish` (the two steps of `Gpu::encode_rows`, as the item of
+  the two passes says), takes the block roots at the skip
   level that the CPU tree would choose (`merkle::skip_levels_of`) and builds
   the upper levels on the CPU. The `Oracle` then holds `DeviceRows` and no
   rows. Any error on the way gives the CPU commit. The root and every later
@@ -360,7 +362,7 @@ host lacks, the run under Rosetta 2, `nm`, the wasm steps.
   at those positions. Only the self-test of the device commit and the sim
   on a machine with that GPU stand against that. The cost is one run of the
   verifier: 0.9 ms for `polylog-20` and `polylog-24` and 1.6 ms for
-  `sublinear-20` on the machine of the GPU table of the README. On the R1CS
+  `sublinear-20` on the machine of the first GPU table of the README. On the R1CS
   path it is one run of `r1cs::verify`, which also evaluates the matrices;
   that run has not been timed. A proof whose oracles were all on the host is
   not verified:
@@ -438,6 +440,382 @@ host lacks, the run under Rosetta 2, `nm`, the wasm steps.
   `gpu_commit_tier`, the CLI warms the device commit where it warms the GPU,
   so that `gpu_dispatches` counts proofs only, and `cli_gpu_flag` checks
   both.
+- **The device sums the power rows and the CPU checks the sum.** A stage
+  ends by adding the rows `scale * base^i` of its out-of-domain point and of
+  its queries to the next main form (`claim::materialize_and_round_from_eq`
+  for `CodeSwitch::finish_from_eq`, `claim::scale_add_powers_and_round` for
+  `finish_from_dense`). When the protocol has a `Gpu`, `power_terms_min`
+  offers the kernel for the field and rows times length reach that limit,
+  `Gpu::power_rows` computes `P[i]`, the sum of `scale * base^i` over the
+  rows, on the device and downloads it once, while the CPU threads expand the
+  equality factor or scale the main form. The CPU then adds `P` and computes
+  the round coefficients. The kernel runs behind the warm-up, the tier choice
+  and the self-test of the device commit (`SELF_TEST_POWERS`: rows of both
+  kinds and two windows), and its entries `power` and `power_base` are part
+  of the four field modules of `PTX_PROVEN`. One device thread owns
+  `POWER_BLOCK_LEN` consecutive elements and keeps their sums in registers.
+  The block is four elements by measurement on an RTX 4090 with the Soft
+  tier: for 81 rows of 2^20 elements of GF(2^256) the kernel takes 7.8, 6.0,
+  5.5 and 5.1 ms with blocks of 1, 2, 4 and 8, and the driver builds the
+  text of that field in 1.0, 1.1, 2.1 and 3.1 s (0.8 s before the kernel);
+  the driver keeps what it builds in its cache.
+  For each row it multiplies the first power of its block together from a
+  table that the host uploads (`plan::power_table`: one window of 256
+  entries for every 8 bits of the block index, the scale in the first window)
+  and walks the block with multiplications by the base. A row of GF(2^256)
+  whose base lies in GF(2^128), as the base of every query row does, takes
+  `power_base`, which multiplies by a base-field element;
+  `cuda::power_groups` puts the other rows first, and each kind is one
+  launch. The device buffer is a whole number of blocks and the host
+  downloads the first `len` elements. The host allocates its vector while
+  the kernel runs, with huge pages asked for (`src/bin/sim/pages.rs` pins
+  that allocation). `plan::power_block` is the device thread on the host:
+  `gpu_power_table_matches_cpu` and the per-seed `gpu_power_table_*` run it
+  against the CPU on every machine.
+  The prover uses no sum that it has not checked. `claim::power_rows_agree`
+  takes a point `r` from the rows (`power_rows_point`: BLAKE3 over a domain
+  tag, the length and every scale and base, with bit 1 of the first byte
+  set, so `r` holds the term `x` and is neither 0 nor 1), evaluates `P` at
+  `r` with `Cpu::evaluate` and requires the closed form: the sum over the
+  rows of `scale * prod (1 + (base * r)^(2^j))` for `j` below `log2 len`.
+  Two different vectors of `len` elements agree at fewer than `len` points,
+  so a wrong sum that does not depend on `r` passes with probability below
+  `len / 2^127`. `r` is a function of the rows: the check stands against a
+  device that computes wrongly, not against one that aims at `r`. A sum that
+  fails retires the `Gpu`. That call, and every call that the device answers
+  with an error, takes the CPU path, so the proof bytes are those of the CPU
+  prover. An error that does not retire the `Gpu`, as a refusal of memory
+  or a shape that the kernel does not take, leaves the device in use: every
+  later stage asks it again and pays for one more attempt. The verifier is
+  unchanged, and a prover without a `Gpu` runs the code it ran before.
+  `power_terms_min` of `src/gpu/limits.rs` is the least rows times length
+  that goes to the device: 2^23 for the discrete class, where the device
+  wins from about 2^22 on, and none for the unified class. It is pinned with
+  the other limits. `Gpu::lower_power_terms_min` is the seam of the sim and
+  only lowers it. `src/bin/sim/gpu_power.rs` holds the checks.
+  `gpu_power_host_check_catches_a_wrong_element` runs the host check on
+  every machine: the honest sum passes, and one wrong element fails at the
+  first, the last and other positions. `gpu_power_rows_match_cpu` compares
+  the device with the portable CPU tier on fixed shapes, over both fields and
+  every tier: from one element to 2^20, and 2^22 over GF(2^128), with one row
+  and with 81, with a base of 0 and of 1 and a scale of 0, with rows of one
+  kind and of both; it counts the launches and the memory requests. A stream
+  of its own does the same on every seed. `gpu_power_faults_are_refused`
+  injects `Fault::LiePowers` (one wrong element in the returned sum, which
+  the host check must refuse), `Fault::Fail` at each launch and
+  `Fault::Refuse` at each memory request. In `src/bin/sim/gpu_prover.rs`
+  every prover run with the limits at zero also predicts the launches and
+  the memory requests of the power rows,
+  `gpu_prover_lying_power_rows_are_caught` requires the proof bytes of the
+  CPU and a retired `Gpu` from a prover whose device lies, and the sweeps of
+  failed dispatches, refused memory and a lost device reach the new
+  launches. No sim run crosses the real limit inside a prover: that takes a
+  stage of about 2^17 elements with 64 rows, and only `bench` does it.
+- **The device takes the two passes over the first message and the CPU
+  checks both.** The first stage of an evaluation proof reads the whole
+  first message twice: the inner product of every row with the equality
+  factor of the point (`sumcheck::row_inner_products_factored`) and the fold
+  of the rows with the weights of the folding challenges
+  (`fold_rows_parallel` in `sumcheck::prove_evaluation`). `Protocol::commit`
+  asks the device to keep the main rows when it commits there,
+  `main_terms_min` offers the passes for the field and rows times main
+  length reach that limit (`Witness::commit_marked`,
+  `Gpu::encode_rows_keeping`). After the upload and before the encode the
+  device copies the main part of every row into one more allocation
+  (`cuMemcpyDtoD_v2`, one call for each row as the upload has; no kernel
+  text and no dispatch), which also has room for the folded row and for the
+  partial dots (`plan::Mains`), so the prover allocates nothing on the
+  device. `Rows` holds it until the oracle is dropped. Keeping is best
+  effort: when the memory query or the allocation is refused, the codeword
+  is committed on the device without the copy, `DeviceRows::kept_main` is
+  `None` and the passes run on the CPU. Only the witness of
+  `Protocol::commit` is kept: a later stage is not, and the R1CS path
+  commits through `Protocol::commit_unmarked`, because no such pass follows
+  there.
+  The two kernels are the entries `dots` and `fold` of the four field
+  modules (`src/gpu/cuda/mains.rs`), behind the warm-up, the tier choice and
+  the self-test of the device commit (`SELF_TEST_MAINS`: a tile of two
+  pieces and a tile of one piece in the kept buffer, and a short tile in a
+  scratch buffer), and part of `PTX_PROVEN`. In `dots` one device thread
+  owns a piece of `DOT_PIECE_LEN` consecutive elements of one row, or a
+  whole tile of the equality factor when that is shorter, multiplies them by
+  the entries of the low table, which the host uploads, and xors the
+  unreduced products: it reduces once. In GF(2^256) it keeps the three sums
+  of the Karatsuba split. The host downloads the partial dots once
+  (`DeviceRows::row_dots`) and finishes with the high table
+  (`plan::finish_dots`). In `fold` one thread owns one column and sums
+  `weights[r] * main[r][j]` the same way; the folded row stays on the device
+  until one download into a host vector, which the host makes, with huge
+  pages asked for, while the kernel runs (`DeviceRows::fold_rows`;
+  `src/bin/sim/pages.rs` pins that allocation). Each pass is one launch and
+  counts in `Gpu::dispatches()`. `plan::dot_piece` and `plan::fold_column`
+  are the device threads on the host. The piece is 256 elements by
+  measurement on an RTX 4090 with the Soft tier, for 16 rows of 2^20
+  elements: over GF(2^256) the kernel takes 1.3 ms with pieces of 16, 1.9 ms
+  with 64 and 2.5 ms with 256, the download of the partial dots 3.3, 0.7 and
+  0.2 ms, and the whole step in the prover 28, 4.7 and 3.9 ms; over
+  GF(2^128), where a tile has 512 elements, the step takes 12, 4.5 and 1.8
+  ms. The fold kernel takes 1.3 ms and is done before the host has made its
+  vector (4.4 ms for 32 MiB), so its block is one column. A kernel that
+  reduces after every product takes the same time within 0.15 ms: both are
+  bound by memory.
+  The host uses nothing from the device that it has not checked against its
+  own copy of the message. At commit, and only when the copy is kept, it
+  computes one mark for each row: `marks[r]` is the inner product of row `r`
+  of the host's main with the equality table of a fixed public point
+  (`claim::main_mark_point`: BLAKE3 over a domain tag, the field, the rows,
+  the length and the index of the coordinate, with bit 1 of the first byte
+  set, so no coordinate is 0 or 1 and every entry of the table is nonzero).
+  `Message::commit_on_device` computes them between the two steps of the
+  commit on the device, while the device encodes (`QueuedRows::marks_with`
+  around `sumcheck::main_marks`, on the CPU threads), and only when step one
+  kept the copy: a commit whose step one fails or keeps no copy computes no
+  mark. `Witness` holds the marks.
+  In `Protocol::first_stage` the prover takes the row dots from the device,
+  runs the rounds, takes the folded row from the device and then runs two
+  checks side by side (`Aid::agrees`), each one `EqFactor::inner_product`
+  over the folded row: its inner product with the mark table must be the sum
+  of `weights[r] * marks[r]`, and its inner product with the equality factor
+  of the point must be the sum of `weights[r] * row_dots[r]`. The first ties
+  the folded row to the host's main: a folded row with one wrong element
+  always fails, and a wrong folded row that does not depend on the mark
+  point passes with probability below `log2(len) / 2^127`. It is the only
+  check that sees a wrong copy on the device, from which both passes come
+  out wrong and consistent. The second ties the row dots to the folded row:
+  the weights come from challenges that are drawn after the dots are fixed
+  in the statement, so wrong dots pass with probability below `folding /
+  2^127`. A check is skipped only where its value came from the CPU: with
+  the dots of the CPU the first check still runs on a folded row of the
+  device, and with a folded row of the CPU the second still runs on the dots
+  of the device. As with the power rows, the mark point is a function of
+  the shape and the challenges are a function of the transcript: the checks
+  stand against a device that computes wrongly, not against one that aims
+  at them.
+  A check that fails retires the `Gpu` (`DeviceRows::distrust`) and the
+  first stage starts again on the CPU with a fresh transcript. It retires
+  the `Gpu` that held the rows, with its clones; another `Gpu` value for
+  the same physical device, from a second `Gpu::detect`, is not retired by
+  it. `first_stage` runs at most twice, and it takes no `Rng`, so nothing
+  was drawn. A pass
+  that the device answers with an error takes the CPU path for that pass
+  alone. The proof bytes are those of the CPU prover every time. After a
+  retirement the opening goes through the recovery of `Committed::open`,
+  which returns `Error::Device` when the device committed to another message
+  than the host's, as it does when the upload itself was wrong.
+  `Finished::release` still runs the verifier on a proof with a stage on the
+  device. The verifier is unchanged, no draw of the `Rng` is added, and a
+  prover without a `Gpu` that keeps the main computes no mark, makes no copy
+  and runs no check: it runs the code it ran before.
+  The device commit takes two sessions. Step one (`Gpu::queue_rows`,
+  `Companion::queue`) computes the layout, asks for the memory, allocates,
+  uploads, copies the main rows and puts the launches of the encode into the
+  queue of the device. Its session ends without a wait
+  (`Session::leave_queued`) and it returns a `QueuedRows`, which owns the
+  codeword, the quotient scratch and the kept copy. Step two
+  (`QueuedRows::finish`) takes a second session, waits for the device
+  (`Session::wait_queued`), frees the quotient scratch and gives the
+  `DeviceRows`; `Oracle::commit_device` follows as before. Between the two the
+  caller holds no lock and no bar, and that is where the marks are computed:
+  on the whole pool, or on the caller when `threads()` is 1. They must not run
+  inside a session, as the next paragraph says, and beside the upload they
+  share the memory of the host with it. `Gpu::encode_rows` and
+  `Gpu::encode_rows_keeping` run the two steps back to back. Step one makes
+  every launch and every memory request of the commit, in the order of the
+  commit in one session, and step two makes none, so a fault that is injected
+  at a launch or at a request lands where it did. The injected corruptions of
+  the codeword (`Fault::Corrupt`, `Fault::CorruptRow`) move from before the
+  wait to after it; they began with a download that waited, so the bytes are
+  the same. `Fault::Lose` is also read at the wait of step two, after the real
+  wait, because that is where the loss of a device shows between the steps. An
+  error of step two gives the commit of the CPU, as an error of the encode
+  does.
+  A session that ends with work in the queue is new, and four things rested
+  on its absence. `Runtime::release` waits for the device before it frees
+  (`cuCtxSynchronize`, then `cuMemFree`, both under the lock of the runtime,
+  so that nothing is queued between them): that wait was never needed and is
+  now what the drop of a `QueuedRows` rests on. Dropped without step two, by
+  an error or by a panic that unwinds, it frees its three buffers through
+  `release`, so no buffer is freed under a kernel that uses it; a `QueuedRows`
+  drops its buffers before its `Gpu`, and `Runtime::unload` waits as well, so
+  no module is unloaded under its kernel either. `Session::drop` and
+  `Scratch::drop` wait only when their own session launched or copied, which
+  is still enough: only the launches of a session name its buffers. And an
+  error of a queued launch used to surface in the session that launched it. It
+  now surfaces at the first wait of any session, or of a `release`, and each
+  of them marks the device as lost for the process (`Session::done`, the
+  `dead` flag), so step two refuses and every prover goes to the CPU. Other
+  threads may take sessions between the two steps. They allocate buffers of
+  their own, the launches of all sessions run in one queue of the context, in
+  order, and a download or a wait of another session therefore also waits for
+  the encode, where it waited for the lock before. A `Gpu` counts, for the
+  sim, the commits that are between their steps (`Gpu::queued_commits`), the
+  sessions that start meanwhile (`Gpu::crossings`, counted in
+  `Runtime::enter`) and the times the marks were computed (`Gpu::marks`).
+  No run sees the waits. With the wait of step two taken out, and with the one
+  of `release`, the sim passes on the device: every later call of a commit
+  waits on its own, and the free of the driver appears to wait as well. So
+  `gpu_commit_waits_before_it_frees` (`src/bin/sim/confined.rs`) reads the
+  sources on every machine: the wait stands before the free in
+  `Runtime::release`, before the unload in `Runtime::unload`, and before the
+  injected corruptions and the drop of the quotient scratch in
+  `Queued::finish`; `Session::wait_queued` calls the driver; and `QueuedRows`
+  names its buffers before its `Gpu`. It reads spellings, as the other checks
+  of that file do.
+  A thread that holds a session of the CUDA runtime stays out of the thread
+  pool. The runtime has one lock for the process (`Runtime::enter`,
+  `Runtime::detached`), and a thread that waits for its own job in the pool
+  runs open pieces of the jobs of other threads
+  (`help_slot_until_done` in `src/parallel.rs`). When such a piece calls
+  the device, as the pieces of the joins of `src/lib.rs` around
+  `commit_and_open` and around the drop of an oracle and of the joins of
+  `src/claim.rs` around the power rows do, the thread asks for the lock
+  that it holds and the process hangs for good. So no host work that uses the
+  pool runs inside a session: the marks run between the two sessions of a
+  commit and not inside one, and the closures that a session calls only size
+  a vector. With `threads()` at 1 a join runs its pieces one after the other
+  on the caller, and the session of one piece has ended before the next
+  starts. The rule is enforced: `parallel::bar` bars the calling thread
+  until its guard is dropped, also by a panic, and `parallel::run` asserts
+  that a thread that hands work to the pool is not barred. A `Session`
+  holds a bar for its lifetime, and so do the two other process-wide locks
+  of the device commit, the one that opens the runtime and the one of the
+  warm-up, whose self-test runs under `with_single_thread`. Pool use under
+  one of these locks therefore fails at once, on every run and without a
+  race. Two checks hold the rule. `parallel_bar_keeps_a_thread_out_of_the_pool`
+  pins the bar on every machine: under it a join and a search on two or more
+  threads panic with `parallel::BARRED`, a single task and the pieces under
+  `with_single_thread` run, bars nest, the bar of one thread does not bar
+  another, and it is gone after the guard is dropped and after the panic.
+  `gpu_prover_threads_share_the_device` runs the race itself on a machine with
+  the GPU, in a child process (`sim --gpu-shared`): one thread commits 2^22
+  entries of GF(2^128) with the copy kept 32 times, one proves 2^20 entries 8
+  times, and five run joins whose pieces call the device (power rows, commits
+  of a second protocol over GF(2^256), drops of device rows) after random
+  pauses. Every commitment, proof and sum must be the CPU's, the device
+  commits are counted and the `Gpu` stays in use. The check crosses the gap
+  between the two steps: the other threads must have started at least 8
+  sessions while a commit was between its steps (`Gpu::crossings`; a run
+  counts some hundreds), and no commit may be left between its steps at the
+  end. The parent stops the child after 240 s and fails with a message that
+  says no progress; a run takes about 7 s. With the marks under the lock and
+  the assertion off, the child stopped after 1 to 8 of its 40 steps in eight
+  runs of eight. With a step two that never returns for its commits, the child
+  counts the 8 proofs of its 40 steps and the parent stops it at 240 s.
+  The copy costs device memory and a little commit time: rows times length,
+  one more row and one 256th of the rows, in elements (546 MiB for
+  `polylog-24`), from the commit until the first oracle is dropped. A proof of
+  more than one stage drops it when the first stage is opened, beside the rest
+  of the proof (the join of `Protocol::prove_evaluation` that drops the
+  oracle); a proof of one stage holds it to its end. On an RTX 4090 the copy
+  itself was timed inside the commit of `polylog-24`: 0.5 ms on the host for
+  the memory query, the allocation and the copy calls, and about 1 ms for the
+  copy of 512 MiB on the device. The marks are 22 to 28 ms of work for the CPU
+  threads. Between the two steps of the commit they cost no wall time that a
+  run shows: on 10 threads of an EPYC 7532 the commit of `polylog-24` takes
+  0.3 to 0.5 ms longer with the copy and the marks than without, and that of
+  2^24 entries of GF(2^128) about 1 ms, where the commits of five processes
+  range over up to 2.5 ms. Where the marks run decides that. As a piece of a
+  join beside the device commit, which is what the library did before the two
+  steps, they overlap the upload and share the memory of the host with it:
+  `polylog-24` then committed in 0.133 s instead of 0.120 s (0.113 s instead
+  of 0.102 s with `clmad`) and 2^24 entries of GF(2^128) in 0.097 s instead of
+  0.091 s (0.079 s instead of 0.073 s), with the two builds and the one before
+  the marks left the session run in turn, five processes of five proofs each.
+  Inside the session they cost nothing either, and the rule above forbids
+  that.
+  `main_terms_min` of `src/gpu/limits.rs` is the least rows times main length
+  that is kept: 2^20 for the discrete class, where the two passes and their
+  checks take about 0.6 ms instead of 1.2 ms over GF(2^128) and 1.2 ms instead
+  of 3.6 ms over GF(2^256). There the copy and the marks add 0.1 ms to the
+  commit of 2^20 entries of GF(2^128) and 0.5 ms to that of the 128 rows of
+  `sublinear-20`, and nothing that a run shows for `polylog-20`; in the rows
+  of 2^20 entries of the README a commit and its proof together take 2 to 5 ms
+  less with the copy than without. The limit dates from a build whose marks
+  cost wall time. In an earlier one, whose marks cost none, as now, the two
+  sides were even at 2^18 over GF(2^128); that point has not been measured
+  again and the limit stays where it is. There is none for the unified class.
+  It is pinned with the other limits, and `Gpu::lower_main_terms_min` is the
+  seam of the sim and only lowers it.
+  `src/bin/sim/gpu_mains.rs` holds the checks.
+  `gpu_main_host_checks_catch_a_wrong_value` runs the two host checks on
+  every machine: the values of the CPU pass, one wrong element of the folded
+  row fails the first check at the first, the last and other positions, one
+  wrong row dot fails the second, and the fold of a main that differs from
+  the marked one in one element fails the first; it also pins the mark point
+  as a function of the shape. `gpu_main_models_match_cpu` runs the host
+  models of the two device threads and the plans against the portable CPU
+  tier on every machine, for every tile length of each shape.
+  `gpu_main_passes_match_cpu` compares the device with the portable CPU tier
+  on fixed shapes, over both fields and every tier: one row, 300 rows of 16,
+  1000 rows of 2, 16 rows of 2^16, 3 rows of 2^18 over GF(2^128), plain and
+  zero-knowledge layouts, tiles from one element to the whole row, weights
+  and tables with zeros and ones; it counts the launches and the memory
+  requests, requires the codeword beside the copy and refuses rows that
+  cannot be kept. Streams of their own do both on every seed
+  (`gpu_main_model_*`, `gpu_main_passes_*`). `gpu_main_faults_are_refused`
+  injects a wrong partial dot and a wrong folded element (`Fault::LieDots`,
+  `Fault::LieFold`), `Fault::Fail` at each launch, `Fault::Refuse` and
+  `Fault::RefuseOnce` at each memory request of the copy and of the scratch
+  buffer, a wrong copy (`Fault::CorruptKept`, which changes the kept
+  rows and not the codeword, and `Fault::CorruptUpload`, which changes the
+  upload before the copy and the encode), and dots that the device declines
+  (`Fault::DeclineDots`: `DeviceRows::row_dots` returns an error without a
+  launch, a memory request or a retirement, and the fold still answers).
+  In `src/bin/sim/gpu_prover.rs`
+  every prover run with the limits at zero also predicts the two launches
+  and the two memory requests of the copy, for evaluation proofs and for
+  none of the R1CS proofs; `gpu_prover_keeps_above_the_limit` proves 2^20
+  entries over both fields above the real limit, without the seam;
+  `gpu_prover_lying_passes_are_caught` requires the proof bytes of the CPU,
+  a retired `Gpu` and exactly the dispatches up to the second pass from a
+  prover whose device lies in either pass or holds a wrong copy, and
+  `Error::Device` from one whose upload was wrong;
+  `gpu_prover_lone_lying_pass_is_caught` makes one pass lie while the
+  other comes from the CPU, so that a check that is skipped because one
+  value came from the CPU is seen: a wrong partial dot with the launch of
+  the fold failed (`Fault::LieDots` and `Fault::Fail`), and a wrong folded
+  element with the dots declined (`Fault::LieFold` and
+  `Fault::DeclineDots`; a prover never needs the scratch buffer of the
+  dots, because its tile has at least `DOT_PIECE_LEN` elements or the whole
+  row, so no refusal of memory sends its dots to the CPU, and every other
+  failure of the dots retires the `Gpu` before the fold). Both require the
+  proof bytes of the CPU, a retired `Gpu` and the dispatches up to the one
+  pass that ran;
+  `gpu_prover_refused_copy_falls_back` refuses the memory of the copy once
+  and requires the proof bytes of the CPU, a `Gpu` in use and a device
+  commit without the two launches. The sweeps of failed dispatches, refused
+  memory and a lost device reach the new launches and requests.
+  `src/bin/sim/gpu_steps.rs` holds the checks of the two steps.
+  `gpu_commit_two_steps_match_cpu` runs them apart on every tier and over both
+  fields. Step one must make every launch and every memory request of the
+  commit and step two none, and one commit is counted between its steps.
+  Meanwhile other users take seven sessions (the power rows, a second commit
+  with its block roots and gathered blocks, a memory query), which the `Gpu`
+  must count. The codeword, the block roots, the gathered blocks and the fold
+  and the dots of the copy must be the CPU's. Without a copy `marks_with` must
+  not call its closure. A refusal of memory that starts between the steps must
+  not fail step two, which asks for none, and must fail the block roots after
+  it. `gpu_commit_dropped_step_frees_the_device` drops a `QueuedRows` without
+  step two, with and without the copy: the free memory of the device must be
+  what it was before step one, the commit is no longer counted between its
+  steps and the next commit is the CPU's. It does the same with a `QueuedRows`
+  that holds the last handle of its `Gpu` and reads the memory through a
+  second `Gpu`. `gpu_commit_failures_between_steps_fall_back` fails a launch
+  of another user of the same `Gpu` between the steps (`Fault::Fail` at the
+  power rows): step two must return `Error::Device` without a launch, the
+  memory must come back, that `Gpu` must commit no more and a second `Gpu`
+  must commit like the CPU. A child process (`sim --gpu-lost-queued`) loses
+  the device after step one (`Fault::Lose`): step two must name the loss, and
+  that `Gpu` and a second one must refuse to commit.
+  `gpu_prover_marks_wait_for_the_copy` (`src/bin/sim/confined.rs`) reads the
+  library: `main_marks` is called in `src/witness.rs` alone and once, in the
+  closure of `marks_with`, after the call of step one and before `finish`. In
+  `src/bin/sim/gpu_prover.rs` every prover run requires that `Gpu::marks()`
+  moved by one for a proof that keeps the copy and by none otherwise, and that
+  no commit is left between its steps. A dispatch that fails before step one
+  of the first commit has made its launches, and a refused copy, must leave
+  the marks uncounted, and the sweep of the lost device has a position at the
+  wait of step two of the first commit.
 - **Paper outputs must match.** `paper/scaling-tables.tex` and
   `paper/frontiers.csv` must equal the output of `zo0k paper`, which the sim
   checks.
@@ -504,7 +882,7 @@ host lacks, the run under Rosetta 2, `nm`, the wasm steps.
 | Hashes | `hash`, `blake3`, `keccak` |
 | ISA tiers, cache profiles, per-ISA kernels | `arch` |
 | The `Cpu` a protocol runs on | `backend` |
-| The `Gpu` a protocol may offload to (Metal, OpenCL on NVIDIA), the device commit on NVIDIA (CUDA) | `gpu`, `gpu::cuda` |
+| The `Gpu` a protocol may offload to (Metal, OpenCL on NVIDIA), the device commit, the power rows and the two passes over the kept rows on NVIDIA (CUDA) | `gpu`, `gpu::cuda` |
 | Parallelism, JSON, entropy, huge pages | `parallel`, `json`, `entropy`, `pages` |
 | Memory growth under the threads of a wasm build | `growth` |
 | Protocol composition | `lib.rs` |

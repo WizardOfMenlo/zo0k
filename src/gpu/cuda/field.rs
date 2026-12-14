@@ -1,6 +1,6 @@
-use super::Tier;
 use super::plan::{POINT_TABLE_LEN, POINT_TABLES, RADIX_CLMAD_MAX, TWIDDLES};
 use super::ptx::{Body, Reg};
+use super::{Tier, mains, power};
 
 const HOLES: [u32; 4] = [0x1111_1111, 0x2222_2222, 0x4444_4444, 0x8888_8888];
 const FOLD: u64 = 0x87;
@@ -22,20 +22,20 @@ enum Limb {
     Split(Box<Half>),
 }
 
-struct Wide {
+pub(super) struct Wide {
     low: Limb,
     high: Limb,
     mid: Limb,
 }
 
-struct Arith {
+pub(super) struct Arith {
     tier: Tier,
     zero: Reg,
     fold: Reg,
 }
 
 impl Arith {
-    fn new(b: &mut Body, tier: Tier) -> Self {
+    pub(super) fn new(b: &mut Body, tier: Tier) -> Self {
         let (zero, fold) = match tier {
             Tier::Clmad => (b.imm64(0), b.imm64(FOLD)),
             Tier::Soft => (Reg::new(), Reg::new()),
@@ -81,7 +81,7 @@ impl Arith {
         }
     }
 
-    fn wide(&self, b: &mut Body, low: &str, high: &str) -> Wide {
+    pub(super) fn wide(&self, b: &mut Body, low: &str, high: &str) -> Wide {
         let mid = b.xor(low, high);
         Wide { low: self.limb(b, low), high: self.limb(b, high), mid: self.limb(b, &mid) }
     }
@@ -115,14 +115,14 @@ impl Arith {
         (low, high)
     }
 
-    fn fold_word(b: &mut Body, x: &str) -> Reg {
+    pub(super) fn fold_word(b: &mut Body, x: &str) -> Reg {
         let (one, two, seven) = (b.shl(x, 1), b.shl(x, 2), b.shl(x, 7));
         let sum = b.xor(x, &one);
         let sum = b.xor(&sum, &two);
         b.xor(&sum, &seven)
     }
 
-    fn carry_word(b: &mut Body, x: &str) -> Reg {
+    pub(super) fn carry_word(b: &mut Body, x: &str) -> Reg {
         let (one, two, seven) = (b.shr(x, 63), b.shr(x, 62), b.shr(x, 57));
         let sum = b.xor(&one, &two);
         b.xor(&sum, &seven)
@@ -139,7 +139,7 @@ impl Arith {
         (low, high)
     }
 
-    fn reduce(&self, b: &mut Body, r: [Reg; 4]) -> (Reg, Reg) {
+    pub(super) fn reduce(&self, b: &mut Body, r: [Reg; 4]) -> (Reg, Reg) {
         let wide_before = b.registers().0;
         assert!(r.iter().all(|word| word.starts_with("%q")));
         if self.tier == Tier::Clmad {
@@ -159,7 +159,7 @@ impl Arith {
         reduced
     }
 
-    fn mul(&self, b: &mut Body, v: &Wide, w: &Wide) -> (Reg, Reg) {
+    pub(super) fn product(&self, b: &mut Body, v: &Wide, w: &Wide) -> [Reg; 4] {
         assert!(matches!(v.low, Limb::Whole(_)) == (self.tier == Tier::Clmad));
         assert!(matches!(w.low, Limb::Whole(_)) == (self.tier == Tier::Clmad));
         let (low0, low1) = self.clmul64(b, &v.low, &w.low);
@@ -171,10 +171,16 @@ impl Arith {
         let cross1 = b.xor(&cross1, &high1);
         let r1 = b.xor(&low1, &cross0);
         let r2 = b.xor(&high0, &cross1);
-        self.reduce(b, [low0, r1, r2, high1])
+        [low0, r1, r2, high1]
     }
 
-    fn mul_base(&self, b: &mut Body, element: &[Reg], w: &Wide) -> Vec<Reg> {
+    pub(super) fn mul(&self, b: &mut Body, v: &Wide, w: &Wide) -> (Reg, Reg) {
+        let product = self.product(b, v, w);
+        assert!(product.iter().all(|word| word.starts_with("%q")));
+        self.reduce(b, product)
+    }
+
+    pub(super) fn mul_base(&self, b: &mut Body, element: &[Reg], w: &Wide) -> Vec<Reg> {
         assert!(element.len() == 2 || element.len() == 4);
         let mut product = Vec::with_capacity(element.len());
         for limbs in element.as_chunks::<2>().0 {
@@ -330,6 +336,12 @@ pub(super) fn module(tier: Tier, words: usize, small: &[u128; TWIDDLES]) -> Stri
     for radix in 1..=tier.radix_max() {
         text.push_str(&fft_pass(tier, words, radix, small));
     }
+    text.push_str(&power::kernel(tier, words, false));
+    if words == 4 {
+        text.push_str(&power::kernel(tier, words, true));
+    }
+    text.push_str(&mains::dots(tier, words));
+    text.push_str(&mains::fold(tier, words));
     assert!(text.starts_with(".version") && text.ends_with("}\n\n"));
     text
 }

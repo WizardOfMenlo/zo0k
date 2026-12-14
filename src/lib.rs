@@ -44,6 +44,9 @@ pub use witness::Witness;
 
 use claim::{EqFactor, LinearForm, ProverClaim, VerifierClaim};
 use code_switch::CodeSwitch;
+use gpu::DeviceRows;
+use gpu::cuda::plan::{self, Mains};
+use oracle::Oracle;
 use std::marker::PhantomData;
 use transcript::{ProverTranscript, VerifierTranscript};
 use witness::{Committed, Message};
@@ -92,6 +95,64 @@ impl Finished {
         }
         assert!(devices.iter().all(Gpu::is_retired));
         Err(Error::Device(format!("the gpu committed to a codeword that the verifier rejects: {error}")))
+    }
+}
+
+struct FirstStage<F, H: Hasher> {
+    transcript: ProverTranscript<H>,
+    value: F,
+    folded_claim: claim::EqFoldedClaim<F>,
+    row: witness::Row<F>,
+    challenges: Vec<F>,
+}
+
+struct Aid<'a, F> {
+    held: &'a DeviceRows,
+    marks: &'a [F],
+    mains: Mains,
+}
+
+impl<F: Field> Aid<'_, F> {
+    fn row_dots(&self, eq: &EqFactor<F>) -> Option<Vec<F>> {
+        assert!(self.marks.len() == self.mains.rows && eq.len() == self.mains.len);
+        let partials = self.held.row_dots(&eq.lo).ok()?;
+        if !partials.len().is_multiple_of(self.mains.rows * eq.hi.len()) {
+            return None;
+        }
+        let dots = plan::finish_dots(&self.mains, &partials, &eq.hi);
+        assert_eq!(dots.len(), self.mains.rows);
+        Some(dots)
+    }
+
+    fn fold_rows(&self, weights: &[F]) -> Option<Vec<F>> {
+        assert!(weights.len() == self.mains.rows && self.mains.len >= 1);
+        self.held.fold_rows(weights).ok().filter(|folded| folded.len() == self.mains.len)
+    }
+
+    fn agrees(
+        &self,
+        cpu: &Cpu,
+        eq_suffix: &EqFactor<F>,
+        folded_main: &[F],
+        weights: &[F],
+        (device_dots, device_folded): (Option<&[F]>, bool),
+    ) -> bool {
+        assert!(folded_main.len() == self.mains.len && weights.len() == self.mains.rows);
+        assert!(device_dots.is_none_or(|dots| dots.len() == weights.len()));
+        if device_dots.is_none() && !device_folded {
+            return true;
+        }
+        let (marked, tied) = parallel::join(
+            || {
+                let point = claim::main_mark_point::<F>(self.mains.rows, self.mains.len);
+                !device_folded || claim::folded_main_agrees(cpu, &point, folded_main, weights, self.marks)
+            },
+            || {
+                device_dots
+                    .is_none_or(|dots| claim::eq_dot_agrees(cpu, eq_suffix, folded_main, weights, dots))
+            },
+        );
+        marked && tied
     }
 }
 
@@ -182,6 +243,14 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
     }
 
     pub fn commit(&self, table: Vec<F>, rng: &mut Rng) -> Result<(Commitment, Witness<F>)> {
+        self.commit_with(table, rng, true)
+    }
+
+    pub(crate) fn commit_unmarked(&self, table: Vec<F>, rng: &mut Rng) -> Result<(Commitment, Witness<F>)> {
+        self.commit_with(table, rng, false)
+    }
+
+    fn commit_with(&self, table: Vec<F>, rng: &mut Rng, marked: bool) -> Result<(Commitment, Witness<F>)> {
         self.check_address_space()?;
         if table.len() != 1 << self.parameters.num_variables {
             return Err(Error::InvalidInput("the table must have 2^num_variables entries"));
@@ -190,8 +259,13 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         let is_last = self.layout.stages.len() == 1;
         assert!(first.rows() >= 1 && table.len() == first.rows() * first.main_len);
         let message = Message::new(first, table, Vec::new(), rng);
-        let witness = Witness::commit::<H>(&self.cpu, self.gpu.as_ref(), first, message, is_last, rng);
-        assert!(witness.fits(first, is_last));
+        let (cpu, gpu) = (&self.cpu, self.gpu.as_ref());
+        let witness = if marked {
+            Witness::commit_marked::<H>(cpu, gpu, first, message, is_last, rng)
+        } else {
+            Witness::commit::<H>(cpu, gpu, first, message, is_last, rng)
+        };
+        assert!(witness.fits(first, is_last) && (marked || witness.marks.is_none()));
         Ok((Commitment(witness.oracle.root()), witness))
     }
 
@@ -282,28 +356,41 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         })
     }
 
-    fn prove_evaluation(
+    fn aid<'a>(&self, oracle: &'a Oracle<F>, marks: Option<&'a [F]>) -> Option<Aid<'a, F>> {
+        assert!(!self.layout.stages.is_empty());
+        let first = &self.layout.stages[0];
+        let (held, marks) = oracle.kept().zip(marks)?;
+        let mains = Mains::new(first.rows(), first.main_len)?;
+        let terms_min = held.gpu().main_terms_min::<F>(self.cpu.isa(), parallel::threads())?;
+        let fits = held.kept_main() == Some((mains.rows, mains.len)) && marks.len() == mains.rows;
+        assert!(mains.rows >= 1 && mains.len.is_power_of_two());
+        (fits && mains.rows.saturating_mul(mains.len) >= terms_min).then_some(Aid { held, marks, mains })
+    }
+
+    fn first_stage(
         &self,
         commitment: &Commitment,
-        witness: Witness<F>,
         point: &[F],
-        rng: &mut Rng,
-    ) -> Result<(F, Finished)> {
+        message: &Message<F>,
+        aid: Option<&Aid<'_, F>>,
+    ) -> Option<FirstStage<F, H>> {
         let first = &self.layout.stages[0];
         assert!(point.len() == self.parameters.num_variables && first.folding <= point.len());
         let (prefix, suffix) = point.split_at(first.folding);
         let cpu = &self.cpu;
         let eq_prefix = cpu.eq_table(prefix);
         let eq_suffix = EqFactor::new(cpu, suffix);
-        let row_dots =
-            sumcheck::row_inner_products_factored(cpu, &witness.message.main, &eq_suffix, first.rows());
+        let device_dots = aid.and_then(|aid| aid.row_dots(&eq_suffix));
+        let row_dots = match &device_dots {
+            Some(dots) => dots.clone(),
+            None => sumcheck::row_inner_products_factored(cpu, &message.main, &eq_suffix, first.rows()),
+        };
         assert_eq!(row_dots.len(), eq_prefix.len());
         let value = cpu.inner_product(&eq_prefix, &row_dots);
         let mut transcript =
             ProverTranscript::new(&self.statement(commitment, point, value)).with_gpu(self.gpu.clone());
-        let Witness { message, oracle, base_case_mask } = witness;
-        let device = oracle.device().cloned();
-        let (folded_claim, row, challenges, message) = sumcheck::prove_evaluation(
+        let mut device_folded = false;
+        let (folded_claim, row, challenges) = sumcheck::prove_evaluation(
             cpu,
             &mut transcript,
             eq_prefix,
@@ -313,7 +400,42 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
             message,
             first.folding,
             self.parameters.stages[0].sumcheck_pow_bits,
+            |weights| {
+                let folded = aid.and_then(|aid| aid.fold_rows(weights));
+                device_folded = folded.is_some();
+                folded
+            },
         );
+        if let Some(aid) = aid {
+            let weights = cpu.eq_table(&challenges);
+            let from_device = (device_dots.as_deref(), device_folded);
+            if !aid.agrees(cpu, &folded_claim.eq, &row.main, &weights, from_device) {
+                aid.held.distrust();
+                return None;
+            }
+        }
+        assert!(aid.is_some() || (device_dots.is_none() && !device_folded));
+        Some(FirstStage { transcript, value, folded_claim, row, challenges })
+    }
+
+    fn prove_evaluation(
+        &self,
+        commitment: &Commitment,
+        witness: Witness<F>,
+        point: &[F],
+        rng: &mut Rng,
+    ) -> Result<(F, Finished)> {
+        let first = &self.layout.stages[0];
+        let Witness { message, oracle, base_case_mask, marks } = witness;
+        assert!(point.len() == self.parameters.num_variables);
+        assert!(marks.as_ref().is_none_or(|marks| marks.len() == first.rows() && oracle.is_on_device()));
+        let device = oracle.device().cloned();
+        let aid = self.aid(&oracle, marks.as_deref());
+        let aided = aid.as_ref().and_then(|aid| self.first_stage(commitment, point, &message, Some(aid)));
+        let on_cpu = || self.first_stage(commitment, point, &message, None);
+        let stage = aided.or_else(on_cpu).expect("the first stage on the cpu checks no device");
+        let FirstStage { mut transcript, value, folded_claim, row, challenges } = stage;
+        assert!(row.main.len() == first.main_len && challenges.len() == first.folding);
         let (spent_main, kept) = message.spent_or_kept(oracle.is_on_device());
         let committed = Committed {
             oracle: &oracle,
@@ -333,8 +455,13 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         let (_, finished) = parallel::join(
             || drop((oracle, kept)),
             || {
-                let (claim, round0) =
-                    switch.finish_from_eq(&folded_claim, &opened, &challenges, &next_witness.message.main);
+                let (claim, round0) = switch.finish_from_eq(
+                    self.gpu.as_ref(),
+                    &folded_claim,
+                    &opened,
+                    &challenges,
+                    &next_witness.message.main,
+                );
                 self.prove_remaining(transcript, claim, round0, next_witness, 1, rng)
             },
         );
@@ -426,7 +553,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
         assert!(stage_index < stages.len());
         assert_eq!(stages.len(), parameters.stages.len());
         let stage = &stages[stage_index];
-        let Witness { message, oracle, base_case_mask } = witness;
+        let Witness { message, oracle, base_case_mask, marks: _ } = witness;
         let device = oracle.device().cloned();
         let cpu = &self.cpu;
         let kept = oracle.is_on_device().then(|| message.copy_before_fold());
@@ -457,6 +584,7 @@ impl<F: RsField, H: Hasher> Protocol<F, H> {
             || drop((oracle, kept)),
             || {
                 let (next_claim, next_round0) = switch.finish_from_dense(
+                    self.gpu.as_ref(),
                     folded_claim,
                     main_scale,
                     &opened,

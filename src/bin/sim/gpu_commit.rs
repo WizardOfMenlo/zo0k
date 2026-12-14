@@ -17,8 +17,8 @@ use zo0k::{Blake3, Cpu, Error, Field, Gf2_128, Gf2_256, Gpu, Keccak256, RsField}
 const PTXAS_VARIABLE: &str = "ZO0K_PTXAS";
 const SKIPS: [usize; 3] = [0, 3, 5];
 const PARTS: usize = 3;
-const FAIL_CAUSE: &str = "an injected fault fails the gpu dispatch";
-const LOST_CAUSE: &str = "the device is lost";
+pub const FAIL_CAUSE: &str = "an injected fault fails the gpu dispatch";
+pub const LOST_CAUSE: &str = "the device is lost";
 const POISON_NAME: &str = "zo0k_undeclared";
 const ENCODE_SHAPES: [(usize, usize, usize); 16] = [
     (1, 2, 2),
@@ -49,7 +49,7 @@ const MERKLE_SHAPES: [(usize, usize, usize); 9] = [
     (257, 20, 146),
     (MERKLE_ROWS_MAX, 300, 771),
 ];
-const FAULT_SHAPE: (usize, usize, usize) = (3, 228, 434);
+pub const FAULT_SHAPE: (usize, usize, usize) = (3, 228, 434);
 const FAR_SHAPE: (usize, usize, usize) = (17, 3 << 20, 1 << 23);
 const FAR_SKIP_LEVELS: usize = 5;
 const FAR_HOST_BYTES: u64 = 4 << 30;
@@ -69,7 +69,7 @@ pub fn commit_bytes_min<F: Field>(gpu: &Gpu) -> Option<usize> {
     gpu.commit_bytes_min::<Blake3, F>(Cpu::detect().isa(), parallel::threads())
 }
 
-fn offered() -> bool {
+pub fn offered() -> bool {
     device().is_some_and(|gpu| commit_bytes_min::<Gf2_256>(gpu).is_some())
 }
 
@@ -118,7 +118,7 @@ pub fn proven(label: &'static str, gpu: Gpu, wanted: Option<Tier>) -> Result<Var
     Ok(Variant { label, gpu, tier })
 }
 
-fn fresh(label: &str) -> Result<Gpu, String> {
+pub fn fresh(label: &str) -> Result<Gpu, String> {
     Gpu::detect().ok_or_else(|| format!("{label}: the gpu is not detected again"))
 }
 
@@ -217,7 +217,7 @@ fn cpu_roots<F: Field>(cpu: &Cpu, code: &[Vec<F>], skip_levels: usize) -> Vec<Di
     level
 }
 
-fn encoded<F: RsField>(
+pub fn encoded<F: RsField>(
     variant: &Variant,
     cpu: &Cpu,
     prng: &mut Prng,
@@ -246,7 +246,7 @@ fn encoded<F: RsField>(
     Ok((held, expected))
 }
 
-fn roots_agree<F: Field>(
+pub fn roots_agree<F: Field>(
     variant: &Variant,
     cpu: &Cpu,
     held: &DeviceRows,
@@ -274,7 +274,7 @@ fn roots_agree<F: Field>(
     ensure(whole.root() == pruned.root(), || format!("{tag}: the block roots lead to another merkle root"))
 }
 
-fn blocks_agree<F: Field>(
+pub fn blocks_agree<F: Field>(
     variant: &Variant,
     held: &DeviceRows,
     expected: &[Vec<F>],
@@ -396,7 +396,7 @@ pub fn merkle_matches_cpu() -> Result<(), String> {
     Ok(())
 }
 
-fn commit_refused(gpu: &Gpu, tag: &str) -> Result<(), String> {
+pub fn commit_refused(gpu: &Gpu, tag: &str) -> Result<(), String> {
     let row = [Gf2_256::ONE; 8];
     let minimums = [commit_bytes_min::<Gf2_128>(gpu), commit_bytes_min::<Gf2_256>(gpu)];
     let before = gpu.dispatches();

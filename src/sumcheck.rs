@@ -1,7 +1,7 @@
 use crate::arch::{Isa, kernels};
 use crate::backend::Cpu;
 use crate::claim::{
-    Claim, EqFactor, EqFoldedClaim, FoldedClaim, ProverClaim, ProverFoldedClaim, VerifierClaim,
+    self, Claim, EqFactor, EqFoldedClaim, FoldedClaim, ProverClaim, ProverFoldedClaim, VerifierClaim,
     VerifierFoldedClaim,
 };
 use crate::error::{Error, Result};
@@ -20,6 +20,14 @@ const PIECE_MIN: usize = 1 << 11;
 fn evaluate_round<F: Field>(target: F, constant: F, quadratic: F, challenge: F) -> F {
     let linear = target - F::from_integer(2) * constant - quadratic;
     constant + (linear + quadratic * challenge) * challenge
+}
+
+pub fn main_marks<F: Field>(cpu: &Cpu, main: &[F], rows: usize) -> Vec<F> {
+    assert!(rows >= 1 && main.len().is_multiple_of(rows));
+    let rho = EqFactor::new(cpu, &claim::main_mark_point::<F>(rows, main.len() / rows));
+    let marks = row_inner_products_factored(cpu, main, &rho, rows);
+    assert_eq!(marks.len(), rows);
+    marks
 }
 
 pub(crate) fn row_inner_products_factored<F: Field>(
@@ -270,11 +278,12 @@ pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
     eq_suffix: EqFactor<F>,
     mut row_dots: Vec<F>,
     target_value: F,
-    message: Message<F>,
+    message: &Message<F>,
     folding: usize,
     pow_bits: u32,
-) -> (EqFoldedClaim<F>, Row<F>, Vec<F>, Message<F>) {
-    let Message { main, aux, mask, seeds } = &message;
+    fold: impl FnOnce(&[F]) -> Option<Vec<F>>,
+) -> (EqFoldedClaim<F>, Row<F>, Vec<F>) {
+    let Message { main, aux, mask, seeds } = message;
     assert!(folding >= 1 && aux.is_empty());
     assert_eq!(eq_prefix.len(), 1usize << folding);
     assert_eq!(row_dots.len(), eq_prefix.len());
@@ -302,7 +311,8 @@ pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
 
     assert_eq!(eq_prefix.len(), 1);
     let weights = cpu.eq_table(&challenges);
-    let folded_main = fold_rows_parallel(cpu, main, &weights);
+    let folded_main = fold(&weights).unwrap_or_else(|| fold_rows_parallel(cpu, main, &weights));
+    assert_eq!(folded_main.len() * weights.len(), main.len());
     let folded_claim = EqFoldedClaim {
         eq: eq_suffix,
         scale: eq_prefix[0] * batching,
@@ -315,7 +325,7 @@ pub(crate) fn prove_evaluation<F: Field, H: Hasher>(
         mask: mask.as_ref().map(|mask| mask.fold(&challenges)),
         seed: cpu.fold_rows(seeds, &weights),
     };
-    (folded_claim, folded_row, challenges, message)
+    (folded_claim, folded_row, challenges)
 }
 
 #[allow(clippy::too_many_arguments)]

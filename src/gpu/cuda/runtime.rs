@@ -4,6 +4,7 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::gpu::Meter;
+use crate::parallel::{self, Bar};
 use std::cell::Cell;
 use std::ffi::{CString, c_int, c_uint, c_void};
 use std::mem;
@@ -198,6 +199,7 @@ impl Runtime {
             Some(opened) => opened.as_ref().map_err(String::clone)?,
             None => {
                 let _opening = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
+                let _bar = parallel::bar();
                 settled(&RUNTIME, meter, || Self::open(name, meter))?
             }
         };
@@ -240,17 +242,26 @@ impl Runtime {
             return Err(Error::Device("the cuda device is lost".into()));
         }
         let guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let bar = parallel::bar();
         let status = unsafe { (self.api.context_push)(self.context) };
-        let session =
-            Session { runtime: self, meter, pending: Cell::new(false), entered: status == 0, _guard: guard };
+        let session = Session {
+            runtime: self,
+            meter,
+            pending: Cell::new(false),
+            entered: status == 0,
+            _guard: guard,
+            _bar: bar,
+        };
         session.done("cuCtxPushCurrent", status)?;
-        assert!(session.entered && !self.context.is_null());
+        meter.enters();
+        assert!(session.entered && parallel::is_barred());
         Ok(session)
     }
 
     fn detached(&'static self, work: impl FnOnce(&Api)) {
         let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(!self.context.is_null());
+        let _bar = parallel::bar();
+        assert!(!self.context.is_null() && parallel::is_barred());
         if unsafe { (self.api.context_push)(self.context) } != 0 {
             return;
         }
@@ -262,7 +273,9 @@ impl Runtime {
     pub(super) fn release(&'static self, pointer: u64) {
         assert!(pointer != 0);
         self.detached(|api| {
-            let _ = unsafe { (api.synchronize)() };
+            if unsafe { (api.synchronize)() } != 0 {
+                self.dead.store(true, Ordering::Relaxed);
+            }
             let _ = unsafe { (api.memory_free)(pointer) };
         });
     }
@@ -270,6 +283,9 @@ impl Runtime {
     pub(super) fn unload(&'static self, loaded: &Loaded) {
         assert!(!loaded.module.is_null());
         self.detached(|api| {
+            if unsafe { (api.synchronize)() } != 0 {
+                self.dead.store(true, Ordering::Relaxed);
+            }
             let _ = unsafe { (api.module_unload)(loaded.module) };
         });
     }
@@ -281,6 +297,7 @@ pub(super) struct Session<'a> {
     pending: Cell<bool>,
     entered: bool,
     _guard: MutexGuard<'static, ()>,
+    _bar: Bar,
 }
 
 impl Drop for Session<'_> {
@@ -353,6 +370,24 @@ impl<'a> Session<'a> {
         self.done("cuCtxSynchronize", status)
     }
 
+    pub(super) fn leave_queued(self) {
+        assert!(self.entered && parallel::is_barred());
+        self.pending.set(false);
+    }
+
+    pub(super) fn wait_queued(&self) -> Result<()> {
+        assert!(self.entered && !self.runtime.context.is_null());
+        let waited = unsafe { (self.runtime.api.synchronize)() };
+        self.pending.set(false);
+        let status = if self.meter.loses() { STATUS_INJECTED_LOSS } else { waited };
+        self.done("cuCtxSynchronize", status)
+    }
+
+    pub(super) fn adopt(&self, pointer: u64) -> Scratch<'_> {
+        assert!(pointer != 0 && self.entered);
+        Scratch { session: self, pointer }
+    }
+
     pub(super) fn memory(&self) -> Result<(usize, usize)> {
         assert!(self.entered && !self.runtime.context.is_null());
         let (mut free, mut total) = (0usize, 0usize);
@@ -408,6 +443,14 @@ impl<'a> Session<'a> {
         let status = unsafe { (self.runtime.api.copy_out)(out.as_mut_ptr().cast(), source, out.len()) };
         self.pending.set(false);
         self.done("cuMemcpyDtoH", status)
+    }
+
+    pub(super) fn copy(&self, target: u64, source: u64, bytes: usize) -> Result<()> {
+        assert!(target != 0 && source != 0 && bytes >= 1);
+        assert!(target.abs_diff(source) >= bytes as u64);
+        let status = unsafe { (self.runtime.api.copy_within)(target, source, bytes) };
+        self.pending.set(true);
+        self.done("cuMemcpyDtoD", status)
     }
 
     pub(super) fn launch(&self, function: Handle, threads: usize, rows: usize, args: &Args) -> Result<()> {

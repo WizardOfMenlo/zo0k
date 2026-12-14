@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::cell::{Cell, UnsafeCell};
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
@@ -17,6 +18,8 @@ const SPIN_PAUSE_ROUNDS: usize = 512;
 const SPIN_YIELD_ROUNDS: usize = 2;
 const SPIN_CHECK_STRIDE: usize = 64;
 const WORKER_STACK_BYTES: usize = 8 << 20;
+const BAR_DEPTH_MAX: usize = 64;
+pub const BARRED: &str = "a barred thread hands work to the thread pool";
 
 const _: () = assert!(THREADS_WASM_MAX <= THREADS_MAX);
 const _: () = assert!(THREADS_WASM_MAX * WORKER_STACK_BYTES <= 1 << 29);
@@ -32,6 +35,26 @@ static POOL: OnceLock<Box<Pool>> = OnceLock::new();
 
 thread_local! {
     static SINGLE_THREAD: Cell<bool> = const { Cell::new(false) };
+    static BARS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub struct Bar(PhantomData<*const ()>);
+
+impl Drop for Bar {
+    fn drop(&mut self) {
+        BARS.with(|bars| bars.set(bars.get().saturating_sub(1)));
+    }
+}
+
+pub fn bar() -> Bar {
+    let before = BARS.with(|bars| bars.replace(bars.get() + 1));
+    assert!(before < BAR_DEPTH_MAX, "a thread holds {before} bars");
+    assert!(is_barred());
+    Bar(PhantomData)
+}
+
+pub fn is_barred() -> bool {
+    BARS.with(Cell::get) > 0
 }
 
 struct SingleThreadGuard(bool);
@@ -626,6 +649,7 @@ fn run(tasks_len: usize, task: &(dyn Fn(usize) + Sync)) {
         }
         return;
     }
+    assert!(!is_barred(), "{BARRED}");
     let pool = pool();
     if let Some(slot_idx) = pool.acquire_slot() {
         pool.run_slot(slot_idx, tasks_len, task);

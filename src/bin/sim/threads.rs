@@ -105,6 +105,73 @@ pub fn single_thread_scope() -> Result<(), String> {
     ensure(panicked.is_err() && parallel::threads() == 4, || "serial scope leaks after a panic".into())
 }
 
+fn bar_spares_serial_work(caller: std::thread::ThreadId) -> Result<(), String> {
+    ensure(!parallel::is_barred(), || "a thread starts barred".into())?;
+    let outer = parallel::bar();
+    let inner = parallel::bar();
+    drop(inner);
+    ensure(parallel::is_barred(), || "the inner guard lifts the outer bar".into())?;
+    let single = parallel::map_range(1, 1, |index| index + 7);
+    ensure(single == [7], || "a barred thread does not run a single task".into())?;
+    parallel::with_single_thread(|| check_serial_primitives(caller))?;
+    drop(outer);
+    ensure(!parallel::is_barred(), || "a bar outlives its guard".into())
+}
+
+fn bar_panics() -> Result<(), String> {
+    let joined = guarded(|| {
+        let _bar = parallel::bar();
+        Ok(parallel::join(|| 1, || 2))
+    });
+    ensure(joined.as_ref().is_err_and(|e| e.contains(parallel::BARRED)), || {
+        format!("a barred thread joins on the pool: {joined:?}")
+    })?;
+    ensure(!parallel::is_barred(), || "a bar outlives the panic of its thread".into())?;
+    let searched = guarded(|| {
+        let _bar = parallel::bar();
+        Ok(parallel::find_first(0..64, 1, |index| index == 63))
+    });
+    ensure(searched.as_ref().is_err_and(|e| e.contains(parallel::BARRED)), || {
+        format!("a barred thread searches on the pool: {searched:?}")
+    })?;
+    let pieces = guarded(|| {
+        Ok(parallel::map_range(8, 1, |index| {
+            let _bar = parallel::bar();
+            parallel::join(|| index, || index).0
+        }))
+    });
+    ensure(pieces.as_ref().is_err_and(|e| e.contains(parallel::BARRED)), || {
+        format!("a barred piece joins on the pool: {pieces:?}")
+    })?;
+    let after = parallel::map_range(64, 1, |_| parallel::is_barred());
+    ensure(!parallel::is_barred() && after.iter().all(|&barred| !barred), || {
+        "a thread stays barred after a panic".into()
+    })
+}
+
+pub fn bar_keeps_a_thread_out_of_the_pool() -> Result<(), String> {
+    let _guard = ThreadsGuard::set(3);
+    bar_spares_serial_work(std::thread::current().id())?;
+    if parallel::threads_limit() == 1 {
+        skip("parallel_bar_pool");
+        return Ok(());
+    }
+    let held = parallel::bar();
+    let observer = std::thread::spawn(|| (parallel::is_barred(), parallel::join(|| 1, || 2)));
+    let observed = observer.join().map_err(|_| "the observer panicked")?;
+    ensure(observed == (false, (1, 2)), || "the bar of one thread bars another".into())?;
+    drop(held);
+    let pooled = parallel::map_range(64, 1, |index| (index, parallel::is_barred()));
+    ensure(pooled.iter().enumerate().all(|(at, &(index, barred))| at == index && !barred), || {
+        "the pool stays barred after the guard is dropped".into()
+    })?;
+    if cfg!(panic = "abort") {
+        skip("parallel_bar_panics");
+        return Ok(());
+    }
+    bar_panics()
+}
+
 pub fn threads_limit_is_reachable() -> Result<(), String> {
     let limit = parallel::threads_limit();
     ensure(limit == 1 || (parallel::THREADS_WASM_MAX..=parallel::THREADS_MAX).contains(&limit), || {

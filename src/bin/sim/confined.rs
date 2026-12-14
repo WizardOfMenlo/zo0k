@@ -25,6 +25,30 @@ const TIER_COUNTS: [(&str, [usize; 4]); 6] = [
     ("r1cs.rs", [1, 0, 0, 0]),
 ];
 const WRAPPER_MODULE: &str = "polynomial.rs";
+const MARKS_CALL: &str = "main_marks(";
+const MARKS_HOME: &str = "witness.rs";
+const MARKS_ORDER: [&str; 3] = [
+    "self.encode_with(stage, extra_row, OnDevice { gpu, kept_rows })",
+    "queued.marks_with(|| sumcheck::main_marks(",
+    "queued.finish()",
+];
+const WAIT_ORDERS: [(&str, &str, [&str; 2]); 6] = [
+    ("gpu/cuda/runtime.rs", "fn release(", ["(api.synchronize)()", "(api.memory_free)(pointer)"]),
+    ("gpu/cuda/runtime.rs", "fn unload(", ["(api.synchronize)()", "(api.module_unload)(loaded.module)"]),
+    (
+        "gpu/cuda/runtime.rs",
+        "fn wait_queued(",
+        ["(self.runtime.api.synchronize)()", "self.done(\"cuCtxSynchronize\", status)"],
+    ),
+    (
+        "gpu/cuda/commit.rs",
+        "fn finish(self, meter: &Meter)",
+        ["session.wait_queued()?;", "if meter.corrupts() {"],
+    ),
+    ("gpu/cuda/commit.rs", "fn finish(self, meter: &Meter)", ["session.wait_queued()?;", "drop(quotient);"]),
+    ("gpu/mod.rs", "pub struct QueuedRows {", ["queued: cuda::Queued,", "gap: Gap,"]),
+];
+const BODY_ENDS: [&str; 2] = ["\n    }\n", "\n}\n"];
 const ARCH_TOKENS: [&str; 7] =
     ["target_feature", "feature_detected", "core::arch", "std::arch", "x86_64::", "aarch64::", "wasm32::"];
 const ARCH_COUNTS: [(&str, [usize; 7]); 1] = [("growth.rs", [0, 0, 1, 0, 0, 0, 1])];
@@ -167,6 +191,65 @@ fn module_names() -> Result<Vec<String>, String> {
         format!("the library modules moved: {} found, {missing:?} missing", names.len())
     })?;
     Ok(names)
+}
+
+fn body_of<'a>(source: &'a str, head: &str) -> Option<&'a str> {
+    assert!(!head.is_empty());
+    let start = source.find(head)?;
+    if source[start + head.len()..].contains(head) {
+        return None;
+    }
+    let rest = &source[start..];
+    let end = BODY_ENDS.iter().filter_map(|token| rest.find(token)).min()?;
+    assert!(end <= rest.len() && rest.starts_with(head));
+    Some(&rest[..end])
+}
+
+pub fn device_waits_before_it_frees() -> Result<(), String> {
+    let names = module_names()?;
+    for (name, head, [first, then]) in WAIT_ORDERS {
+        ensure(names.iter().any(|found| found == name), || format!("{name} is not a library module"))?;
+        let source =
+            fs::read_to_string(format!("{SOURCE_DIR}/{name}")).map_err(|e| format!("{name}: {e}"))?;
+        let body = body_of(&source, head).ok_or_else(|| format!("{name} does not hold `{head}` once"))?;
+        let places = [first, then].map(|token| (body.matches(token).count(), body.find(token)));
+        let ordered = places.iter().all(|&(count, _)| count == 1) && places[0].1 < places[1].1;
+        ensure(ordered, || {
+            format!(
+                "{name}: in `{head}` the token `{first}` does not stand once before `{then}`: they stand at {places:?}"
+            )
+        })?;
+    }
+    assert!(WAIT_ORDERS.iter().all(|(_, head, order)| !head.is_empty() && order[0] != order[1]));
+    assert!(BODY_ENDS.iter().all(|token| token.ends_with("}\n")));
+    Ok(())
+}
+
+pub fn marks_wait_for_the_copy() -> Result<(), String> {
+    let mut calls = 0;
+    for name in module_names()? {
+        let source =
+            fs::read_to_string(format!("{SOURCE_DIR}/{name}")).map_err(|e| format!("{name}: {e}"))?;
+        let found = source.matches(MARKS_CALL).count();
+        ensure(found == 0 || name == MARKS_HOME, || {
+            format!(
+                "{name} computes the marks of the main rows: only a device commit that keeps the rows does"
+            )
+        })?;
+        calls += found;
+        if name != MARKS_HOME {
+            continue;
+        }
+        let places = MARKS_ORDER.map(|token| (source.matches(token).count(), source.find(token)));
+        let once = places.iter().all(|&(count, _)| count == 1);
+        ensure(once && places.is_sorted_by_key(|&(_, at)| at), || {
+            format!(
+                "{name} does not compute the marks once, between the two steps of the device commit: {MARKS_ORDER:?} stand at {places:?}"
+            )
+        })?;
+    }
+    assert!(MARKS_ORDER[1].ends_with(MARKS_CALL));
+    ensure(calls == 1, || format!("the library computes the marks of the main rows in {calls} places"))
 }
 
 fn token_counts<const N: usize>(source: &str, tokens: [&str; N]) -> [usize; N] {

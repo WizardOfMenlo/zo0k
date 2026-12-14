@@ -1,4 +1,5 @@
 use crate::arch::blake3::portable::{CHUNK_LEN, KEYED_HASH, PARENT, ROOT};
+use crate::field::Field;
 use crate::reed_solomon;
 
 pub const RADIX_SOFT_MAX: u32 = 2;
@@ -13,6 +14,15 @@ pub const POINT_TABLES: usize = 4;
 pub const POINT_TABLE_LEN: usize = 256;
 pub const PARENT_FLAGS: u32 = KEYED_HASH | PARENT;
 pub const PARENT_ROOT_FLAGS: u32 = KEYED_HASH | PARENT | ROOT;
+pub const POWER_WINDOW_LOG: u32 = 8;
+pub const POWER_WINDOW_LEN: usize = 1 << POWER_WINDOW_LOG;
+pub const POWER_BLOCK_LOG: u32 = 2;
+pub const POWER_BLOCK_LEN: usize = 1 << POWER_BLOCK_LOG;
+pub const POWER_ROWS_MAX: usize = 1 << 12;
+pub const POWER_LEN_MAX: usize = 1 << 28;
+pub const DOT_PIECE_LOG: u32 = 8;
+pub const DOT_PIECE_LEN: usize = 1 << DOT_PIECE_LOG;
+pub const MAIN_LEN_MAX: usize = 1 << 28;
 const CONVERSIONS_MAX: usize = 256;
 const FFT_PASSES_MAX: usize = 32;
 const TOP_ROUNDS_MAX: usize = 4;
@@ -243,4 +253,181 @@ pub fn chunk_merges(chunks: usize) -> Vec<(usize, usize, bool)> {
     }
     assert!(merges.len() == chunks - 1 && merges.iter().all(|&(left, right, _)| left < right));
     merges
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Powers {
+    pub len: usize,
+    pub windows: usize,
+}
+
+impl Powers {
+    pub fn new(rows: usize, len: usize) -> Option<Self> {
+        if rows == 0 || rows > POWER_ROWS_MAX || !len.is_power_of_two() || len > POWER_LEN_MAX {
+            return None;
+        }
+        let blocks_log = len.trailing_zeros().saturating_sub(POWER_BLOCK_LOG);
+        let windows = blocks_log.div_ceil(POWER_WINDOW_LOG).max(1) as usize;
+        assert!(windows >= 1 && windows as u32 * POWER_WINDOW_LOG >= blocks_log);
+        assert!(windows as u32 <= POWER_LEN_MAX.trailing_zeros().div_ceil(POWER_WINDOW_LOG));
+        Some(Self { len, windows })
+    }
+
+    pub fn blocks(&self) -> usize {
+        assert!(self.len.is_power_of_two() && self.len <= POWER_LEN_MAX);
+        let blocks = self.len.div_ceil(POWER_BLOCK_LEN);
+        assert!(blocks >= 1 && blocks * POWER_BLOCK_LEN >= self.len);
+        blocks
+    }
+
+    pub fn padded_len(&self) -> usize {
+        let padded = self.blocks() * POWER_BLOCK_LEN;
+        assert!(padded >= self.len && padded - self.len < POWER_BLOCK_LEN);
+        padded
+    }
+
+    pub fn stride(&self) -> usize {
+        assert!(self.windows >= 1);
+        1 + self.windows * POWER_WINDOW_LEN
+    }
+}
+
+pub fn power_table<F: Field>(plan: &Powers, rows: &[(F, F)]) -> Vec<F> {
+    let stride = plan.stride();
+    assert!(!rows.is_empty() && rows.len() <= POWER_ROWS_MAX);
+    let mut table = Vec::with_capacity(rows.len() * stride);
+    for &(scale, base) in rows {
+        table.push(base);
+        let mut step = base;
+        for _ in 0..POWER_BLOCK_LOG {
+            step = step.square();
+        }
+        for window in 0..plan.windows {
+            let mut entry = if window == 0 { scale } else { F::ONE };
+            for _ in 0..POWER_WINDOW_LEN {
+                table.push(entry);
+                entry *= step;
+            }
+            for _ in 0..POWER_WINDOW_LOG {
+                step = step.square();
+            }
+        }
+    }
+    assert_eq!(table.len(), rows.len() * stride);
+    table
+}
+
+pub fn power_block<F: Field>(plan: &Powers, entry: &[F], block: usize, sums: &mut [F]) {
+    assert!(entry.len() == plan.stride() && block < plan.blocks());
+    assert!(sums.len() == POWER_BLOCK_LEN);
+    let digits = POWER_WINDOW_LEN - 1;
+    let mut power = entry[1 + (block & digits)];
+    for window in 1..plan.windows {
+        let digit = (block >> (window * POWER_WINDOW_LOG as usize)) & digits;
+        power *= entry[1 + window * POWER_WINDOW_LEN + digit];
+    }
+    for sum in sums {
+        *sum += power;
+        power *= entry[0];
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mains {
+    pub rows: usize,
+    pub len: usize,
+}
+
+impl Mains {
+    pub fn new(rows: usize, len: usize) -> Option<Self> {
+        if rows == 0 || rows > ROWS_MAX || !len.is_power_of_two() || len > MAIN_LEN_MAX {
+            return None;
+        }
+        let mains = Self { rows, len };
+        let partials = rows.checked_mul(len / DOT_PIECE_LEN.min(len))?;
+        let elements = rows.checked_mul(len)?.checked_add(len)?.checked_add(partials)?;
+        elements.checked_mul(4 * size_of::<u64>())?;
+        assert!(partials >= rows && elements > partials);
+        assert!(mains.partials_kept() == partials && mains.elements() == elements);
+        Some(mains)
+    }
+
+    pub fn piece(&self, tile: usize) -> Option<usize> {
+        assert!(self.len.is_power_of_two() && self.rows >= 1);
+        if !tile.is_power_of_two() || tile > self.len {
+            return None;
+        }
+        let piece = tile.min(DOT_PIECE_LEN);
+        assert!(piece >= 1 && tile.is_multiple_of(piece) && self.len.is_multiple_of(piece));
+        Some(piece)
+    }
+
+    pub fn partials(&self, tile: usize) -> Option<usize> {
+        let pieces = self.len / self.piece(tile)?;
+        assert!(pieces >= 1 && pieces <= self.len);
+        Some(self.rows * pieces)
+    }
+
+    pub fn partials_kept(&self) -> usize {
+        let kept = self.rows * (self.len / DOT_PIECE_LEN.min(self.len));
+        assert!(kept >= self.rows && kept <= self.rows * self.len);
+        kept
+    }
+
+    pub fn folded_offset(&self) -> usize {
+        assert!(self.rows >= 1 && self.len >= 1);
+        self.rows * self.len
+    }
+
+    pub fn partials_offset(&self) -> usize {
+        let offset = self.folded_offset() + self.len;
+        assert!(offset > self.folded_offset());
+        offset
+    }
+
+    pub fn elements(&self) -> usize {
+        let elements = self.partials_offset() + self.partials_kept();
+        assert!(elements > self.partials_offset());
+        elements
+    }
+}
+
+pub fn dot_piece<F: Field>(lo: &[F], row: &[F], piece: usize, index: usize) -> F {
+    assert!(lo.len().is_power_of_two() && piece >= 1 && lo.len().is_multiple_of(piece));
+    assert!(row.len().is_multiple_of(lo.len()) && index < row.len() / piece);
+    let first = index * piece;
+    let start = first & (lo.len() - 1);
+    let mut sum = F::ZERO;
+    for (&weight, &value) in lo[start..start + piece].iter().zip(&row[first..first + piece]) {
+        sum += weight * value;
+    }
+    sum
+}
+
+pub fn finish_dots<F: Field>(mains: &Mains, partials: &[F], hi: &[F]) -> Vec<F> {
+    assert!(!hi.is_empty() && partials.len().is_multiple_of(mains.rows * hi.len()));
+    let per_tile = partials.len() / (mains.rows * hi.len());
+    assert!(per_tile >= 1 && partials.len() == mains.rows * hi.len() * per_tile);
+    let dots: Vec<F> = partials
+        .chunks_exact(hi.len() * per_tile)
+        .map(|row| {
+            let mut dot = F::ZERO;
+            for (pieces, &weight) in row.chunks_exact(per_tile).zip(hi) {
+                dot += weight * pieces.iter().fold(F::ZERO, |sum, &piece| sum + piece);
+            }
+            dot
+        })
+        .collect();
+    assert_eq!(dots.len(), mains.rows);
+    dots
+}
+
+pub fn fold_column<F: Field>(mains: &Mains, weights: &[F], main: &[F], column: usize) -> F {
+    assert!(weights.len() == mains.rows && main.len() == mains.rows * mains.len);
+    assert!(column < mains.len);
+    let mut sum = F::ZERO;
+    for (row, &weight) in weights.iter().enumerate() {
+        sum += weight * main[row * mains.len + column];
+    }
+    sum
 }

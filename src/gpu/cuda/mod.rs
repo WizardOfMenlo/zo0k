@@ -9,7 +9,9 @@ mod commit;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod driver;
 mod field;
+mod mains;
 pub mod plan;
+mod power;
 mod ptx;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod runtime;
@@ -19,9 +21,9 @@ mod tree;
 mod xor;
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-pub(crate) use absent::{Companion, Rows};
+pub(crate) use absent::{Companion, Queued, Rows};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) use commit::{Companion, Rows};
+pub(crate) use commit::{Companion, Queued, Rows};
 pub use plan::{Layout, Step};
 
 pub const FIELDS: usize = 2;
@@ -32,12 +34,28 @@ pub const SELF_TEST_FAILS: &str = "the gpu device commit fails its self-test";
 pub const SELF_TEST_SHAPES: [(usize, usize, usize, usize); 3] =
     [(3, 228, 434, 3), (2, 64, 200, 0), (140, 35, 71, 5)];
 pub const SELF_TEST_PARTS: usize = 2;
+pub const SELF_TEST_POWERS: (usize, usize, usize) = (2, 3, 1 << 14);
+pub const POWER_ENTRY: &str = "power";
+pub const POWER_BASE_ENTRY: &str = "power_base";
+pub const DOTS_ENTRY: &str = "dots";
+pub const FOLD_ENTRY: &str = "fold";
+pub const SELF_TEST_MAINS: (usize, usize, usize, [usize; 3]) = (5, 3, 1024, [512, 256, 16]);
+const BASE_BYTES: usize = 16;
 
 #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
 pub(crate) struct Input<'p> {
     pub(crate) parts: &'p [&'p [u8]],
     pub(crate) per_row: usize,
     pub(crate) len: usize,
+    pub(crate) keep: Option<(usize, usize)>,
+}
+
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
+pub(crate) struct PowerJob<'p> {
+    pub(crate) table: &'p [u8],
+    pub(crate) wide: usize,
+    pub(crate) narrow: usize,
+    pub(crate) plan: plan::Powers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,8 +189,10 @@ pub fn entries(module: Module) -> Vec<String> {
             names.extend(["leaf_chunks", "leaf_parent", "node"].map(str::to_string));
             names
         }
-        Module::Field { tier, .. } => std::iter::once("expand".to_string())
+        Module::Field { tier, words } => std::iter::once("expand".to_string())
             .chain((1..=tier.radix_max()).map(|radix| format!("fft_r{radix}")))
+            .chain(power_entries(words, 1, 1).into_iter().map(|(entry, _, _)| entry.to_string()))
+            .chain([DOTS_ENTRY, FOLD_ENTRY].map(str::to_string))
             .collect(),
     };
     assert!(!names.is_empty() && names.iter().all(|name| !name.is_empty()));
@@ -192,6 +212,32 @@ pub fn step_entry(step: Step, words: usize) -> (bool, String) {
     };
     assert!(!name.is_empty() && in_field_module == matches!(step, Step::Expand | Step::Fft { .. }));
     (in_field_module, name)
+}
+
+pub fn power_entries(words: usize, wide: usize, narrow: usize) -> Vec<(&'static str, usize, usize)> {
+    assert!(words == 2 || words == 4);
+    let groups = if words == 2 {
+        vec![(POWER_ENTRY, 0, wide + narrow)]
+    } else {
+        vec![(POWER_ENTRY, 0, wide), (POWER_BASE_ENTRY, wide, narrow)]
+    };
+    let launched: Vec<(&'static str, usize, usize)> =
+        groups.into_iter().filter(|&(_, _, count)| count > 0).collect();
+    assert!(launched.iter().map(|&(_, _, count)| count).sum::<usize>() == wide + narrow);
+    launched
+}
+
+pub fn power_groups<F: Field>(rows: &[(F, F)]) -> (Vec<(F, F)>, usize) {
+    assert!(field_words::<F>().is_some());
+    let is_narrow = |base: &F| {
+        let bytes = bytes_of(std::slice::from_ref(base));
+        bytes.len() > BASE_BYTES && bytes[BASE_BYTES..].iter().all(|&byte| byte == 0)
+    };
+    let mut sorted: Vec<(F, F)> = rows.iter().copied().filter(|(_, base)| !is_narrow(base)).collect();
+    let wide_len = sorted.len();
+    sorted.extend(rows.iter().copied().filter(|(_, base)| is_narrow(base)));
+    assert!(sorted.len() == rows.len() && wide_len <= rows.len());
+    (sorted, wide_len)
 }
 
 pub(crate) fn bytes_of<F: Field>(values: &[F]) -> &[u8] {

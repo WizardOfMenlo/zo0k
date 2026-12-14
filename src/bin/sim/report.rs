@@ -2,9 +2,9 @@ use crate::isa;
 use crate::prng::{Prng, mix};
 use std::collections::BTreeSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use zo0k::Cpu;
 use zo0k::arch::Isa;
 
@@ -27,6 +27,8 @@ pub struct Ctx {
 
 const CPU_STREAM: u64 = 0x0063_7075;
 const FORCED_SEEDS: u64 = 64;
+const WAIT_POLL_MILLIS: u64 = 20;
+const WAIT_SECONDS_MAX: u64 = 3600;
 
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
@@ -93,6 +95,33 @@ pub fn run_self(arguments: &[&str]) -> Result<Output, String> {
         .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
     assert!(output.status.code().is_some() || !output.status.success());
     Ok(output)
+}
+
+pub fn run_self_within(arguments: &[&str], seconds_max: u64) -> Result<(Output, bool), String> {
+    assert!(!arguments.is_empty() && (1..=WAIT_SECONDS_MAX).contains(&seconds_max));
+    let binary = std::env::current_exe().map_err(|e| format!("no current executable: {e}"))?;
+    let mut child = Command::new(&binary)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
+    let mut exited = false;
+    for _ in 0..seconds_max * 1000 / WAIT_POLL_MILLIS {
+        let status = child.try_wait().map_err(|e| format!("cannot wait for {}: {e}", binary.display()))?;
+        exited = status.is_some();
+        if exited {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(WAIT_POLL_MILLIS));
+    }
+    if !exited {
+        child.kill().map_err(|e| format!("cannot stop {}: {e}", binary.display()))?;
+    }
+    let output = child.wait_with_output().map_err(|e| format!("cannot read {}: {e}", binary.display()))?;
+    assert!(output.status.code().is_some() || !output.status.success());
+    Ok((output, exited))
 }
 
 pub fn forced_cpus() -> Result<(), String> {

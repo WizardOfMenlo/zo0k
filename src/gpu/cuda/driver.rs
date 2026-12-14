@@ -65,6 +65,7 @@ api! {
     memory_info, c"cuMemGetInfo_v2", fn(*mut usize, *mut usize) -> Status;
     copy_in, c"cuMemcpyHtoD_v2", fn(u64, *const c_void, usize) -> Status;
     copy_out, c"cuMemcpyDtoH_v2", fn(*mut c_void, u64, usize) -> Status;
+    copy_within, c"cuMemcpyDtoD_v2", fn(u64, u64, usize) -> Status;
     launch, c"cuLaunchKernel",
         fn(Handle, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, Handle, *mut *mut c_void, *mut *mut c_void) -> Status;
 }

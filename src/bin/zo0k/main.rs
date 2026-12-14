@@ -216,7 +216,10 @@ impl GpuStart {
             return;
         };
         assert!(device.commits() == 0);
-        if device.commit_bytes_min::<H, F>(cpu.isa(), zo0k::parallel::threads()).is_none() {
+        let threads = zo0k::parallel::threads();
+        if device.commit_bytes_min::<H, F>(cpu.isa(), threads).is_none()
+            && device.power_terms_min::<F>(cpu.isa(), threads).is_none()
+        {
             return;
         }
         let start = Instant::now();

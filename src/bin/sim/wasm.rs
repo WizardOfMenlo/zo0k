@@ -64,6 +64,7 @@ const WASIP1: Target = Target {
     threads_limit: 1,
     skips_required: &[
         "isa_kernels_stay_in_bounds",
+        "parallel_bar_pool",
         "protocol_concurrent_provers",
         "sim_isa_flag_children",
         "single_thread_scope",
@@ -72,7 +73,12 @@ const WASIP1: Target = Target {
 const WASIP1_THREADS: Target = Target {
     triple: "wasm32-wasip1-threads",
     threads_limit: THREADS_WASM_MAX,
-    skips_required: &["isa_kernels_stay_in_bounds", "sim_isa_flag_children", "single_thread_scope_panics"],
+    skips_required: &[
+        "isa_kernels_stay_in_bounds",
+        "parallel_bar_panics",
+        "sim_isa_flag_children",
+        "single_thread_scope_panics",
+    ],
 };
 const TARGETS: [Target; 2] = [WASIP1, WASIP1_THREADS];
 

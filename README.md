@@ -27,7 +27,7 @@ cargo run --release -- bench --paper polylog-20        # a row of the paper's ta
 cargo run --release -- bench --paper polylog-20 --no-zk # non-ZK baseline comparison
 cargo run --release -- bench --paper polylog-20 --seed 0x1 # the same proof on every run and machine (not zero-knowledge)
 cargo run --release -- bench --num-variables 20 --field gf2_128
-cargo run --release -- bench --paper polylog-20 --gpu   # proofs of work and commitments on the GPU
+cargo run --release -- bench --paper polylog-20 --gpu   # proofs of work, commitments and, on NVIDIA, prover sums on the GPU
 cargo run --release -- analyze --paper polylog-20      # layout, errors, sizes
 cargo run --release -- search --num-variables 20       # find a schedule
 cargo run --release --example evaluation               # a short program on the library
@@ -95,8 +95,10 @@ is first used, which takes about 0.1 s the first time and a few milliseconds
 once the system has cached the kernel.
 
 On Linux on x86-64 with an NVIDIA GPU the same `--gpu` and `Gpu::detect()`
-offload proofs of work of at least 16 bits, through OpenCL, and BLAKE3
-commitments to codewords of at least 4 MiB, through CUDA, as described below.
+offload proofs of work of at least 16 bits, through OpenCL, and, through
+CUDA, BLAKE3 commitments to codewords of at least 4 MiB, the power rows of
+a stage from 2^23 terms on and the two passes over the first message of an
+evaluation proof from 2^20 entries on, as described below.
 A Merkle tree over rows that the CPU encoded stays on the CPU there: a
 discrete GPU would have to copy the leaves over the bus, and the wide hash
 kernels of the CPU are done first.
@@ -130,6 +132,74 @@ encode. Commitments with Keccak-256 stay on the CPU. The library offers the
 same steps on their own: `Gpu::encode_rows`, `DeviceRows::block_roots` and
 `DeviceRows::read_blocks`.
 
+The device also takes one sum of the prover. When a stage ends, the prover
+adds a row of powers `scale * base^i` to its next claim for the
+out-of-domain point and for every query of the stage: 81 rows of 2^20
+elements for `polylog-24`, 82 ms of a proof of 191 ms on 10 threads of an
+EPYC 7452. When rows times length reach 2^23, the device computes the sum of
+those rows and the CPU downloads it once, while its threads do the rest of
+the step. That works for both fields and both hashes. The prover checks the
+sum before it uses it: it derives a point from the rows with BLAKE3,
+evaluates the downloaded vector at that point and compares with the closed
+form of the same sum, which costs 2.5 ms for 2^20 elements of GF(2^256). A
+wrong sum that does not depend on the point passes with probability below
+2^-99. A sum that fails the check sends the step to the CPU and the GPU is
+used no more; any error of the device sends the step to the CPU as well.
+The proof stays byte for byte that of the CPU prover. The point is a
+function of the rows, so the check stands against a device that computes
+wrongly, not against one that aims at the point. Below 2^23 terms the CPU
+is done before the device has answered. `Gpu::power_rows` offers the step
+on its own.
+
+The device also takes the two passes that an evaluation proof makes over its
+whole first message. Before the first round the prover needs the inner product
+of every row of the message with the equality table of the point, and after
+the last round of the first stage it folds the rows into one: for the 16 rows
+of 2^20 elements of `polylog-24`, about 27 ms and 30 ms on 10 threads of an
+EPYC 7542. When `Protocol::commit` commits on the device and the table has at
+least 2^20 entries, the device keeps a copy of the message rows beside the
+codeword, with room for the two results. It makes the copy itself, before the
+encode. The copy takes the bytes of the table once more, one row and a 256th
+of the table: 546 MiB of device memory for `polylog-24`, from the commit
+until the proof has opened its first stage. The prover then frees it with the
+first codeword, beside the rest of the proof. A proof of one stage holds both
+to its end, and a witness that is never proved until it is dropped. The copy
+itself adds 1 to 1.5 ms to the commit of `polylog-24` and up to 0.5 ms to one
+of 2^20 entries. For the first pass the prover uploads a table of 256 or 512
+weights, the device sums pieces of 256 elements and the host finishes the
+inner products: 3.9 ms. For the second it uploads the fold weights and
+downloads the folded row once: 7.9 ms, most of it for the new vector of the
+host and the download of 32 MiB.
+
+The host uses neither result unchecked, and it checks them against its own
+copy of the message. The commit on the device runs in two steps: the first
+uploads the message and hands the encode to the device, the second waits for
+the codeword. Between the two, while the device encodes, the CPU threads
+compute one number for each row: its inner product with the equality table of
+a point that the shape of the message fixes. The host would wait at that
+point, so the copy and the numbers together add about 1 ms or less to the
+commit, as the tables below show, and the numbers are computed only when the
+device kept the copy. After the last round the prover requires two equations
+over the folded row, one inner product each, 3 ms together for 2^20 elements
+of GF(2^256): the folded row against those numbers, and the inner products of
+the device against the folded row. A folded row with one wrong element always
+fails the first equation, which is also the one that sees a wrong copy on the
+device. A wrong folded row that does not depend on the point, and wrong inner
+products, pass with probability below 2^-122. A check that fails sends the
+first stage back to the CPU with a fresh transcript, and the GPU is used no
+more; an error of the device sends that pass to the CPU. The proof stays byte
+for byte that of the CPU prover, and the verifier is unchanged. If the device
+had committed to another message than the host's, the prover finds that when
+it opens the commitment and returns `Error::Device`, as described below. As
+with the power rows, the point and the challenges are functions of data that
+the device has, so the checks stand against a device that computes wrongly,
+not against one that aims at them. When the device has no memory for the copy,
+it commits without it and the CPU makes the passes. A commitment with
+Keccak-256, a later stage and the R1CS path keep nothing.
+`Gpu::encode_rows_keeping`, `DeviceRows::row_dots` and `DeviceRows::fold_rows`
+offer the steps on their own, and `Gpu::queue_rows` and `QueuedRows::finish`
+the two steps of the commit.
+
 A device that fails does not fail the proof. An error before the root is
 known gives the commitment of the CPU. After that the codeword exists on the
 device only, so the prover keeps the message of such a stage until the stage
@@ -159,25 +229,27 @@ the one of the CPU and the proof is not byte for byte that of the CPU. It
 verifies and holds no wrong column, but the hashes on its Merkle paths are
 hashes of what the device held at those positions. Only the self-test of the
 device and the simulator's run on a machine with the GPU stand against that.
-The verification costs its own time: on the machine of the GPU table below
-0.9 ms for `polylog-20` and `polylog-24`, inside the spread of their
+The verification costs its own time: on the machine of the first GPU table
+below 0.9 ms for `polylog-20` and `polylog-24`, inside the spread of their
 proving times, and 1.6 ms for `sublinear-20`, which proves in 12.6 ms
 instead of 11.1 ms. On the R1CS path the verifier also evaluates the
 matrices, and that run has not been timed. A proof with every stage on the
 CPU is not verified by the prover and costs what it did.
 
-A device without free memory is not a failed device. The stage is committed
-on the CPU, the GPU stays in use and the next stage asks again, also when the
+A device without free memory is not a failed device. The stage is committed on
+the CPU, the GPU stays in use and the next stage asks again, also when the
 memory runs out during the first commit of the process. When the CUDA side
-cannot start, the warning of `--gpu` names the cause: the driver library
-that does not load, `cuInit` that fails, or no device or two devices with the
-name of the OpenCL device. As with OpenCL, a driver that does not return hangs
+cannot start, the warning of `--gpu` names the cause: the driver library that
+does not load, `cuInit` that fails, or no device or two devices with the name
+of the OpenCL device. As with OpenCL, a driver that does not return hangs
 every prover of the process: the device commit waits without a deadline, and
-one lock serves the process. zo0k frees device memory without clearing it, so
-a message and its codeword stay in the memory of the GPU until it is used
-again. On a device that is nearly full, whether a stage commits on the device
-can depend on when the codeword of the stage before is freed; the bytes of
-the proof do not.
+one lock serves the process. Threads that prove on one GPU take turns at that
+lock, and a thread that holds it does no work on the thread pool. A commit
+takes it twice, to start the encode and to wait for it, and not in between.
+zo0k frees device memory without clearing it, so a message and its codeword
+stay in the memory of the GPU until it is used again. On a device that is
+nearly full, whether a stage commits on the device can depend on when the
+codeword of the stage before is freed; the bytes of the proof do not.
 
 The device multiplies in the field in one of two ways. One uses the
 carry-less multiply instruction of PTX (`clmad`), which the driver builds
@@ -436,9 +508,12 @@ the repository: the gains are not gated and not reproducible from the
 repository alone.
 
 With `--gpu` an NVIDIA GeForce RTX 4090 takes the proofs of work and, with
-BLAKE3, the commitments. Commit and proving times with BLAKE3 on 7 threads of
-an AMD EPYC 7402 (Zen 2, `x86_64-avx2-pclmul`) with that GPU, each the median
-of five proofs in one process, with identical commitments and proofs. The
+BLAKE3, the commitments. The GPU tables of this section are from machines
+with that GPU, driver 595.112 and different CPUs, and each table names its
+machine. Commit and proving times with BLAKE3 on 7 threads of an
+AMD EPYC 7402 (Zen 2, `x86_64-avx2-pclmul`) with an RTX 4090 and driver
+595.112, each the median of five proofs in one process, with identical
+commitments and proofs. The
 seeds are those above, and 0x4 for `bench --num-variables N --field gf2_128`.
 The middle column is the library before it committed on the device, when the
 GPU took the proofs of work only. Commit / prove:
@@ -451,8 +526,8 @@ GPU took the proofs of work only. Commit / prove:
 | `2^24` entries of `GF(2^128)` | 0.910 s / 0.322 s | 0.909 s / 0.133 s | 0.089 s / 0.118 s |
 | `2^20` entries of `GF(2^128)` | 0.049 s / 0.045 s | 0.049 s / 0.012 s | 0.0068 s / 0.017 s |
 
-The last column is with the multiply in integer instructions: the driver of
-that machine (595.112) does not build `clmad`. With the PTX compiler library
+The last column is with the multiply in integer instructions: driver
+595.112 does not build `clmad`. With the PTX compiler library
 of driver 620.73 in the place of the installed one the same GPU builds it,
 and `polylog-24` commits in 0.099 s and proves in 0.208 s, and `2^24`
 entries of `GF(2^128)` in 0.072 s and 0.118 s. The three small rows commit
@@ -464,18 +539,140 @@ start: the commit no longer keeps the cores busy, and they have clocked down
 when the proof starts. In a build that keeps every thread busy for 45 ms
 between the commit and the proof, the two rows prove in 0.030 s and 0.012 s.
 
+That table is from before the device summed the power rows of a stage. On
+10 threads of an AMD EPYC 7452 (Zen 2, `x86_64-avx2-pclmul`) with an RTX
+4090 and driver 595.112, `--gpu` before that step and now, each the median of three
+processes of five proofs, the two builds run in turn, with the seeds above.
+Commit / prove:
+
+| Row | `--gpu` before | `--gpu` now |
+|---|---|---|
+| `polylog-24` | 0.120 s / 0.197 s | 0.119 s / 0.152 s |
+| `polylog-20` | 0.0088 s / 0.046 s | 0.0092 s / 0.037 s |
+| `sublinear-20` | 0.013 s / 0.012 s | 0.013 s / 0.012 s |
+| `2^24` entries of `GF(2^128)` | 0.089 s / 0.107 s | 0.092 s / 0.071 s |
+| `2^20` entries of `GF(2^128)` | 0.0070 s / 0.019 s | 0.0069 s / 0.018 s |
+
+The commits are the same code in both columns. `sublinear-20` and `2^20`
+entries of `GF(2^128)` have no stage of 2^23 terms and send nothing more to
+the device: the largest step of the second is 73 rows of 2^16 elements, where
+the device and the CPU both take about 4 ms. In `polylog-24` the step of 81
+rows of 2^20 elements of GF(2^256) takes 28 to 36 ms instead of 75 to 82 ms.
+The kernel is done in under 6 ms, while the host makes the vector for the
+sum. The download of 32 MiB takes 3 to 7 ms, the table of the host and the
+device memory 5 to 9 ms, the check 2.5 ms, and the CPU then adds the sum and
+computes the round in about 4 ms. In `polylog-20` the step of 88 rows of
+2^17 takes 7 to 12 ms instead of 19 to 22 ms, and with 74 rows of 2^20
+elements of GF(2^128) 13 to 17 ms instead of 43 to 52 ms. For `polylog-24`,
+`polylog-20`, `2^24` entries of `GF(2^128)` and `polylog-20` with
+Keccak-256, the proof that `bench --out` saves is the same file without
+`--gpu`, with it, and with it and the `clmad` multiply. With the PTX
+compiler library of driver 620.73, which builds `clmad`, the three rows
+that changed read 0.099 s / 0.195 s before and 0.100 s / 0.148 s now for
+`polylog-24`, 0.0078 s / 0.046 s and 0.0085 s / 0.033 s for `polylog-20`,
+and 0.071 s / 0.106 s and 0.073 s / 0.072 s for `2^24` entries of
+`GF(2^128)`. A prover without a GPU runs the code it ran before:
+`polylog-24` proves in 0.140 s and `polylog-20` in 0.076 s on 16 threads of
+an M4 Max, as before the change (0.141 s and 0.075 s).
+
+Both tables are from before the device took the two passes over the first
+message. On 10 threads of an AMD EPYC 7532 (Zen 2, `x86_64-avx2-pclmul`)
+with an RTX 4090 and driver 595.112, on a machine that gives the process
+10.2 CPUs, `--gpu` in three states of the library: at commit `8e57041`,
+where the device commits, with the power rows on the device as well, and
+now. Each is the median of five processes of five proofs, the three builds
+run in turn, with the seeds above. Commit / prove:
+
+| Row | Device commit | With the power rows | Now |
+|---|---|---|---|
+| `polylog-24` | 0.119 s / 0.198 s | 0.120 s / 0.156 s | 0.120 s / 0.117 s |
+| `polylog-20` | 0.0083 s / 0.044 s | 0.0089 s / 0.034 s | 0.0083 s / 0.032 s |
+| `sublinear-20` | 0.0131 s / 0.0118 s | 0.0130 s / 0.0118 s | 0.0136 s / 0.0069 s |
+| `2^24` entries of `GF(2^128)` | 0.089 s / 0.108 s | 0.090 s / 0.073 s | 0.091 s / 0.055 s |
+| `2^20` entries of `GF(2^128)` | 0.0068 s / 0.018 s | 0.0068 s / 0.019 s | 0.0070 s / 0.016 s |
+
+On the same machine with the PTX compiler library of driver 620.73, which
+builds `clmad`:
+
+| Row | Device commit | With the power rows | Now |
+|---|---|---|---|
+| `polylog-24` | 0.100 s / 0.197 s | 0.100 s / 0.153 s | 0.101 s / 0.115 s |
+| `polylog-20` | 0.0077 s / 0.046 s | 0.0082 s / 0.032 s | 0.0078 s / 0.031 s |
+| `sublinear-20` | 0.0124 s / 0.0117 s | 0.0124 s / 0.0118 s | 0.0129 s / 0.0065 s |
+| `2^24` entries of `GF(2^128)` | 0.072 s / 0.106 s | 0.073 s / 0.072 s | 0.074 s / 0.056 s |
+| `2^20` entries of `GF(2^128)` | 0.0062 s / 0.017 s | 0.0062 s / 0.017 s | 0.0063 s / 0.015 s |
+
+Every row now keeps a copy of its first message on the device: each table
+has at least 2^20 entries. The passes were timed one by one on 10 threads of
+an AMD EPYC 7542 (Zen 2, `x86_64-avx2-pclmul`) with an RTX 4090 and driver
+595.112. In `polylog-24` the two passes took about 27 ms and 30 ms of the
+proof on the CPU. On the device the first takes 3.9 ms, the second 7.9 ms
+and the two checks 3 ms. In `sublinear-20`, with 128 rows of 2^13 elements,
+the passes and their checks take about 1 ms instead of 6.6 ms.
+
+The commit pays for the copy, and next to nothing for the numbers that tie the
+folded row to the message of the host. Timed inside the commit of `polylog-24`
+on the EPYC 7542, the memory query, the allocation and the 16 copy calls take
+0.5 ms on the host, and the device copies the 512 MiB in about 1 ms. The
+numbers are 22 to 28 ms of work for the CPU threads, and they are computed
+between the two steps of the device commit, while the device encodes and the
+host would otherwise wait. The last column is from a later run than the two
+others, again with the three builds in turn; the builds of the first two
+columns came within 0.7 ms of their commits there and within 3 ms of their
+proofs. In that run the commits of the last column are slower than those of
+the middle one by 0.3 and 0.5 ms for `polylog-24`, by 1.0 and 0.9 ms for
+`2^24` entries of `GF(2^128)`, by 0.5 ms for `sublinear-20` and by 0.1 ms for
+`2^20` entries of `GF(2^128)`, and faster by 0.5 ms for `polylog-20`. The
+commits of its five processes ranged over up to 2.5 ms for the two large rows
+and over less than 1 ms for the others.
+
+Where the numbers run matters. The thread that talks to the device holds the
+one lock of the CUDA side, and work for the thread pool under that lock can
+stop a process in which several threads use one device, for good. So the
+numbers are not a step under that lock. As a piece of work beside the upload
+they share the memory of the host with it: a build that did that committed
+`polylog-24` in 0.133 s and 0.113 s and `2^24` entries of `GF(2^128)` in 0.097
+s and 0.079 s, where the two steps take 0.120 s and 0.102 s, and 0.091 s and
+0.073 s, with the builds run in turn. Between the two steps the thread holds
+no lock, and other threads may use the device.
+
+A commit and its proof together take 36 ms less than in the middle column for
+`polylog-24` in that run, 16 and 17 ms less for `2^24` entries of `GF(2^128)`,
+and 2 to 5 ms less for the three small rows. About 10 of the 36 ms are chance:
+the proving time of `polylog-24` falls into two groups about 10 ms apart on
+that machine, and the median of a run lands in either. The build of the last
+column proved in 0.117 s in the run of the table and in 0.127 s in another,
+and in 0.115 s and 0.119 s with `clmad`.
+
+For all five rows the proof that `bench --out` saves is the same file
+without `--gpu`, at commit `8e57041` and now, with `--gpu`, and with
+`--gpu` and the `clmad` multiply; for `polylog-20` with Keccak-256 it is
+the same file without and with `--gpu`. A prover without a GPU runs the
+code it ran before: on 16 threads of an M4 Max `polylog-24` commits in
+0.202 s and proves in 0.135 s (0.202 s and 0.138 s before the change), and
+`polylog-20` in 0.0120 s and 0.074 s (0.0119 s and 0.073 s).
+
 A process pays for the device once, outside these times
 (`gpu_detect_seconds`, `gpu_warm_seconds`). With the kernels in the cache of
 the driver, opening the GPU takes about 0.18 s and making the kernels ready
 0.15 s. Of these, 0.14 s are for the device commit: the CUDA library, its
 context, the kernels and the self-test. With that cache off
-(`CUDA_CACHE_DISABLE=1`, as in the table) the two steps take 0.95 s and 0.6
-to 0.8 s, and the second took 0.14 s before the device commit.
+(`CUDA_CACHE_DISABLE=1`, as in the tables) the two steps take 0.95 s and 0.6
+to 0.8 s, and the second took 0.14 s before the device commit. Those times
+are from before the kernel of the power rows. It adds 0.02 s to the second
+step with the cache. With the cache off, and once on a machine with it, the
+driver builds the kernel: 0.1 to 0.2 s more for GF(2^128) and 1.0 to 1.3 s
+more for GF(2^256) with the multiply in integer instructions, 0.08 s more
+with `clmad`. The two kernels of the passes over the first message add 0.01
+s to the second step with the cache for GF(2^256) and nothing that the runs
+show for GF(2^128). With the cache off the driver builds them in 0.2 to 0.3
+s for GF(2^256) and 0.05 s for GF(2^128) with the multiply in integer
+instructions, and in 0.02 to 0.04 s with `clmad`.
 
 With Keccak-256 the commitment stays on the CPU and the GPU takes the proofs
-of work. Median commit and proving times on 13 threads of an EPYC 7452 with
-an RTX 4090, with identical commitments and proofs, and the seed 0xa for
-`polylog-20`:
+of work. Median commit and proving times on 13 threads of an AMD EPYC 7452
+(Zen 2, `x86_64-avx2-pclmul`) with an RTX 4090 and driver 595.112, with
+identical commitments and proofs, and the seed 0xa for `polylog-20`:
 
 | Row | Hash | CPU (Commit / Prove) | With the GPU (Commit / Prove) |
 |---|---|---|---|
@@ -765,7 +962,7 @@ no WASI 0.2.
 | Fields: the `Field` trait, `GF(2^128)`, `GF(2^256)` | `field` |
 | Hash functions: the `Hasher` trait, BLAKE3, Keccak-256 | `hash`, `blake3`, `keccak` |
 | Instruction-set tiers, cache profiles, the CPU of a protocol | `arch`, `backend` |
-| Proof-of-work and Merkle kernels on the GPU (Metal, OpenCL on NVIDIA), encode and commit on an NVIDIA GPU (CUDA) | `gpu` |
+| Proof-of-work and Merkle kernels on the GPU (Metal, OpenCL on NVIDIA), encode, commit, power rows and the two passes over the first message on an NVIDIA GPU (CUDA) | `gpu` |
 | Threads, JSON, operating-system entropy, huge pages | `parallel`, `json`, `entropy`, `pages` |
 
 `lib.rs` composes the stages into `Protocol::commit`, `prove` and `verify`.

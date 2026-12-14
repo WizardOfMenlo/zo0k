@@ -304,6 +304,7 @@ impl CodeSwitch<'_> {
 
     pub(crate) fn finish_from_eq<F: RsField>(
         &self,
+        gpu: Option<&Gpu>,
         claim: &EqFoldedClaim<F>,
         opened: &OpenedSwitch<F>,
         fold_challenges: &[F],
@@ -319,6 +320,7 @@ impl CodeSwitch<'_> {
         );
         let (main, round0) = claim::materialize_and_round_from_eq(
             self.cpu,
+            gpu,
             &claim.eq,
             claim.scale,
             &parts.main_rows,
@@ -330,6 +332,7 @@ impl CodeSwitch<'_> {
 
     pub(crate) fn finish_from_dense<F: RsField>(
         &self,
+        gpu: Option<&Gpu>,
         claim: ProverFoldedClaim<F>,
         main_scale: F,
         opened: &OpenedSwitch<F>,
@@ -345,8 +348,14 @@ impl CodeSwitch<'_> {
             (&opened.challenges, opened.ood_answer, &opened.opening),
             fold_challenges,
         );
-        let round0 =
-            claim::scale_add_powers_and_round(self.cpu, &mut main, main_scale, &parts.main_rows, next_main);
+        let round0 = claim::scale_add_powers_and_round(
+            self.cpu,
+            gpu,
+            &mut main,
+            main_scale,
+            &parts.main_rows,
+            next_main,
+        );
         assert_eq!(main.len(), next_main.len());
         (Claim { main, aux: parts.aux, target: parts.target }, round0)
     }

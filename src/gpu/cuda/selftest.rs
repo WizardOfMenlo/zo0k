@@ -1,6 +1,10 @@
 use super::commit::{Companion, Rows};
+use super::plan::{self, Mains, Powers};
 use super::runtime::Runtime;
-use super::{Input, SELF_TEST_FAILS, SELF_TEST_PARTS, SELF_TEST_SHAPES, Tier, bytes_of, bytes_of_mut};
+use super::{
+    Input, PowerJob, SELF_TEST_FAILS, SELF_TEST_MAINS, SELF_TEST_PARTS, SELF_TEST_POWERS, SELF_TEST_SHAPES,
+    Tier, bytes_of, bytes_of_mut, power_groups,
+};
 use crate::arch::{CacheProfile, Isa, kernels};
 use crate::field::Field;
 use crate::gpu::Meter;
@@ -115,14 +119,124 @@ fn check_case<F: RsField>(
     let parts: Vec<[&[F]; SELF_TEST_PARTS]> = message.iter().map(|row| [&row[..cut], &row[cut..]]).collect();
     let expected = kernels::encode_batch(Isa::Portable, CacheProfile::X86_64, &parts, case.len);
     let flat: Vec<&[u8]> = parts.iter().flatten().map(|part| bytes_of(part)).collect();
-    let input = Input { parts: &flat, per_row: SELF_TEST_PARTS, len: case.len };
+    let input = Input { parts: &flat, per_row: SELF_TEST_PARTS, len: case.len, keep: None };
     let rows = companion
-        .encode_with(runtime, meter, tier, F::BYTES / 8, &input)
+        .encode_with(runtime, meter, (tier, F::BYTES / 8), &input)
         .map_err(|error| error.to_string())?;
     assert!(rows.shape() == (case.rows, case.len) && expected.len() == case.rows);
     check_code(&rows, meter, &expected)?;
     check_roots(&rows, meter, &expected, case.skip_levels)?;
     check_blocks(&rows, meter, &expected, case.skip_levels)
+}
+
+fn check_powers<F: RsField>(
+    companion: &Companion,
+    runtime: &'static Runtime,
+    meter: &Meter,
+    tier: Tier,
+) -> Checked {
+    let (wide, narrow, len) = SELF_TEST_POWERS;
+    let case = Case { rows: wide + narrow, count: 2, len, skip_levels: 0 };
+    let mut pairs: Vec<(F, F)> =
+        message::<F>(&case, SELF_TEST_SHAPES.len()).into_iter().map(|row| (row[0], row[1])).collect();
+    for (_, base) in pairs[wide..].iter_mut().filter(|_| F::BYTES > 16) {
+        bytes_of_mut(std::slice::from_mut(base))[16..].fill(0);
+    }
+    let (sorted, wide_found) = power_groups(&pairs);
+    let plan = Powers::new(pairs.len(), len).ok_or("the power rows of the self-test have no plan")?;
+    let table = plan::power_table(&plan, &sorted);
+    let mut expected = vec![F::ZERO; len];
+    for &(scale, base) in &pairs {
+        kernels::add_powers_slice(Isa::Portable, &mut expected, base, scale);
+    }
+    let mut found = vec![F::ZERO; len];
+    assert!(table.len() == pairs.len() * plan.stride() && sorted.len() == pairs.len());
+    let job = PowerJob { table: bytes_of(&table), wide: wide_found, narrow: pairs.len() - wide_found, plan };
+    assert!(plan.windows >= 2 && (F::BYTES == 16 || (wide_found == wide && wide >= 1 && narrow >= 1)));
+    let out = bytes_of_mut(&mut found);
+    companion
+        .power_with(runtime, meter, tier, F::BYTES / 8, &job, move || out)
+        .map_err(|error| error.to_string())?;
+    match found.iter().zip(&expected).position(|(found, expected)| found != expected) {
+        Some(position) => Err(format!("the power rows differ from the cpu at {position}")),
+        None => Ok(()),
+    }
+}
+
+struct Held<'h, F> {
+    companion: &'h Companion,
+    meter: &'h Meter,
+    rows: &'h Rows,
+    plan: Mains,
+    mains: Vec<&'h [F]>,
+}
+
+fn check_dots<F: Field>(held: &Held<'_, F>, lo: &[F]) -> Checked {
+    let piece = held.plan.piece(lo.len()).ok_or("the kept rows of the self-test take no such tile")?;
+    let pieces = held.plan.len / piece;
+    assert!(pieces >= 1 && held.plan.len == pieces * piece);
+    let mut found = vec![F::ZERO; held.plan.rows * pieces];
+    assert!(found.len() == held.mains.len() * pieces && lo.len() >= piece);
+    held.companion
+        .dots(held.meter, held.rows, bytes_of(lo), bytes_of_mut(&mut found))
+        .map_err(|error| error.to_string())?;
+    for (row, main) in held.mains.iter().enumerate() {
+        for index in 0..pieces {
+            let (first, start) = (index * piece, (index * piece) & (lo.len() - 1));
+            let expected =
+                kernels::inner_product(Isa::Portable, &lo[start..start + piece], &main[first..first + piece]);
+            if found[row * pieces + index] != expected {
+                return Err(format!("the dot of piece {index} of row {row} differs from the cpu"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_fold<F: Field>(held: &Held<'_, F>, weights: &[F]) -> Checked {
+    assert!(weights.len() == held.plan.rows && held.mains.len() == held.plan.rows);
+    let mut expected = vec![F::ZERO; held.plan.len];
+    for (main, &weight) in held.mains.iter().zip(weights) {
+        kernels::add_scaled_slice(Isa::Portable, &mut expected, main, weight);
+    }
+    let mut found = vec![F::ZERO; held.plan.len];
+    let out = bytes_of_mut(&mut found);
+    held.companion
+        .fold(held.meter, held.rows, bytes_of(weights), move || out)
+        .map_err(|error| error.to_string())?;
+    assert_eq!(found.len(), expected.len());
+    match found.iter().zip(&expected).position(|(found, expected)| found != expected) {
+        Some(position) => Err(format!("the folded rows differ from the cpu at {position}")),
+        None => Ok(()),
+    }
+}
+
+fn check_mains<F: RsField>(
+    companion: &Companion,
+    runtime: &'static Runtime,
+    meter: &Meter,
+    tier: Tier,
+) -> Checked {
+    let (rows, before, len, tiles) = SELF_TEST_MAINS;
+    assert!(rows >= 1 && len.is_power_of_two() && tiles.iter().all(|&tile| tile <= len));
+    let case = Case { rows: rows + 1, count: before + len, len: 4 * len, skip_levels: 0 };
+    let message = message::<F>(&case, SELF_TEST_SHAPES.len() + 1);
+    let parts: Vec<[&[F]; SELF_TEST_PARTS]> =
+        message.iter().map(|row| [&row[..before], &row[before..]]).collect();
+    let flat: Vec<&[u8]> = parts.iter().flatten().map(|part| bytes_of(part)).collect();
+    let input = Input { parts: &flat, per_row: SELF_TEST_PARTS, len: case.len, keep: Some((1, rows)) };
+    let encoded = companion
+        .encode_with(runtime, meter, (tier, F::BYTES / 8), &input)
+        .map_err(|error| error.to_string())?;
+    let plan = encoded.kept().ok_or("the device has no memory for the kept rows of the self-test")?;
+    assert!(plan == Mains { rows, len } && message.len() == rows + 1);
+    let mains: Vec<&[F]> = message[..rows].iter().map(|row| &row[before..]).collect();
+    let held = Held { companion, meter, rows: &encoded, plan, mains };
+    let spare = &message[rows][before..];
+    for tile in tiles {
+        check_dots(&held, &spare[..tile])?;
+    }
+    check_fold(&held, &spare[..rows])
 }
 
 pub(super) fn run<F: RsField>(
@@ -141,6 +255,16 @@ pub(super) fn run<F: RsField>(
             let (tier, field) = (tier.name(), F::NAME);
             return Err(format!("{SELF_TEST_FAILS} ({tier} tier, {field}, shape {index}): {reason}"));
         }
+    }
+    let checked = parallel::with_single_thread(|| check_powers::<F>(companion, runtime, meter, tier));
+    if let Err(reason) = checked {
+        let (tier, field) = (tier.name(), F::NAME);
+        return Err(format!("{SELF_TEST_FAILS} ({tier} tier, {field}, power rows): {reason}"));
+    }
+    let checked = parallel::with_single_thread(|| check_mains::<F>(companion, runtime, meter, tier));
+    if let Err(reason) = checked {
+        let (tier, field) = (tier.name(), F::NAME);
+        return Err(format!("{SELF_TEST_FAILS} ({tier} tier, {field}, kept rows): {reason}"));
     }
     Ok(())
 }

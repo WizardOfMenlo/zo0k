@@ -31,23 +31,23 @@ const PTX_PROVEN: [(Module, usize, &str); 5] = [
     (Module::Common, 119325, "620dfcb9c4cff2dff893800cebcf3d75f8087bd3364f339c8817e2e7ae93bcb0"),
     (
         Module::Field { tier: cuda::Tier::Soft, words: 2 },
-        99381,
-        "5b81d86d8f6ce49d77d1664ca3e16b58818266823eb865301b816e8c40067912",
+        193985,
+        "90cb072252afcd4a39654f43a924aa91b7f025d075d3b1da95eb85b1a576537d",
     ),
     (
         Module::Field { tier: cuda::Tier::Soft, words: 4 },
-        186757,
-        "4c7cc187c7a94f32ac643f4c0d88c342861893b334d156d9b04444734c96cb05",
+        597689,
+        "79c95d5ce73c341af1062fb1f32e392313a474185efb3e009cb66a74b261e5db",
     ),
     (
         Module::Field { tier: cuda::Tier::Clmad, words: 2 },
-        59974,
-        "a4afb84999b4e182cdbad8fe850b5f2e5f888a805ea6ce31bc7bf40fa5286577",
+        69671,
+        "5c41b1f5fc58085b451de65bc10e47f15d7d11a253c89da1e63671323a08961d",
     ),
     (
         Module::Field { tier: cuda::Tier::Clmad, words: 4 },
-        104113,
-        "fc2b69f519b397198003860e6237573e99b85f9f2768c118567c4d1cf0191d78",
+        139020,
+        "b6cfb9152adb71a9b7a4776658c3bc43814ca296b54b25f3ab724b5258214fee",
     ),
 ];
 const PTX_BYTES_MAX: usize = 1 << 22;
