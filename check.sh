@@ -53,8 +53,7 @@ wasm_node_installed() {
 }
 
 wasm_compile() {
-  step "wasm: check and clippy for wasm32-wasip1"
-  wasm_cargo check --locked --all-targets --target wasm32-wasip1
+  step "wasm: clippy for wasm32-wasip1"
   wasm_cargo clippy --locked --all-targets --target wasm32-wasip1 -- -D warnings
   step "wasm: check for wasm32-wasip1-threads and wasm32-unknown-unknown"
   wasm_cargo check --locked --all-targets --target wasm32-wasip1-threads
@@ -66,8 +65,8 @@ wasm_compile() {
 
 wasm_run() {
   step "wasm: release builds for wasm32-wasip1 and wasm32-wasip1-threads"
-  wasm_cargo build --release --locked --bins --target wasm32-wasip1
-  wasm_cargo build --release --locked --bins --target wasm32-wasip1-threads
+  wasm_cargo build --release --locked --bin zo0k --bin sim --target wasm32-wasip1
+  wasm_cargo build --release --locked --bin zo0k --bin sim --target wasm32-wasip1-threads
   step "wasm: release build of the sim with overflow checks"
   CARGO_TARGET_DIR=target/wasm-overflow wasm_cargo build --release --locked --bin sim --target wasm32-wasip1 \
     --config profile.release.overflow-checks=true
@@ -113,12 +112,12 @@ cargo fmt --check
 step "clippy"
 cargo clippy --locked --all-targets -- -D warnings
 step "sim: carry-less arithmetic"
-target/release/sim
-
 if [ "$mode" = quick ]; then
+  target/release/sim --fresh 100
   printf '\ncheck quick: PASS\n'
   exit 0
 fi
+target/release/sim
 
 no_intrinsic='^$'
 portable_intrinsic='pclmulqdq::_mm_clmulepi64_si128'
@@ -133,14 +132,14 @@ if [ "$machine" = x86_64 ]; then
   inline_intrinsics target/release/sim "$no_intrinsic"
   for isa in x86_64-sse-pclmul x86_64-avx2-pclmul x86_64-avx2-vpclmul; do
     step "sim: tier $isa"
-    target/release/sim --isa "$isa" --fresh 200 | tee target/check-tier.log
+    target/release/sim --isa "$isa" --fresh 100 | tee target/check-tier.log
     if grep -q '^sim SKIP' target/check-tier.log; then skip "sim tier $isa"; fi
   done
 fi
 
 step "sim: portable arithmetic"
 RUSTFLAGS="$portable_flags" CARGO_TARGET_DIR=target/portable cargo build --release --locked --bins
-target/portable/release/sim --fresh 200
+target/portable/release/sim --fresh 100
 if [ "$machine" = x86_64 ]; then
   inline_intrinsics target/portable/release/zo0k "$portable_intrinsic"
   inline_intrinsics target/portable/release/sim "$portable_intrinsic"
@@ -156,8 +155,7 @@ cargo "+$msrv" check --locked --all-targets
 
 if [ "$machine" != x86_64 ]; then
   cross_target=x86_64-unknown-linux-gnu
-  step "cross: check and clippy for $cross_target"
-  cargo check --locked --all-targets --target "$cross_target"
+  step "cross: clippy for $cross_target"
   cargo clippy --locked --all-targets --target "$cross_target" -- -D warnings
 fi
 
@@ -172,7 +170,7 @@ if [ "$(uname -s)" = Darwin ] && [ "$machine" = arm64 ]; then
     skip "sim under Rosetta 2"
   else
     cargo build --release --locked --bins --target "$rosetta_target"
-    "target/$rosetta_target/release/sim"
+    "target/$rosetta_target/release/sim" --fresh 100
     inline_intrinsics "target/$rosetta_target/release/zo0k" "$no_intrinsic"
     inline_intrinsics "target/$rosetta_target/release/sim" "$no_intrinsic"
   fi

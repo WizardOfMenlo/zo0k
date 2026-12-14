@@ -57,14 +57,6 @@ pub(crate) fn eval_horner_base<F: BinaryField>(coefficients: &[F], x: u128) -> F
     coefficients.iter().rev().fold(F::ZERO, |value, &c| value.mul_base(x) + c)
 }
 
-pub(crate) fn eval_horner_base_batch<F: BinaryField>(coefficients: &[F], points: &[u128], out: &mut [F]) {
-    assert_eq!(points.len(), out.len());
-    for (&x, dst) in points.iter().zip(out.iter_mut()) {
-        *dst = eval_horner_base(coefficients, x);
-    }
-    assert_eq!(points.len(), out.len());
-}
-
 pub(crate) fn butterfly_slice<F: BinaryField>(low: &mut [F], high: &mut [F], twiddle: u128) {
     assert_eq!(low.len(), high.len());
     if twiddle == 0 {

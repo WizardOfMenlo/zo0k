@@ -763,13 +763,8 @@ fn eval_batch_case<F: RsField>(prng: &mut Prng, coeffs: &[F], positions: &[usize
     Ok(())
 }
 
-fn verifier_eval_batches<F: RsField>(prng: &mut Prng) -> Result<(), String> {
-    let small_len = prng.pick(&[0usize, 1, 17, 73, 145, 256]);
-    let small_coeffs: Vec<F> = uniforms(prng, small_len);
-    let scattered: Vec<usize> = (0..prng.range(0, 20)).map(|_| prng.below(1 << 18)).collect();
-    eval_batch_case(prng, &small_coeffs, &scattered)?;
-
-    let (count, half) = prng.pick(&[(64usize, 64usize), (512, 512), (549, 512), (1091, 1024)]);
+fn verifier_eval_batch_shape<F: RsField>(prng: &mut Prng, count: usize, half: usize) -> Result<(), String> {
+    assert!(half >= 8 && half.is_power_of_two() && half <= count && count <= 2 * half);
     let coeffs: Vec<F> = uniforms(prng, count);
     let cosets = [0usize, 1, 2, 3 + prng.below(60)];
     let mut dense = Vec::with_capacity(40);
@@ -793,6 +788,26 @@ fn verifier_eval_batches<F: RsField>(prng: &mut Prng) -> Result<(), String> {
     }
     sparse.push(sparse[1]);
     eval_batch_case(prng, &coeffs, &sparse)
+}
+
+fn verifier_eval_batches<F: RsField>(prng: &mut Prng) -> Result<(), String> {
+    let small_len = prng.pick(&[0usize, 1, 17, 64, 73, 128]);
+    let small_coeffs: Vec<F> = uniforms(prng, small_len);
+    let scattered: Vec<usize> = (0..prng.range(0, 16)).map(|_| prng.below(1 << 18)).collect();
+    eval_batch_case(prng, &small_coeffs, &scattered)?;
+    let (count, half) = prng.pick(&[(64usize, 64usize), (81, 64)]);
+    verifier_eval_batch_shape::<F>(prng, count, half)
+}
+
+pub fn verifier_eval_batches_fixed() -> Result<(), String> {
+    let mut prng = Prng::new(0x5eed_0036);
+    let shapes = [(64usize, 64usize), (512, 512), (549, 512), (1091, 1024)];
+    assert!(shapes.len() == 4);
+    for (count, half) in shapes {
+        verifier_eval_batch_shape::<Gf2_128>(&mut prng, count, half)?;
+        verifier_eval_batch_shape::<Gf2_256>(&mut prng, count, half)?;
+    }
+    Ok(())
 }
 
 fn verifier_kernels<F: RsField>(prng: &mut Prng) -> Result<(), String> {

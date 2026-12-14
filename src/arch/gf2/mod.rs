@@ -405,15 +405,7 @@ pub(crate) fn eval_horner_slice<F: Field>(isa: Isa, coefficients: &[F], x: F) ->
 
 #[inline(always)]
 pub(crate) fn add_powers_slice<F: Field>(isa: Isa, target: &mut [F], x: F, scale: F) {
-    if is_same::<F, Gf2_128>() {
-        dispatch_gf2!(isa, add_powers_slice_128, cast_slice_mut(target), cast_val(x), cast_val(scale));
-        return;
-    }
-    if is_same::<F, Gf2_256>() {
-        dispatch_gf2!(isa, add_powers_slice_256, cast_slice_mut(target), cast_val(x), cast_val(scale));
-        return;
-    }
-    F::add_powers_slice(target, x, scale);
+    let _ = add_powers_slice_next(isa, target, x, scale);
 }
 
 #[inline(always)]
@@ -421,7 +413,7 @@ pub(crate) fn add_powers_slice_next<F: Field>(isa: Isa, target: &mut [F], x: F, 
     if is_same::<F, Gf2_128>() {
         return cast_val(dispatch_gf2!(
             isa,
-            add_powers_slice_next_128,
+            add_powers_slice_128,
             cast_slice_mut(target),
             cast_val(x),
             cast_val(scale)
@@ -430,7 +422,7 @@ pub(crate) fn add_powers_slice_next<F: Field>(isa: Isa, target: &mut [F], x: F, 
     if is_same::<F, Gf2_256>() {
         return cast_val(dispatch_gf2!(
             isa,
-            add_powers_slice_next_256,
+            add_powers_slice_256,
             cast_slice_mut(target),
             cast_val(x),
             cast_val(scale)
@@ -466,25 +458,6 @@ pub(crate) fn eval_horner_base<F: BinaryField>(isa: Isa, coefficients: &[F], x: 
         return cast_val(dispatch_gf2!(isa, eval_horner_base_256, cast_slice(coefficients), x));
     }
     generic::eval_horner_base(coefficients, x)
-}
-
-#[inline(always)]
-pub(crate) fn eval_horner_base_batch<F: BinaryField>(
-    isa: Isa,
-    coefficients: &[F],
-    points: &[u128],
-    out: &mut [F],
-) {
-    assert_eq!(points.len(), out.len());
-    if is_same::<F, Gf2_128>() {
-        dispatch_gf2!(isa, eval_horner_base_batch_128, cast_slice(coefficients), points, cast_slice_mut(out));
-        return;
-    }
-    if is_same::<F, Gf2_256>() {
-        dispatch_gf2!(isa, eval_horner_base_batch_256, cast_slice(coefficients), points, cast_slice_mut(out));
-        return;
-    }
-    generic::eval_horner_base_batch(coefficients, points, out);
 }
 
 #[inline(always)]

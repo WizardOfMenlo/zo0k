@@ -79,7 +79,6 @@ const TRANSPOSE_MIN_LEN: usize = 4096;
 const TRANSPOSE_MIN_QUERIES: usize = 12;
 const PRUNED_EVAL_MIN_LEN: usize = 32;
 const PRUNED_EVAL_MIN_QUERIES: usize = 8;
-const STACK_EVAL_POINTS_MAX: usize = 256;
 
 #[inline(always)]
 fn is_same<A: 'static, B: 'static>() -> bool {
@@ -2689,16 +2688,7 @@ pub(crate) fn evaluate_at_batch_with<F: BinaryField>(
         }
     }
     let domain = Domain::get();
-    let mut stack_points = [0u128; STACK_EVAL_POINTS_MAX];
-    let mut heap_points = Vec::new();
-    let points: &mut [u128] = if positions.len() <= STACK_EVAL_POINTS_MAX {
-        &mut stack_points[..positions.len()]
-    } else {
-        heap_points.resize(positions.len(), 0u128);
-        &mut heap_points
-    };
-    for (dst, &pos) in points.iter_mut().zip(positions) {
-        *dst = domain.point(pos);
+    for (&pos, dst) in positions.iter().zip(out.iter_mut()) {
+        *dst = gf2::eval_horner_base(isa, coefficients, domain.point(pos));
     }
-    gf2::eval_horner_base_batch(isa, coefficients, points, out);
 }

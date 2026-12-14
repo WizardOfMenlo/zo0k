@@ -610,34 +610,54 @@ impl MerkleTree {
 
 const STACK_OPENING_CAP: usize = 128;
 
-#[allow(clippy::too_many_arguments)]
-fn root_from_opening_bufs<'a, H: Hasher>(
+enum OpeningBuf<T, const N: usize> {
+    Stack([T; N]),
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> OpeningBuf<T, N> {
+    fn new(len: usize, fill: T) -> Self {
+        assert!(len >= 1 && N >= 1);
+        if len <= N { Self::Stack([fill; N]) } else { Self::Heap(vec![fill; len]) }
+    }
+
+    fn as_mut(&mut self) -> &mut [T] {
+        match self {
+            Self::Stack(buf) => buf,
+            Self::Heap(buf) => buf,
+        }
+    }
+}
+
+pub fn root_from_opening<H: Hasher>(
     cpu: &Cpu,
     num_leaves: usize,
     leaves: &[(usize, Digest)],
     mut next_digest: impl FnMut() -> Result<Digest>,
-    mut known: &'a mut [usize],
-    mut digests: &'a mut [Digest],
-    mut next_known: &'a mut [usize],
-    mut next_digests: &'a mut [Digest],
-    pairs: &mut [Digest],
 ) -> Result<Digest> {
+    let increasing = leaves.windows(2).all(|pair| pair[0].0 < pair[1].0);
+    if leaves.is_empty() || !increasing || leaves.last().unwrap().0 >= num_leaves {
+        return Err(Error::InvalidProof("invalid opened positions"));
+    }
     let cap = leaves.len();
-    assert!(cap >= 1 && known.len() >= cap && digests.len() >= cap);
-    assert!(next_known.len() >= cap && next_digests.len() >= cap && pairs.len() >= 2 * cap);
+    let mut known_a = OpeningBuf::<usize, STACK_OPENING_CAP>::new(cap, 0);
+    let mut known_b = OpeningBuf::<usize, STACK_OPENING_CAP>::new(cap, 0);
+    let mut digests_a = OpeningBuf::<Digest, STACK_OPENING_CAP>::new(cap, [0u8; 32]);
+    let mut digests_b = OpeningBuf::<Digest, STACK_OPENING_CAP>::new(cap, [0u8; 32]);
+    let mut pairs_buf = OpeningBuf::<Digest, { STACK_OPENING_CAP * 2 }>::new(cap * 2, [0u8; 32]);
+    let (mut known, mut next_known) = (known_a.as_mut(), known_b.as_mut());
+    let (mut digests, mut next_digests) = (digests_a.as_mut(), digests_b.as_mut());
+    let pairs = pairs_buf.as_mut();
     for (i, &(pos, digest)) in leaves.iter().enumerate() {
         known[i] = pos;
         digests[i] = digest;
     }
-    let mut active = cap;
-    let mut width = num_leaves;
+    let (mut active, mut width) = (cap, num_leaves);
     for _ in 0..64 {
         if width <= 1 {
             break;
         }
-        let mut next_len = 0;
-        let mut pairs_len = 0;
-        let mut index = 0;
+        let (mut next_len, mut pairs_len, mut index) = (0, 0, 0);
         for _ in 0..active {
             if index >= active {
                 break;
@@ -646,16 +666,14 @@ fn root_from_opening_bufs<'a, H: Hasher>(
             let left_child = 2 * parent;
             if left_child + 1 < width {
                 let left = if known[index] == left_child {
-                    let digest = digests[index];
                     index += 1;
-                    digest
+                    digests[index - 1]
                 } else {
                     next_digest()?
                 };
                 let right = if index < active && known[index] == left_child + 1 {
-                    let digest = digests[index];
                     index += 1;
-                    digest
+                    digests[index - 1]
                 } else {
                     next_digest()?
                 };
@@ -680,53 +698,6 @@ fn root_from_opening_bufs<'a, H: Hasher>(
     }
     assert!(active == 1);
     Ok(digests[0])
-}
-
-pub fn root_from_opening<H: Hasher>(
-    cpu: &Cpu,
-    num_leaves: usize,
-    leaves: &[(usize, Digest)],
-    next_digest: impl FnMut() -> Result<Digest>,
-) -> Result<Digest> {
-    let increasing = leaves.windows(2).all(|pair| pair[0].0 < pair[1].0);
-    if leaves.is_empty() || !increasing || leaves.last().unwrap().0 >= num_leaves {
-        return Err(Error::InvalidProof("invalid opened positions"));
-    }
-    let cap = leaves.len();
-    if cap <= STACK_OPENING_CAP {
-        let mut known = [0usize; STACK_OPENING_CAP];
-        let mut digests = [[0u8; 32]; STACK_OPENING_CAP];
-        let mut next_known = [0usize; STACK_OPENING_CAP];
-        let mut next_digests = [[0u8; 32]; STACK_OPENING_CAP];
-        let mut pairs = [[0u8; 32]; STACK_OPENING_CAP * 2];
-        return root_from_opening_bufs::<H>(
-            cpu,
-            num_leaves,
-            leaves,
-            next_digest,
-            &mut known,
-            &mut digests,
-            &mut next_known,
-            &mut next_digests,
-            &mut pairs,
-        );
-    }
-    let mut known = vec![0usize; cap];
-    let mut digests = vec![[0u8; 32]; cap];
-    let mut next_known = vec![0usize; cap];
-    let mut next_digests = vec![[0u8; 32]; cap];
-    let mut pairs = vec![[0u8; 32]; cap * 2];
-    root_from_opening_bufs::<H>(
-        cpu,
-        num_leaves,
-        leaves,
-        next_digest,
-        &mut known,
-        &mut digests,
-        &mut next_known,
-        &mut next_digests,
-        &mut pairs,
-    )
 }
 
 fn parents(known: &[usize], width: usize, mut visit: impl FnMut(usize, bool)) -> Vec<usize> {

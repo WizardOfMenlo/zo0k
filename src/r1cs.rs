@@ -448,10 +448,10 @@ impl<F: Field> R1cs<F> {
                 continue;
             }
             let sum = match col_weights.as_deref() {
-                Some(weights) => eval_witness_slice_precomputed(isa, entries, &row_eq, weights),
-                None => {
-                    eval_witness_slice(isa, entries, &row_eq, &fold_eq, disclosed, suffix_bits, suffix_mask)
-                }
+                Some(weights) => eval_witness_slice(isa, entries, &row_eq, |col| weights[col]),
+                None => eval_witness_slice(isa, entries, &row_eq, |col| {
+                    fold_eq.eval(col >> suffix_bits) * disclosed[col & suffix_mask]
+                }),
             };
             value += batching * sum;
         }
@@ -579,11 +579,11 @@ fn eval_public_entries_table<F: Field>(entries: &[SparseEntry<F>], public_input:
     total
 }
 
-fn eval_witness_slice_precomputed<F: Field>(
+fn eval_witness_slice<F: Field>(
     isa: Isa,
     entries: &[SparseEntry<F>],
     row_eq: &EqEvaluator<'_, F>,
-    col_weights: &[F],
+    col_weight: impl Fn(usize) -> F,
 ) -> F {
     assert!(!entries.is_empty());
     let mut acc = RowEqAcc::new(isa, row_eq);
@@ -595,39 +595,10 @@ fn eval_witness_slice_precomputed<F: Field>(
             current_row = entry.row;
             row_acc = F::ZERO;
         }
-        row_acc += scale_by_entry(entry.value, col_weights[entry.column]);
+        row_acc += scale_by_entry(entry.value, col_weight(entry.column));
     }
     acc.push_row(current_row, row_acc);
     assert!(current_row < usize::MAX);
-    acc.finish()
-}
-
-fn eval_witness_slice<F: Field>(
-    isa: Isa,
-    entries: &[SparseEntry<F>],
-    row_eq: &EqEvaluator<'_, F>,
-    fold_eq: &EqEvaluator<'_, F>,
-    disclosed: &[F],
-    suffix_bits: usize,
-    suffix_mask: usize,
-) -> F {
-    assert_eq!(disclosed.len(), suffix_mask + 1);
-    assert_eq!(1usize << suffix_bits, disclosed.len());
-    let mut acc = RowEqAcc::new(isa, row_eq);
-    let mut current_row = entries[0].row;
-    let mut row_acc = F::ZERO;
-    for entry in entries {
-        if entry.row != current_row {
-            acc.push_row(current_row, row_acc);
-            current_row = entry.row;
-            row_acc = F::ZERO;
-        }
-        let prefix = entry.column >> suffix_bits;
-        let suffix = entry.column & suffix_mask;
-        let column_weight = fold_eq.eval(prefix) * disclosed[suffix];
-        row_acc += scale_by_entry(entry.value, column_weight);
-    }
-    acc.push_row(current_row, row_acc);
     acc.finish()
 }
 

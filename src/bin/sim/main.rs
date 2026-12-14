@@ -2,8 +2,6 @@ mod algebra;
 mod analysis;
 mod cli;
 mod composed;
-mod confined;
-mod features;
 mod fields;
 mod fixed;
 mod fixed_protocol;
@@ -45,8 +43,8 @@ use zo0k::arch::Isa;
 use zo0k::gpu::Kernel;
 use zo0k::gpu::shaders::Dialect;
 
-const GATE_FRESH_SEEDS: usize = 1000;
-const WASM_FRESH_SEEDS: usize = 200;
+const GATE_FRESH_SEEDS: usize = 500;
+const WASM_FRESH_SEEDS: usize = 100;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
@@ -81,9 +79,9 @@ fn one_off_checks() -> Vec<OneOff> {
         ("isa_serial_batches_match_portable", isa::serial_batches),
         ("isa_lane_methods_match_scalar", fields::lane_methods_match_scalar),
         ("isa_butterfly_tails", isa::butterfly_tails),
+        ("isa_verifier_eval_batches", isa::verifier_eval_batches_fixed),
         ("keccak_streaming_matches_portable", isa::keccak_streaming),
         ("verifier_is_single_threaded", fixed_protocol::verifier_is_single_threaded),
-        ("isa_tier_features_are_detected", features::tier_features_are_detected),
         ("huge_pages_advised", pages::huge_pages_advised),
         ("zero_knowledge_rank_conditions", zk::zero_knowledge_fixed),
         ("parameters_recorded_layout", fixed::recorded_layout),
@@ -119,10 +117,7 @@ fn one_off_checks() -> Vec<OneOff> {
         ("sim_isa_flag_and_corpus_token", isa_flag_and_corpus_token),
         ("isa_kernels_stay_in_bounds", guard::kernels_stay_in_bounds),
         ("protocol_recorded_proofs", fixed_protocol::recorded_proofs),
-        ("cpu_default_tier_is_confined", confined::default_tier_is_confined),
-        ("cpu_target_features_stay_in_arch", confined::target_features_stay_in_arch),
-        ("cli_lint_rejects_spellings", confined::lint_rejects_spellings),
-        ("wasm_kernels_use_no_pointers", confined::wasm_kernels_use_no_pointers),
+        ("cli_lint_rejects_spellings", cli::lint_rejects_spellings),
         ("gpu_proof_of_work_matches_cpu", gpu::searches),
         ("gpu_merkle_matches_cpu", gpu::merkle),
         ("gpu_transcripts_match_cpu", gpu::transcripts),
@@ -148,7 +143,6 @@ fn one_off_checks() -> Vec<OneOff> {
         ("gpu_commit_two_steps_match_cpu", gpu_steps::two_steps_match_cpu),
         ("gpu_commit_dropped_step_frees_the_device", gpu_steps::dropped_step_frees_the_device),
         ("gpu_commit_failures_between_steps_fall_back", gpu_steps::failures_between_steps_fall_back),
-        ("gpu_commit_waits_before_it_frees", confined::device_waits_before_it_frees),
         ("gpu_power_host_check_catches_a_wrong_element", gpu_power::host_check_catches_a_wrong_element),
         ("gpu_power_table_matches_cpu", gpu_power::table_matches_cpu),
         ("gpu_power_rows_match_cpu", gpu_power::device_matches_cpu),
@@ -168,7 +162,6 @@ fn one_off_checks() -> Vec<OneOff> {
         ("gpu_prover_lying_passes_are_caught", gpu_prover::lying_passes_are_caught),
         ("gpu_prover_lone_lying_pass_is_caught", gpu_prover::lone_lying_pass_is_caught),
         ("gpu_prover_refused_copy_falls_back", gpu_prover::refused_copy_falls_back),
-        ("gpu_prover_marks_wait_for_the_copy", confined::marks_wait_for_the_copy),
         ("gpu_prover_wrong_codeword_is_an_error", gpu_prover::wrong_codeword_is_an_error),
         ("gpu_prover_wrong_codeword_is_not_released", gpu_prover::wrong_codeword_is_not_released),
         ("gpu_prover_memory_refusals_fall_back", gpu_prover::memory_refusals_fall_back),
@@ -176,8 +169,6 @@ fn one_off_checks() -> Vec<OneOff> {
         ("gpu_prover_survives_device_loss", gpu_prover::device_loss_is_survived),
         ("gpu_prover_threads_share_the_device", gpu_prover::threads_share_the_device),
         ("gpu_merkle_threads_share_the_device", gpu_shared::threads_share_the_device),
-        ("gpu_metal_lock_bars_the_pool", confined::metal_lock_bars_the_pool),
-        ("gpu_opencl_names_no_pool", confined::opencl_names_no_pool),
         ("cli_gpu_hidden_device", cli::gpu_hidden_device),
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),

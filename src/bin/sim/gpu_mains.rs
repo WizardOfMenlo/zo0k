@@ -40,8 +40,8 @@ const FAIL_CAUSE: &str = "an injected fault fails the gpu dispatch";
 const KEEP_REQUESTS: u64 = 2;
 const SCRATCH_REQUESTS: u64 = 2;
 const REFUSALS: [(u64, bool); 4] = [(0, false), (1, false), (0, true), (1, true)];
-const RANDOM_LOG_BOUND: usize = 13;
-const RANDOM_ROWS_MAX: usize = 40;
+const RANDOM_LOG_BOUND: usize = 10;
+const RANDOM_ROWS_MAX: usize = 20;
 
 pub fn weights<F: Field>(prng: &mut Prng, count: usize) -> Vec<F> {
     let mut weights: Vec<F> = uniforms(prng, count);

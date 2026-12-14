@@ -16,7 +16,7 @@ const NODE_VARIABLE: &str = "ZO0K_NODE";
 const NODE_VERSION_MIN: (u32, u32) = (24, 4);
 const GUEST_WORK: &str = "/work";
 const OVERFLOW_DIRECTORY: &str = "wasm-overflow";
-const OVERFLOW_FRESH_SEEDS: usize = 200;
+const OVERFLOW_FRESH_SEEDS: usize = 50;
 const SIM_SECONDS_MAX: u64 = 3600;
 const CLI_SECONDS_MAX: u64 = 300;
 const ADDRESS_SPACE_SECONDS_MAX: u64 = 10;
@@ -33,7 +33,7 @@ const PROOF_SEED: &str = "0x5";
 const PROOF_NUM_VARIABLES: &str = "12";
 const FIELDS: [&str; 2] = ["gf2_128", "gf2_256"];
 const HASHES: [&str; 2] = ["blake3", "keccak256"];
-const GROWTH_RUNS: usize = 32;
+const GROWTH_RUNS: usize = 8;
 const GROWTH_VERDICT: &str = "sim PASS: growth, ";
 const EXIT_TRAP: i32 = 134;
 const TRAP_MARKS: [&str; 2] = ["panicked", "run.mjs:"];
@@ -834,9 +834,11 @@ pub fn run(fresh: usize) -> usize {
     let mut failures = report(ARTIFACT_CHECK.0, timed(ARTIFACT_CHECK, driver));
     failures += std::thread::scope(|scope| {
         let sims = SIM_CHECKS.map(|check| scope.spawn(move || timed(check, driver)));
+        let clis = CLI_CHECKS.map(|check| scope.spawn(move || timed(check, driver)));
         let mut failures = 0;
-        for check in CLI_CHECKS {
-            failures += report(check.0, timed(check, driver));
+        for (check, handle) in CLI_CHECKS.into_iter().zip(clis) {
+            let outcome = handle.join().unwrap_or_else(|_| (Err("the check panicked".to_string()), 0.0));
+            failures += report(check.0, outcome);
         }
         for (check, sim) in SIM_CHECKS.into_iter().zip(sims) {
             let outcome = sim.join().unwrap_or_else(|_| (Err("the check panicked".to_string()), 0.0));

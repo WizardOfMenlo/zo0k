@@ -1153,3 +1153,64 @@ pub fn no_zk() -> Result<(), String> {
     no_zk_search_and_analyze(&scratch)?;
     no_zk_r1cs(&scratch)
 }
+
+const LINT_MANIFEST: &str = "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+type LintCase = (&'static str, &'static [(&'static str, &'static str)], usize);
+const LINT_CASES: [LintCase; 10] = [
+    (
+        "listed",
+        &[
+            ("src/lib.rs", "#[cfg(debug_assertions)]\npub fn f() {}\n"),
+            ("Cargo.toml", LINT_MANIFEST),
+            ("Cargo.lock", "# generated\n"),
+            ("AGENTS.md", "x\n"),
+            (
+                "wasm/run.mjs",
+                "import { readFileSync } from 'node:fs';\nconst { WASI } = await import('node:wasi');\n",
+            ),
+        ],
+        0,
+    ),
+    ("path-test", &[("src/lib.rs", "#[core::prelude::v1::test]\nfn f() {}\n")], 1),
+    ("reason", &[("src/lib.rs", "#[allow(dead_code, reason = \"free text\")]\nfn f() {}\n")], 1),
+    ("quoted-table", &[("Cargo.toml", "[\"dependencies\"]\nrand = \"0.8\"\n")], 1),
+    ("dotted-key", &[("Cargo.toml", "target.x.dependencies.libc = \"0.2\"\n")], 1),
+    ("config-comment", &[(".cargo/config", "# x\n")], 1),
+    ("python", &[("tools/gen.py", "")], 1),
+    ("hashbang", &[("wasm/run.mjs", "#! free text\n")], 1),
+    ("require", &[("wasm/run.mjs", "import { createRequire } from 'node:module';\n")], 2),
+    ("builtin-import", &[("wasm/run.mjs", "import { spawn } from 'node:child_process';\n")], 1),
+];
+
+pub fn lint_rejects_spellings() -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|e| format!("no current executable: {e}"))?;
+    let lint = current.with_file_name(format!("lint{}", std::env::consts::EXE_SUFFIX));
+    ensure(lint.is_file(), || {
+        format!("{} is missing: build it with cargo build --release --bins", lint.display())
+    })?;
+    assert!(LINT_CASES.iter().all(|(name, files, _)| !name.is_empty() && !files.is_empty()));
+    assert!(LINT_CASES.iter().any(|&(_, _, findings)| findings == 0));
+    let scratch = Scratch::new("lint");
+    for (name, files, findings) in LINT_CASES {
+        let root = scratch.0.join(name);
+        for (file, text) in files {
+            let path = root.join(file);
+            let directory = path.parent().ok_or("a file without a directory")?;
+            fs::create_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+            fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        let output = Command::new(&lint)
+            .arg(&root)
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", lint.display()))?;
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let code = output.status.code();
+        ensure(code == Some(i32::from(findings > 0)) && printed.lines().count() == findings, || {
+            let printed = printed.replace('\n', "; ");
+            format!(
+                "lint exits with {code:?} on the root {name} and prints {printed:?}, not {findings} findings"
+            )
+        })?;
+    }
+    Ok(())
+}

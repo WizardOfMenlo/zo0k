@@ -25,5 +25,4 @@ name = "lint"
 path = "src/bin/lint/main.rs"
 
 [profile.release]
-codegen-units = 1
 lto = "thin"
