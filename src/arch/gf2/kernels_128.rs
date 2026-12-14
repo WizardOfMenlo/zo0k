@@ -738,14 +738,140 @@ pub(crate) unsafe fn add_scaled_4_slice<L: Lane128>(
 }
 
 #[inline(always)]
-pub(crate) unsafe fn add_powers_slice<L: Lane128>(target: &mut [Gf2_128], x: Gf2_128, scale: Gf2_128) {
+unsafe fn fill_power_tree<L: Lane128, const BLOCK: usize>(
+    x: u128,
+    p: &mut [L::V; BLOCK],
+    ps: &mut [L::V; BLOCK],
+) -> Mul128<L> {
+    assert!(BLOCK >= 4 && BLOCK.is_power_of_two());
+    unsafe {
+        let mut pow = [L::zero(); BLOCK];
+        pow[0] = L::load(1);
+        pow[1] = L::load(x);
+        let mut stride = square_128::<L>(x);
+        let mut filled = 2usize;
+        for _ in 0..BLOCK.trailing_zeros() {
+            if filled >= BLOCK {
+                break;
+            }
+            let by_stride = Mul128::<L>::new(stride);
+            for k in 0..filled {
+                pow[filled + k] = by_stride.mul_v(pow[k]);
+            }
+            stride = square_128::<L>(stride);
+            filled *= 2;
+        }
+        assert_eq!(filled, BLOCK);
+        for k in 0..BLOCK {
+            p[k] = L::pack_v(pow[k]);
+            ps[k] = L::pack_v(L::xor(pow[k], L::swap_lanes(pow[k])));
+        }
+        Mul128::<L>::new(stride)
+    }
+}
+
+#[inline(always)]
+unsafe fn eval_horner_karatsuba_128<L: Lane128, const BLOCK: usize>(
+    coefficients: &[Gf2_128],
+    c_sums: &[L::V],
+    x: u128,
+) -> Gf2_128 {
+    let len = coefficients.len();
+    assert!(len >= 2 * BLOCK && c_sums.len() == len);
+    unsafe {
+        let mut p = [L::zero(); BLOCK];
+        let mut ps = [L::zero(); BLOCK];
+        let px_blk = fill_power_tree::<L, BLOCK>(x, &mut p, &mut ps);
+        let rem = len % BLOCK;
+        let full = len - rem;
+        let (mut tlo, mut thi, mut tkr) = (L::zero(), L::zero(), L::zero());
+        for k in 0..rem {
+            let c = L::load(coefficients[full + k].0);
+            tlo = L::xor(tlo, L::mul_low(c, p[k]));
+            thi = L::xor(thi, L::mul_high(c, p[k]));
+            tkr = L::xor(tkr, L::mul_low(c_sums[full + k], ps[k]));
+        }
+        let mut acc = L::reduce_karatsuba(tlo, L::xor3(tkr, tlo, thi), thi);
+        let blocks = full / BLOCK;
+        for b in (0..blocks).rev() {
+            let base = b * BLOCK;
+            let (mut lo0, mut hi0, mut kr0) = (L::zero(), L::zero(), L::zero());
+            let (mut lo1, mut hi1, mut kr1) = (L::zero(), L::zero(), L::zero());
+            for j in 0..(BLOCK / 2) {
+                let k0 = 2 * j;
+                let k1 = k0 + 1;
+                let c0 = L::load(coefficients[base + k0].0);
+                let c1 = L::load(coefficients[base + k1].0);
+                lo0 = L::xor(lo0, L::mul_low(c0, p[k0]));
+                hi0 = L::xor(hi0, L::mul_high(c0, p[k0]));
+                kr0 = L::xor(kr0, L::mul_low(c_sums[base + k0], ps[k0]));
+                lo1 = L::xor(lo1, L::mul_low(c1, p[k1]));
+                hi1 = L::xor(hi1, L::mul_high(c1, p[k1]));
+                kr1 = L::xor(kr1, L::mul_low(c_sums[base + k1], ps[k1]));
+            }
+            let lo = L::xor(lo0, lo1);
+            let hi = L::xor(hi0, hi1);
+            let kr = L::xor(kr0, kr1);
+            let block_sum = L::reduce_karatsuba(lo, L::xor3(kr, lo, hi), hi);
+            acc = px_blk.mul_xor_v(block_sum, acc);
+        }
+        Gf2_128(L::store(acc))
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn eval_horner_base_batch<L: Lane128, H: KernelHooks<L>>(
+    coefficients: &[Gf2_128],
+    points: &[u128],
+    out: &mut [Gf2_128],
+) {
+    assert_eq!(points.len(), out.len());
+    let len = coefficients.len();
+    if points.is_empty() {
+        return;
+    }
+    unsafe {
+        if !L::HAS_CLMUL || <L::W as Lane128>::LANES > 1 || len < 64 || points.len() < 4 {
+            for (&x, dst) in points.iter().zip(out.iter_mut()) {
+                *dst = eval_horner_base::<L, H>(coefficients, x);
+            }
+            return;
+        }
+        let mut stack_sums = [L::zero(); 512];
+        let mut heap_sums = Vec::new();
+        let c_sums: &mut [L::V] = if len <= stack_sums.len() {
+            &mut stack_sums[..len]
+        } else {
+            heap_sums.resize(len, L::zero());
+            &mut heap_sums
+        };
+        for (dst, c) in c_sums.iter_mut().zip(coefficients) {
+            let v = L::load(c.0);
+            *dst = L::xor(v, L::swap_lanes(v));
+        }
+        for (&x, dst) in points.iter().zip(out.iter_mut()) {
+            *dst = if len < 128 {
+                eval_horner_karatsuba_128::<L, 16>(coefficients, c_sums, x)
+            } else {
+                eval_horner_karatsuba_128::<L, 32>(coefficients, c_sums, x)
+            };
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn add_powers_slice_next<L: Lane128>(
+    target: &mut [Gf2_128],
+    x: Gf2_128,
+    scale: Gf2_128,
+) -> Gf2_128 {
     let len = target.len();
     if len == 0 {
-        return;
+        return scale;
     }
     if len == 1 {
         target[0] += scale;
-        return;
+        return scale * x;
     }
     unsafe {
         let px = Mul128::<L>::new(x.0);
@@ -758,7 +884,7 @@ pub(crate) unsafe fn add_powers_slice<L: Lane128>(target: &mut [Gf2_128], x: Gf2
                 cur = px.mul_v(cur);
             }
             assert!(len < 16);
-            return;
+            return Gf2_128(L::store(cur));
         }
         let mut s = [L::load(scale.0); 8];
         for k in 1..8 {
@@ -780,7 +906,13 @@ pub(crate) unsafe fn add_powers_slice<L: Lane128>(target: &mut [Gf2_128], x: Gf2
             cur = px.mul_v(cur);
         }
         assert!(rem.len() < 8);
+        Gf2_128(L::store(cur))
     }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn add_powers_slice<L: Lane128>(target: &mut [Gf2_128], x: Gf2_128, scale: Gf2_128) {
+    let _ = unsafe { add_powers_slice_next::<L>(target, x, scale) };
 }
 
 #[inline(always)]

@@ -31,6 +31,7 @@ const REF_MASK: u64 = 0xFFFF_FFFC;
 const GEN_UNIT: u64 = 1u64 << 32;
 
 static THREADS_CHOSEN: AtomicUsize = AtomicUsize::new(0);
+static DISPATCHES: AtomicU64 = AtomicU64::new(0);
 static POOL: OnceLock<Box<Pool>> = OnceLock::new();
 
 thread_local! {
@@ -217,6 +218,10 @@ pub fn threads() -> usize {
     let threads = if chosen == 0 { threads_default() } else { chosen };
     assert!((1..=THREADS_MAX).contains(&threads));
     threads
+}
+
+pub fn dispatches() -> u64 {
+    DISPATCHES.load(Ordering::Relaxed)
 }
 
 fn threads_default() -> usize {
@@ -650,6 +655,7 @@ fn run(tasks_len: usize, task: &(dyn Fn(usize) + Sync)) {
         return;
     }
     assert!(!is_barred(), "{BARRED}");
+    DISPATCHES.fetch_add(1, Ordering::Relaxed);
     let pool = pool();
     if let Some(slot_idx) = pool.acquire_slot() {
         pool.run_slot(slot_idx, tasks_len, task);

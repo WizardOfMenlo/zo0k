@@ -45,7 +45,31 @@ pub fn keccak_f1600(isa: Isa, state: &mut [u64; LANES]) {
 }
 
 #[inline(always)]
+pub fn absorb_blocks(isa: Isa, state: &mut [u64; LANES], blocks: &[[u8; RATE_BYTES]]) {
+    assert!(isa.is_supported());
+    if blocks.is_empty() {
+        return;
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if isa == Isa::NeonAesSha3 {
+        unsafe { aarch64::absorb_blocks(state, blocks) };
+        return;
+    }
+    for block in blocks {
+        for (lane, bytes) in state[..RATE_LANES].iter_mut().zip(block.as_chunks::<8>().0) {
+            *lane ^= u64::from_le_bytes(*bytes);
+        }
+        portable::keccak_f1600(state);
+    }
+}
+
+#[inline(always)]
 pub fn keccak256_with_key_lanes(isa: Isa, key_lanes: &[u64; 4], input: &[u8]) -> [u8; OUT_LEN] {
+    assert!(isa.is_supported());
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if isa == Isa::NeonAesSha3 {
+        return unsafe { aarch64::keccak256_with_key_lanes(key_lanes, input) };
+    }
     portable::keccak256_with_key_lanes(key_lanes, input, permute_fn(isa))
 }
 

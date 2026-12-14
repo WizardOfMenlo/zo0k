@@ -81,6 +81,8 @@ fn one_off_checks() -> Vec<OneOff> {
         ("isa_serial_batches_match_portable", isa::serial_batches),
         ("isa_lane_methods_match_scalar", fields::lane_methods_match_scalar),
         ("isa_butterfly_tails", isa::butterfly_tails),
+        ("keccak_streaming_matches_portable", isa::keccak_streaming),
+        ("verifier_is_single_threaded", fixed_protocol::verifier_is_single_threaded),
         ("isa_tier_features_are_detected", features::tier_features_are_detected),
         ("huge_pages_advised", pages::huge_pages_advised),
         ("zero_knowledge_rank_conditions", zk::zero_knowledge_fixed),

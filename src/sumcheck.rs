@@ -458,13 +458,13 @@ pub(crate) fn verify_with_batching<F: Field, H: Hasher>(
     let aux = if aux.is_empty() {
         Vec::new()
     } else {
-        let mut weights = cpu.eq_table(&challenges);
+        let mut weights = cpu.eq_table_serial(&challenges);
         if zero_knowledge {
             for weight in &mut weights {
                 *weight *= batching;
             }
         }
-        cpu.fold_rows(&aux, &weights)
+        cpu.fold_rows_serial(&aux, &weights)
     };
     assert_eq!(challenges.len(), folding);
     let mask = zero_knowledge.then(|| mask::linear_form(&challenges));

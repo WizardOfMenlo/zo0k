@@ -26,8 +26,9 @@ struct Sponge<H> {
 }
 
 impl<H: Hasher> Sponge<H> {
-    fn new(statement: &[u8]) -> Self {
-        let mut sponge = Self { hasher: None, buffer: Vec::new() };
+    fn new(statement: &[u8], hint_bytes: usize) -> Self {
+        let cap = statement.len().saturating_add(64).saturating_add(hint_bytes).min(SPONGE_FLUSH_BYTES);
+        let mut sponge = Self { hasher: None, buffer: Vec::with_capacity(cap) };
         sponge.absorb(PROTOCOL_TAG);
         sponge.absorb(statement);
         sponge
@@ -254,7 +255,7 @@ pub struct ProverTranscript<H> {
 
 impl<H: Hasher> ProverTranscript<H> {
     pub fn new(statement: &[u8]) -> Self {
-        Self { sponge: Sponge::new(statement), proof: Vec::new(), gpu: None }
+        Self { sponge: Sponge::new(statement, 0), proof: Vec::new(), gpu: None }
     }
 
     pub fn with_gpu(mut self, gpu: Option<Gpu>) -> Self {
@@ -316,7 +317,7 @@ pub struct VerifierTranscript<'a, H> {
 
 impl<'a, H: Hasher> VerifierTranscript<'a, H> {
     pub fn new(statement: &[u8], proof: &'a [u8]) -> Self {
-        Self { sponge: Sponge::new(statement), proof }
+        Self { sponge: Sponge::new(statement, proof.len()), proof }
     }
 
     pub fn remaining_len_bytes(&self) -> usize {

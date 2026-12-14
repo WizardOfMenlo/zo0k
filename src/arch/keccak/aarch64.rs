@@ -173,18 +173,150 @@ unsafe fn load_pair2(p0: *const u8, p1: *const u8) -> (V, V) {
     }
 }
 
+#[inline]
+#[target_feature(enable = "neon,sha3")]
+unsafe fn xor_full_block_1x(a: &mut [V; LANES], block: &[u8; RATE_BYTES]) {
+    unsafe {
+        let p = block.as_ptr();
+        for pair_idx in 0..8 {
+            let q = vreinterpretq_u64_u8(vld1q_u8(p.add(pair_idx * 16)));
+            a[2 * pair_idx] = veorq_u64(a[2 * pair_idx], q);
+            a[2 * pair_idx + 1] = veorq_u64(a[2 * pair_idx + 1], vextq_u64::<1>(q, q));
+        }
+        let w16 = u64::from_le_bytes(block[128..136].try_into().expect("last lane"));
+        a[16] = veorq_u64(a[16], vdupq_n_u64(w16));
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon,sha3")]
+unsafe fn xor_first_payload_1x(a: &mut [V; LANES], block: &[u8; 104]) {
+    unsafe {
+        let p = block.as_ptr();
+        for pair_idx in 0..6 {
+            let q = vreinterpretq_u64_u8(vld1q_u8(p.add(pair_idx * 16)));
+            a[4 + 2 * pair_idx] = q;
+            a[5 + 2 * pair_idx] = vextq_u64::<1>(q, q);
+        }
+        let w16 = u64::from_le_bytes(block[96..104].try_into().expect("last lane"));
+        a[16] = vdupq_n_u64(w16);
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon,sha3")]
+unsafe fn extract_1_digest(row0: &[V; 4]) -> [u8; OUT_LEN] {
+    let mut out = [0u8; OUT_LEN];
+    unsafe {
+        let lo = vzip1q_u64(row0[0], row0[1]);
+        let hi = vzip1q_u64(row0[2], row0[3]);
+        vst1q_u8(out.as_mut_ptr(), vreinterpretq_u8_u64(lo));
+        vst1q_u8(out.as_mut_ptr().add(16), vreinterpretq_u8_u64(hi));
+    }
+    out
+}
+
 #[target_feature(enable = "neon,sha3")]
 pub unsafe fn keccak_f1600(state: &mut [u64; LANES]) {
     const { assert!(ROUND_CONSTANTS.len() == 24) };
     let mut lanes = [vdupq_n_u64(0); LANES];
-    for (lane, &word) in lanes.iter_mut().zip(state.iter()) {
-        *lane = vdupq_n_u64(word);
+    for i in 0..LANES {
+        lanes[i] = unsafe { vld1q_dup_u64(&state[i]) };
     }
     for &rc in &ROUND_CONSTANTS {
         unsafe { round(&mut lanes, rc) };
     }
     for (word, &lane) in state.iter_mut().zip(lanes.iter()) {
         *word = vgetq_lane_u64::<0>(lane);
+    }
+}
+
+#[target_feature(enable = "neon,sha3")]
+pub unsafe fn absorb_blocks(state: &mut [u64; LANES], blocks: &[[u8; RATE_BYTES]]) {
+    const { assert!(ROUND_CONSTANTS.len() == 24 && RATE_BYTES == 136) };
+    assert!(!blocks.is_empty());
+    let mut lanes = [vdupq_n_u64(0); LANES];
+    for i in 0..LANES {
+        lanes[i] = unsafe { vld1q_dup_u64(&state[i]) };
+    }
+    for block in blocks {
+        unsafe { xor_full_block_1x(&mut lanes, block) };
+        for &rc in &ROUND_CONSTANTS {
+            unsafe { round(&mut lanes, rc) };
+        }
+    }
+    for (word, &lane) in state.iter_mut().zip(lanes.iter()) {
+        *word = vgetq_lane_u64::<0>(lane);
+    }
+}
+
+#[target_feature(enable = "neon,sha3")]
+pub unsafe fn keccak256_with_key_lanes(key_lanes: &[u64; 4], input: &[u8]) -> [u8; OUT_LEN] {
+    const FIRST_PAYLOAD: usize = RATE_BYTES - 32;
+    const { assert!(FIRST_PAYLOAD == 104 && ROUND_CONSTANTS.len() == 24) };
+    unsafe {
+        let mut a = [vdupq_n_u64(0); LANES];
+        for i in 0..4 {
+            a[i] = vld1q_dup_u64(&key_lanes[i]);
+        }
+        if input.len() < FIRST_PAYLOAD {
+            let mut tail = [0u8; FIRST_PAYLOAD];
+            tail[..input.len()].copy_from_slice(input);
+            tail[input.len()] ^= 0x01;
+            tail[FIRST_PAYLOAD - 1] ^= 0x80;
+            xor_first_payload_1x(&mut a, &tail);
+            for &rc in &ROUND_CONSTANTS[..23] {
+                round(&mut a, rc);
+            }
+            return extract_1_digest(&final_round_row0_2x(&a));
+        }
+        let (head, rest) = input.split_first_chunk::<FIRST_PAYLOAD>().expect("first payload fits");
+        xor_first_payload_1x(&mut a, head);
+        for &rc in &ROUND_CONSTANTS {
+            round(&mut a, rc);
+        }
+        let (blocks, tail) = rest.as_chunks::<RATE_BYTES>();
+        for block in blocks {
+            xor_full_block_1x(&mut a, block);
+            for &rc in &ROUND_CONSTANTS {
+                round(&mut a, rc);
+            }
+        }
+        assert!(tail.len() < RATE_BYTES);
+        let mut last = [0u8; RATE_BYTES];
+        last[..tail.len()].copy_from_slice(tail);
+        last[tail.len()] ^= 0x01;
+        last[RATE_BYTES - 1] ^= 0x80;
+        xor_full_block_1x(&mut a, &last);
+        for &rc in &ROUND_CONSTANTS[..23] {
+            round(&mut a, rc);
+        }
+        extract_1_digest(&final_round_row0_2x(&a))
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "neon,sha3")]
+unsafe fn keccak256_node_pair_3x(key_lanes: &[u64; 4], children: &[[u8; 32]; 6]) -> [[u8; OUT_LEN]; 3] {
+    const { assert!(RATE_BYTES == 136 && OUT_LEN == 32) };
+    unsafe {
+        let mut a = [vdupq_n_u64(0); LANES];
+        let mut s = [0u64; LANES];
+        for i in 0..4 {
+            a[i] = vld1q_dup_u64(&key_lanes[i]);
+            s[i] = key_lanes[i];
+        }
+        (a[4], a[5]) = load_pair2(children[0].as_ptr(), children[2].as_ptr());
+        (a[6], a[7]) = load_pair2(children[0].as_ptr().add(16), children[2].as_ptr().add(16));
+        (a[8], a[9]) = load_pair2(children[1].as_ptr(), children[3].as_ptr());
+        (a[10], a[11]) = load_pair2(children[1].as_ptr().add(16), children[3].as_ptr().add(16));
+        a[12] = vdupq_n_u64(0x01);
+        a[16] = vdupq_n_u64(0x8000_0000_0000_0000);
+        s[4..8].copy_from_slice(&lanes_from_32(&children[4]));
+        s[8..12].copy_from_slice(&lanes_from_32(&children[5]));
+        s[12] = 0x01;
+        s[16] = 0x8000_0000_0000_0000;
+        permute_to_3_digests(&mut a, &mut s)
     }
 }
 
@@ -737,14 +869,101 @@ unsafe fn keccak256_domain_2x(key_lanes: &[u64; 4], in0: &[u8], in1: &[u8]) -> [
     }
 }
 
+#[inline(always)]
+fn xor_full_block_1x_scalar(s: &mut [u64; LANES], block: &[u8; RATE_BYTES]) {
+    for (lane, bytes) in s[..RATE_LANES].iter_mut().zip(block.as_chunks::<8>().0) {
+        *lane ^= u64::from_le_bytes(*bytes);
+    }
+}
+
+#[inline(always)]
+fn load_first_payload_1x_scalar(s: &mut [u64; LANES], block: &[u8; 104]) {
+    for (lane, bytes) in s[4..RATE_LANES].iter_mut().zip(block.as_chunks::<8>().0) {
+        *lane = u64::from_le_bytes(*bytes);
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "neon,sha3")]
+unsafe fn keccak256_domain_3x(
+    key_lanes: &[u64; 4],
+    in0: &[u8],
+    in1: &[u8],
+    in2: &[u8],
+) -> [[u8; OUT_LEN]; 3] {
+    assert!(in0.len() == in1.len() && in0.len() == in2.len());
+    const FIRST_PAYLOAD: usize = RATE_BYTES - 32;
+    const { assert!(FIRST_PAYLOAD == 104) };
+    unsafe {
+        let mut a = [vdupq_n_u64(0); LANES];
+        let mut s = [0u64; LANES];
+        for i in 0..4 {
+            a[i] = vld1q_dup_u64(&key_lanes[i]);
+            s[i] = key_lanes[i];
+        }
+        if in0.len() < FIRST_PAYLOAD {
+            let (mut p0, mut p1, mut p2) = ([0u8; FIRST_PAYLOAD], [0u8; FIRST_PAYLOAD], [0u8; FIRST_PAYLOAD]);
+            p0[..in0.len()].copy_from_slice(in0);
+            p1[..in1.len()].copy_from_slice(in1);
+            p2[..in2.len()].copy_from_slice(in2);
+            p0[in0.len()] ^= 0x01;
+            p1[in1.len()] ^= 0x01;
+            p2[in2.len()] ^= 0x01;
+            p0[FIRST_PAYLOAD - 1] ^= 0x80;
+            p1[FIRST_PAYLOAD - 1] ^= 0x80;
+            p2[FIRST_PAYLOAD - 1] ^= 0x80;
+            load_first_payload_2x(&mut a, &p0, &p1);
+            load_first_payload_1x_scalar(&mut s, &p2);
+            return permute_to_3_digests(&mut a, &mut s);
+        }
+        let (h0, mut r0) = in0.split_first_chunk::<FIRST_PAYLOAD>().expect("first payload");
+        let (h1, mut r1) = in1.split_first_chunk::<FIRST_PAYLOAD>().expect("first payload");
+        let (h2, mut r2) = in2.split_first_chunk::<FIRST_PAYLOAD>().expect("first payload");
+        load_first_payload_2x(&mut a, h0, h1);
+        load_first_payload_1x_scalar(&mut s, h2);
+        permute_3x(&mut a, &mut s);
+        while let (Some((b0, t0)), Some((b1, t1)), Some((b2, t2))) = (
+            r0.split_first_chunk::<RATE_BYTES>(),
+            r1.split_first_chunk::<RATE_BYTES>(),
+            r2.split_first_chunk::<RATE_BYTES>(),
+        ) {
+            xor_full_block_2x(&mut a, b0, b1);
+            xor_full_block_1x_scalar(&mut s, b2);
+            permute_3x(&mut a, &mut s);
+            r0 = t0;
+            r1 = t1;
+            r2 = t2;
+        }
+        assert!(r0.len() < RATE_BYTES);
+        let (mut b0, mut b1, mut b2) = ([0u8; RATE_BYTES], [0u8; RATE_BYTES], [0u8; RATE_BYTES]);
+        b0[..r0.len()].copy_from_slice(r0);
+        b1[..r1.len()].copy_from_slice(r1);
+        b2[..r2.len()].copy_from_slice(r2);
+        b0[r0.len()] ^= 0x01;
+        b1[r1.len()] ^= 0x01;
+        b2[r2.len()] ^= 0x01;
+        b0[RATE_BYTES - 1] ^= 0x80;
+        b1[RATE_BYTES - 1] ^= 0x80;
+        b2[RATE_BYTES - 1] ^= 0x80;
+        xor_full_block_2x(&mut a, &b0, &b1);
+        xor_full_block_1x_scalar(&mut s, &b2);
+        permute_to_3_digests(&mut a, &mut s)
+    }
+}
+
 pub(crate) unsafe fn node_pairs(key_lanes: &[u64; 4], children: &[Digest], out: &mut [Digest]) -> usize {
     assert!(out.len() == children.len().div_ceil(2));
-    let (c2, _) = children.as_chunks::<4>();
-    let (o2, _) = out.split_at_mut(c2.len() * 2);
+    let (c3, rem3) = children.as_chunks::<6>();
+    let (o3, o_rem3) = out.split_at_mut(c3.len() * 3);
+    for (grp, dst) in c3.iter().zip(o3.as_chunks_mut::<3>().0.iter_mut()) {
+        *dst = unsafe { keccak256_node_pair_3x(key_lanes, grp) };
+    }
+    let (c2, _) = rem3.as_chunks::<4>();
+    let (o2, _) = o_rem3.split_at_mut(c2.len() * 2);
     for (grp, dst) in c2.iter().zip(o2.as_chunks_mut::<2>().0.iter_mut()) {
         *dst = unsafe { keccak256_node_pair_2x(key_lanes, grp) };
     }
-    let done = c2.len() * 2;
+    let done = c3.len() * 3 + c2.len() * 2;
     assert!(done <= children.len() / 2);
     done
 }
@@ -756,15 +975,23 @@ pub(crate) unsafe fn hash_batch(
     out: &mut [Digest],
 ) -> usize {
     assert!(inputs.len() == input_len * out.len());
-    let (o2, _) = out.as_chunks_mut::<2>();
+    let (o3, o_rem3) = out.as_chunks_mut::<3>();
     let mut offset = 0;
+    for dst in o3.iter_mut() {
+        let s0 = &inputs[offset..offset + input_len];
+        let s1 = &inputs[offset + input_len..offset + 2 * input_len];
+        let s2 = &inputs[offset + 2 * input_len..offset + 3 * input_len];
+        *dst = unsafe { keccak256_domain_3x(key_lanes, s0, s1, s2) };
+        offset += 3 * input_len;
+    }
+    let (o2, _) = o_rem3.as_chunks_mut::<2>();
     for dst in o2.iter_mut() {
         let s0 = &inputs[offset..offset + input_len];
         let s1 = &inputs[offset + input_len..offset + 2 * input_len];
         *dst = unsafe { keccak256_domain_2x(key_lanes, s0, s1) };
         offset += 2 * input_len;
     }
-    let done = o2.len() * 2;
+    let done = o3.len() * 3 + o2.len() * 2;
     assert!(done <= out.len() && offset == done * input_len);
     done
 }

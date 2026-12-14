@@ -1009,7 +1009,6 @@ unsafe fn compress_chunk_8x(
     }
 }
 
-#[cold]
 #[inline(never)]
 #[target_feature(enable = "neon")]
 unsafe fn keyed_hash_8x_multi(key: &[u32; 8], inputs: &[&[u8]; 8], out: &mut [[u8; OUT_LEN]; 8]) {
@@ -1105,12 +1104,21 @@ pub(crate) unsafe fn hash_parents(key: &[u32; 8], children: &[Digest], out: &mut
     for (grp, dst) in c8.iter().zip(o8.as_chunks_mut::<8>().0.iter_mut()) {
         unsafe { keyed_hash_parent_8x(key, grp, dst) };
     }
-    let (c4, _) = c_rem8.as_chunks::<8>();
-    let (o4, _) = o_rem8.split_at_mut(c4.len() * 4);
+    let (c4, c_rem4) = c_rem8.as_chunks::<8>();
+    let (o4, o_rem4) = o_rem8.split_at_mut(c4.len() * 4);
     for (grp, dst) in c4.iter().zip(o4.as_chunks_mut::<4>().0.iter_mut()) {
         unsafe { keyed_hash_parent_4x(key, grp, dst) };
     }
-    let done = c8.len() * 8 + c4.len() * 4;
+    let mut done = c8.len() * 8 + c4.len() * 4;
+    let rem_pairs = c_rem4.len() / 2;
+    if rem_pairs >= 2 {
+        let mut padded = [[0u8; 32]; 8];
+        padded[..rem_pairs * 2].copy_from_slice(&c_rem4[..rem_pairs * 2]);
+        let mut tmp = [[0u8; OUT_LEN]; 4];
+        unsafe { keyed_hash_parent_4x(key, &padded, &mut tmp) };
+        o_rem4[..rem_pairs].copy_from_slice(&tmp[..rem_pairs]);
+        done += rem_pairs;
+    }
     assert!(done <= children.len() / 2);
     done
 }
@@ -1134,7 +1142,7 @@ pub(crate) unsafe fn hash_batch(
     }
     let mut done = o8.len() * 8;
     if input_len <= CHUNK_LEN {
-        let (o4, _) = o_rem8.as_chunks_mut::<4>();
+        let (o4, o_rem4) = o_rem8.as_chunks_mut::<4>();
         for dst in o4.iter_mut() {
             let slices = std::array::from_fn(|i| {
                 let s = offset + i * input_len;
@@ -1144,6 +1152,19 @@ pub(crate) unsafe fn hash_batch(
             offset += 4 * input_len;
         }
         done += o4.len() * 4;
+        let rem = o_rem4.len();
+        if rem >= 2 {
+            let slices = std::array::from_fn(|i| {
+                let idx = i.min(rem - 1);
+                let s = offset + idx * input_len;
+                &inputs[s..s + input_len]
+            });
+            let mut tmp = [[0u8; OUT_LEN]; 4];
+            unsafe { keyed_hash_4x(key, slices, &mut tmp) };
+            o_rem4.copy_from_slice(&tmp[..rem]);
+            offset += rem * input_len;
+            done += rem;
+        }
     }
     assert!(done <= out.len() && offset == done * input_len);
     done

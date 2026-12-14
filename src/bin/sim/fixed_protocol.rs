@@ -970,3 +970,82 @@ pub fn leaf_scratch_fits() -> Result<(), String> {
         format!("the leaves were streamed, hashed in reduced batches and in whole batches {paths:?} times")
     })
 }
+
+fn check_protocol_verify_serial<F: RsField, H: Hasher>(
+    prng: &mut Prng,
+    num_variables: usize,
+    schedule: &[(usize, usize)],
+    variant: Variant,
+) -> Result<(), String> {
+    let params = parameters::<F>(num_variables, schedule, 0, variant)?;
+    let protocol = Protocol::<F, H>::with_variant(params, variant).map_err(|e| e.to_string())?;
+    let inst = instance::<F, H>(&protocol, prng)?;
+    let before = zo0k::parallel::dispatches();
+    verify(&protocol, &inst).map_err(|e| e.to_string())?;
+    let after = zo0k::parallel::dispatches();
+    ensure(after == before, || {
+        format!("{} {} {variant:?} verify dispatched {} parallel jobs", F::NAME, H::NAME, after - before)
+    })
+}
+
+fn check_r1cs_verify_serial<F: RsField, H: Hasher>(prng: &mut Prng, variant: Variant) -> Result<(), String> {
+    let rows = 1usize << 13;
+    let public_len = 2;
+    let witness_len = rows - public_len;
+    let public_input = vec![F::ONE, F::from_integer(1)];
+    let witness: Vec<F> = uniforms(prng, witness_len);
+    let mut a_entries = Vec::with_capacity(rows);
+    let mut b_entries = Vec::with_capacity(rows);
+    let mut c_entries = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let col = public_len + (r % witness_len);
+        let a_val = F::ONE;
+        let b_val = F::from_integer(1);
+        a_entries.push(r1cs::SparseEntry { row: r, column: col, value: a_val });
+        b_entries.push(r1cs::SparseEntry { row: r, column: 0, value: b_val });
+        c_entries.push(r1cs::SparseEntry { row: r, column: col, value: a_val });
+    }
+    let a = SparseMatrix::new(rows, public_len + witness_len, a_entries).map_err(|e| e.to_string())?;
+    let b = SparseMatrix::new(rows, public_len + witness_len, b_entries).map_err(|e| e.to_string())?;
+    let c = SparseMatrix::new(rows, public_len + witness_len, c_entries).map_err(|e| e.to_string())?;
+    let r1cs_inst = R1cs::new(public_input, witness_len, a, b, c).map_err(|e| e.to_string())?;
+    let num_vars = r1cs_inst.num_variables_for(variant);
+    let params = parameters::<F>(num_vars, &[(5, 1 << 12), (4, 1 << 10)], 0, variant)?;
+    let protocol = Protocol::<F, H>::with_variant(params, variant).map_err(|e| e.to_string())?;
+    let mut rng = Rng::from_seed(prng.seed_bytes());
+    let proof = r1cs::prove(&r1cs_inst, &protocol, &witness, &mut rng).map_err(|e| e.to_string())?;
+    let before = zo0k::parallel::dispatches();
+    r1cs::verify(&r1cs_inst, &protocol, &proof).map_err(|e| e.to_string())?;
+    let after = zo0k::parallel::dispatches();
+    ensure(after == before, || {
+        format!("r1cs {} {} {variant:?} verify dispatched {} parallel jobs", F::NAME, H::NAME, after - before)
+    })
+}
+
+pub fn verifier_is_single_threaded() -> Result<(), String> {
+    let _guard = ThreadsGuard::set(4);
+    let mut prng = Prng::new(0x5eed_0109);
+    let prove_before = zo0k::parallel::dispatches();
+    check_protocol_verify_serial::<Gf2_256, Blake3>(
+        &mut prng,
+        14,
+        &[(5, 1 << 12), (4, 1 << 10)],
+        Variant::ZeroKnowledge,
+    )?;
+    check_protocol_verify_serial::<Gf2_256, Blake3>(&mut prng, 14, &[(6, 1 << 12)], Variant::Baseline)?;
+    check_protocol_verify_serial::<Gf2_128, Keccak256>(
+        &mut prng,
+        13,
+        &[(4, 1 << 11), (4, 1 << 9)],
+        Variant::ZeroKnowledge,
+    )?;
+    check_r1cs_verify_serial::<Gf2_256, Blake3>(&mut prng, Variant::ZeroKnowledge)?;
+    check_r1cs_verify_serial::<Gf2_256, Blake3>(&mut prng, Variant::Baseline)?;
+    let prove_after = zo0k::parallel::dispatches();
+    if zo0k::parallel::threads() > 1 {
+        ensure(prove_after > prove_before, || {
+            "parallel dispatch counter did not advance during multi-threaded proving".into()
+        })?;
+    }
+    Ok(())
+}

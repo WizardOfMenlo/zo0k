@@ -52,8 +52,9 @@ impl Keccak256 {
             absorb_block(&mut self.state, &block);
             self.buffer_len = 0;
         }
-        while let Some((block, rest)) = input.split_first_chunk::<RATE_BYTES>() {
-            absorb_block(&mut self.state, block);
+        let (blocks, rest) = input.as_chunks::<RATE_BYTES>();
+        if !blocks.is_empty() {
+            kernel::absorb_blocks(Isa::detect(), &mut self.state, blocks);
             input = rest;
         }
         assert!(input.len() < RATE_BYTES);

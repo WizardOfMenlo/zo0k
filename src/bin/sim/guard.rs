@@ -272,6 +272,7 @@ fn updates<F: RsField + Plain>(run: &mut Run, isa: Isa, len: usize) {
     kernels::eq_extend(isa, a, b, x);
     say("add_scaled_slice");
     kernels::add_scaled_slice(isa, a, b, s);
+    kernels::add_scaled_slice(isa, a, b, narrow);
     say("add_scaled_4_slice");
     kernels::add_scaled_4_slice(isa, a, [&*b, &*c, &*d, &*e], [x, s, x, s]);
     say("scale_slice");
@@ -281,6 +282,9 @@ fn updates<F: RsField + Plain>(run: &mut Run, isa: Isa, len: usize) {
     say("add_powers_slice");
     kernels::add_powers_slice(isa, a, x, s);
     kernels::add_powers_slice(isa, a, narrow, s);
+    say("add_powers_next");
+    black_box(kernels::add_powers_next(isa, a, x, s));
+    black_box(kernels::add_powers_next(isa, a, narrow, s));
     say("xor_slice");
     kernels::xor_slice(isa, a, b);
     black_box((&*a, &*b));
@@ -343,7 +347,15 @@ fn codes<F: RsField + Plain>(run: &mut Run, isa: Isa, len: usize) {
     }
     let values = a.slice::<F>(len);
     kernels::add_transposed_queries(isa, profile, values, queries);
-    black_box(&*values);
+    say("evaluate_at_batch");
+    let qlen = len.min(16);
+    let mut eval_pos = [0usize; 16];
+    for (idx, pos) in eval_pos[..qlen].iter_mut().enumerate() {
+        *pos = (idx * 37) % POSITIONS;
+    }
+    let eval_out = d.slice::<F>(qlen);
+    kernels::evaluate_at_batch(isa, profile, values, &eval_pos[..qlen], eval_out);
+    black_box((&*values, &*eval_out));
     assert!(values.len() == len && queries.len() <= QUERIES_MAX);
 }
 
@@ -397,8 +409,12 @@ fn long_inputs<H: Hasher>(run: &mut Run, isa: Isa) {
     let [a, ..] = regions;
     for len in LONG_INPUT_LENS_BYTES {
         assert!(len > LEN_MAX && len <= REGION_BYTES);
+        let bytes = a.slice::<u8>(len);
         announce(calls, format_args!("hash of {len} bytes with {} {side} on {isa}", H::NAME));
-        black_box(kernels::hash::<H>(isa, Domain::Transcript, a.slice::<u8>(len)));
+        black_box(kernels::hash::<H>(isa, Domain::Transcript, bytes));
+        let mut streamed = H::new(Domain::Transcript);
+        streamed.update(bytes);
+        black_box(streamed.finalize());
     }
 }
 

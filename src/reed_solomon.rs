@@ -77,6 +77,9 @@ const MIN_PIECE: usize = 1 << 13;
 const RADIX8_OUTER_MIN: usize = 64;
 const TRANSPOSE_MIN_LEN: usize = 4096;
 const TRANSPOSE_MIN_QUERIES: usize = 12;
+const PRUNED_EVAL_MIN_LEN: usize = 32;
+const PRUNED_EVAL_MIN_QUERIES: usize = 8;
+const STACK_EVAL_POINTS_MAX: usize = 256;
 
 #[inline(always)]
 fn is_same<A: 'static, B: 'static>() -> bool {
@@ -159,6 +162,40 @@ pub(crate) fn evaluate_at_rs<F: RsField>(coefficients: &[F], index: usize, isa: 
         return cast_val(evaluate_at_with(cast_slice::<F, Gf2_256>(coefficients), index, isa));
     }
     F::evaluate_at(coefficients, index)
+}
+
+pub(crate) fn evaluate_at_batch_rs<F: RsField>(
+    coefficients: &[F],
+    positions: &[usize],
+    out: &mut [F],
+    isa: Isa,
+    profile: CacheProfile,
+) {
+    assert_eq!(positions.len(), out.len());
+    assert!(isa.is_supported() && profile.is_valid());
+    if is_same::<F, Gf2_128>() {
+        evaluate_at_batch_with(
+            cast_slice::<F, Gf2_128>(coefficients),
+            positions,
+            cast_slice_mut::<F, Gf2_128>(out),
+            isa,
+            profile,
+        );
+        return;
+    }
+    if is_same::<F, Gf2_256>() {
+        evaluate_at_batch_with(
+            cast_slice::<F, Gf2_256>(coefficients),
+            positions,
+            cast_slice_mut::<F, Gf2_256>(out),
+            isa,
+            profile,
+        );
+        return;
+    }
+    for (&pos, dst) in positions.iter().zip(out.iter_mut()) {
+        *dst = F::evaluate_at(coefficients, pos);
+    }
 }
 
 pub(crate) fn add_transposed_queries_rs<F: RsField>(
@@ -2470,4 +2507,198 @@ pub(crate) fn add_transposed_queries_with<F: BinaryField>(
         });
     }
     assert_eq!(combined.len(), n);
+}
+
+fn evaluate_pruned_coset<F: BinaryField>(
+    values: &mut [F],
+    start: usize,
+    queries: &[(usize, usize)],
+    out: &mut [F],
+    exec: RsExec,
+) {
+    let size = values.len();
+    assert!(size >= 1 && size.is_power_of_two() && start.is_multiple_of(size));
+    if queries.is_empty() {
+        return;
+    }
+    assert!(queries[0].0 >= start && queries[queries.len() - 1].0 < start + size);
+    if size == 1 {
+        let value = values[0];
+        for &(_, orig_idx) in queries {
+            out[orig_idx] = value;
+        }
+        return;
+    }
+    if size <= exec.profile.fft_l1_block_len::<F>() && queries.len() * 4 >= size {
+        evaluate_l1(values, start, exec);
+        for &(pos, orig_idx) in queries {
+            out[orig_idx] = values[pos - start];
+        }
+        return;
+    }
+    let half = size / 2;
+    let mid = start + half;
+    let split = queries.partition_point(|&(pos, _)| pos < mid);
+    let twiddle = Domain::get().point(start / half);
+    let (lo, hi) = values.split_at_mut(half);
+    if split == queries.len() {
+        if twiddle == 1 {
+            gf2::xor_slice(exec.isa, lo, hi);
+        } else if twiddle != 0 {
+            gf2::add_scaled_slice(exec.isa, lo, hi, F::from_base(twiddle));
+        }
+        evaluate_pruned_coset(lo, start, queries, out, exec);
+    } else if split == 0 {
+        let w1 = twiddle ^ 1;
+        if w1 == 1 {
+            gf2::xor_slice(exec.isa, lo, hi);
+        } else if w1 != 0 {
+            gf2::add_scaled_slice(exec.isa, lo, hi, F::from_base(w1));
+        }
+        evaluate_pruned_coset(lo, mid, queries, out, exec);
+    } else {
+        gf2::butterfly_slice(exec.isa, lo, hi, twiddle);
+        evaluate_pruned_coset(lo, start, &queries[..split], out, exec);
+        evaluate_pruned_coset(hi, mid, &queries[split..], out, exec);
+    }
+}
+
+fn evaluate_pruned_radix8_coset<F: BinaryField>(
+    novel_low: &[F],
+    novel_high: &[F],
+    buf: &mut Vec<F>,
+    coset: usize,
+    cs: &[(usize, usize)],
+    out: &mut [F],
+    exec: RsExec,
+) {
+    let half = novel_low.len();
+    let e = half / 8;
+    let start = coset * half;
+    let last_oct = (cs[cs.len() - 1].0 - start) / e;
+    let octants = last_oct + 1;
+    assert!(half >= RADIX8_OUTER_MIN && (1..=8).contains(&octants));
+    assert!(cs[0].0 >= start && cs[cs.len() - 1].0 < start + half);
+    let domain = Domain::get();
+    let w_eff = domain.point(coset);
+    let (w4, w2, w1) = domain.radix8_twiddles(start, e);
+    buf.clear();
+    let need = octants * e;
+    gf2::copy_half_radix8_partial_uninit(
+        exec.isa,
+        novel_low,
+        novel_high,
+        &mut buf.spare_capacity_mut()[..need],
+        octants,
+        w_eff,
+        w4,
+        w2,
+        w1,
+    );
+    unsafe { buf.set_len(need) };
+    let mut off = 0;
+    for k in 0..octants {
+        let oct_end = start + (k + 1) * e;
+        let next = off + cs[off..].partition_point(|&(pos, _)| pos < oct_end);
+        if next > off {
+            evaluate_pruned_coset(&mut buf[k * e..(k + 1) * e], start + k * e, &cs[off..next], out, exec);
+        }
+        off = next;
+    }
+    assert_eq!(off, cs.len());
+}
+
+fn evaluate_at_batch_pruned<F: BinaryField>(
+    coefficients: &[F],
+    sorted: &[(usize, usize)],
+    cosets: &[(usize, usize, usize)],
+    half: usize,
+    out: &mut [F],
+    exec: RsExec,
+) {
+    let count = coefficients.len();
+    assert!(half >= 1 && half.is_power_of_two() && half <= count && count <= 2 * half);
+    assert!(!cosets.is_empty() && sorted.len() == out.len());
+    let mut novel = coefficients.to_vec();
+    if count == half {
+        to_novel_basis_pow2(&mut novel, false, exec);
+    } else {
+        to_novel_basis_slice(&mut novel, 2 * half, false, exec);
+    }
+    let (novel_low, novel_high) = novel.split_at(half);
+    let domain = Domain::get();
+    let mut buf: Vec<F> = Vec::with_capacity(half);
+    for &(coset, s0, s1) in cosets {
+        let cs = &sorted[s0..s1];
+        let start = coset * half;
+        if half >= RADIX8_OUTER_MIN {
+            let e = half / 8;
+            let mut oct_mask = 0u8;
+            for &(pos, _) in cs {
+                oct_mask |= 1u8 << ((pos - start) / e);
+            }
+            if oct_mask.count_ones() >= 4 {
+                evaluate_pruned_radix8_coset(novel_low, novel_high, &mut buf, coset, cs, out, exec);
+                continue;
+            }
+        }
+        let w_eff = domain.point(coset);
+        buf.clear();
+        let spare = &mut buf.spare_capacity_mut()[..half];
+        if w_eff == 0 || novel_high.is_empty() {
+            copy_to_uninit(spare, novel_low);
+        } else {
+            gf2::copy_half_uninit(exec.isa, novel_low, novel_high, spare, w_eff);
+        }
+        unsafe { buf.set_len(half) };
+        evaluate_pruned_coset(&mut buf, start, cs, out, exec);
+    }
+}
+
+pub(crate) fn evaluate_at_batch_with<F: BinaryField>(
+    coefficients: &[F],
+    positions: &[usize],
+    out: &mut [F],
+    isa: Isa,
+    profile: CacheProfile,
+) {
+    assert_eq!(positions.len(), out.len());
+    assert!(positions.iter().all(|&pos| (pos as u64) < MAX_DOMAIN_SIZE));
+    if positions.is_empty() {
+        return;
+    }
+    let count = coefficients.len();
+    if count == 0 {
+        out.fill(F::ZERO);
+        return;
+    }
+    if count == 1 {
+        out.fill(coefficients[0]);
+        return;
+    }
+    if count >= PRUNED_EVAL_MIN_LEN && positions.len() >= PRUNED_EVAL_MIN_QUERIES {
+        let half = if count.is_power_of_two() { count } else { count.next_power_of_two() / 2 };
+        let mut sorted: Vec<(usize, usize)> =
+            positions.iter().enumerate().map(|(idx, &pos)| (pos, idx)).collect();
+        sorted.sort_unstable_by_key(|&(pos, _)| pos);
+        let cosets = group_coset_ranges(&sorted, half);
+        if positions.len() >= 2 * cosets.len() {
+            let exec = RsExec { isa, profile };
+            evaluate_at_batch_pruned(coefficients, &sorted, &cosets, half, out, exec);
+            return;
+        }
+    }
+    let domain = Domain::get();
+    let mut stack_points = [0u128; STACK_EVAL_POINTS_MAX];
+    let mut heap_points = Vec::new();
+    let points: &mut [u128] = if positions.len() <= STACK_EVAL_POINTS_MAX {
+        &mut stack_points[..positions.len()]
+    } else {
+        heap_points.resize(positions.len(), 0u128);
+        &mut heap_points
+    };
+    for (dst, &pos) in points.iter_mut().zip(positions) {
+        *dst = domain.point(pos);
+    }
+    gf2::eval_horner_base_batch(isa, coefficients, points, out);
 }
