@@ -47,18 +47,19 @@ median times the report lists the time of every repeat in
 `commit_seconds_each`, `prove_seconds_each` and `verify_seconds_each`. Every
 command takes `--field gf2_256|gf2_128` and `--hash blake3|keccak256`, and
 `--threads N` limits the worker threads; zo0k warns on stderr when N exceeds
-the CPUs available to the process. Pass `--serial-verifier` to
-`bench`, `verify`, `r1cs-bench`, or `r1cs-verify` to run verification on the
-calling thread, without changing SIMD, prover threading, or the proof format.
-For example, `zo0k --threads 8 bench --paper polylog-20 --serial-verifier`
-reports `threads: 8` and `verifier_threads: 1`. Pass `--no-zk` to `bench`,
+the CPUs available to the process. Verification always runs on the calling
+thread (`verifier_is_single_threaded` in `sim` checks that verification
+dispatches no worker jobs). `--serial-verifier` is still accepted on
+`bench`, `verify`, `r1cs-bench`, and `r1cs-verify` and reports
+`verifier_threads: 1`, without changing SIMD, prover threading, or the proof
+format. Pass `--no-zk` to `bench`,
 `r1cs-bench`, `r1cs-verify`, `analyze`, or `search` to run the non-ZK baseline
 protocol (`Variant::Baseline`) without row seeds, sumcheck masks, code-switch
 auxiliary/pad blocks, base-case masks, or R1CS reduction masks; `verify` reads
 the variant from `statement.json`. Library users can construct the baseline
 protocol with `Protocol::with_variant(parameters, Variant::Baseline)` and
-`Parameters::standard_for(..., Variant::Baseline, ...)`, and wrap a
-synchronous verification in `zo0k::parallel::with_single_thread`; the limit
+`Parameters::standard_for(..., Variant::Baseline, ...)`, and wrap any
+synchronous call in `zo0k::parallel::with_single_thread`; the limit
 applies only to that call on the current thread. Run `zo0k help` for all options.
 
 Building needs Rust 1.90 or later and a 64-bit or 32-bit target; a 32-bit
@@ -361,20 +362,20 @@ and `Parameters::standard` a whole schedule.
 
 ## Performance
 
-Median times on an Apple M4 Max with 16 threads, for rows of the paper's
-tables. Proving includes 24 bits of proof of work per stage, which takes most
-of the proving time on small tables.
+Median times on an Apple M4 Max (commit and prove on 16 threads, verify on
+one thread), for rows of the paper's tables. Proving includes 24 bits of proof
+of work per stage, which takes most of the proving time on small tables.
 
 | Row | Table | Commit | Prove | Verify | Argument |
 |---|---|---|---|---|---|
-| `sublinear-20` | 32 MiB | 0.011 s | 0.011 s | 0.71 ms | 544 KiB |
-| `polylog-20` | 32 MiB | 0.011 s | 0.058 s | 0.38 ms | 125 KiB |
-| `polylog-24` | 512 MiB | 0.19 s | 0.12 s | 0.44 ms | 165 KiB |
-| `polylog-26` | 2 GiB | 0.86 s | 0.34 s | 0.46 ms | 182 KiB |
+| `sublinear-20` | 32 MiB | 0.011 s | 0.011 s | 0.69 ms | 544 KiB |
+| `polylog-20` | 32 MiB | 0.011 s | 0.058 s | 0.34 ms | 125 KiB |
+| `polylog-24` | 512 MiB | 0.19 s | 0.12 s | 0.37 ms | 165 KiB |
+| `polylog-26` | 2 GiB | 0.86 s | 0.34 s | 0.38 ms | 182 KiB |
 
 With Keccak-256, on `polylog-20` and `polylog-24`, committing takes about half
-again as long, verifying about twice as long, and proving about three to five
-times as long.
+again as long, verifying about 1.6 times as long, and proving about three to
+five times as long.
 
 With `--gpu` the 40-core GPU of that machine accelerates proofs of work and
 large Merkle commitments (double-buffered over pre-pinned shared staging).
@@ -631,7 +632,7 @@ The gains are over the first build of this code that ran on wasm32, with a
 bit-serial carry-less multiplication and scalar hashes, run alternately with
 the current build. That module is not in the repository: the gain columns are
 not gated, not reproducible from the repository. Verifying takes 1.5 ms over
-`GF(2^256)` and 0.9 ms over `GF(2^128)` with BLAKE3 on the M4 Max in node,
+`GF(2^256)` and 0.8 ms over `GF(2^128)` with BLAKE3 on the M4 Max in node,
 and 2.8 ms and 1.6 ms on the EPYC 9965.
 
 The same `GF(2^256)` row with BLAKE3 in node on each CPU, with the slowdown of
@@ -720,7 +721,7 @@ target can address`: for the standard parameters from `2^24` entries over
 `GF(2^256)` and from `2^25` over `GF(2^128)`. That sum is a lower bound
 on what the prover holds: parameters that pass it can still exhaust the
 memory, and then the module traps. The verifier has no such check. It holds
-the proof, a copy of every column it opens, a table of `2^folding` elements
+the proof, one column buffer at a time, a table of `2^folding` elements
 and a scratch for the leaves it hashes, each of them up to the size of the
 proof. A proof of 512 MiB that opens one column of `2^24` elements of
 `GF(2^256)` is rejected as an invalid proof, and the gate runs that case; a
