@@ -200,7 +200,6 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
     let witness =
         elements::<F>(&json::parse(&fs::read(matches.path("witness").ok_or("missing witness")?)?)?)?;
     let repeats = matches.count("repeats").ok_or("missing repeats")?;
-    let serial_verifier = matches.flag("serial-verifier");
     let soundness = r1cs::round_soundness(&system, &protocol)?;
     let mut rng = Rng::from_entropy();
     let mut samples = BenchSamples::with_capacity(repeats);
@@ -209,7 +208,7 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
         let start = Instant::now();
         let proof = r1cs::prove(&system, &protocol, &witness, &mut rng)?;
         let prover_seconds = start.elapsed().as_secs_f64();
-        let verified = crate::with_verifier(serial_verifier, || verify_timed(&system, &protocol, &proof))?;
+        let verified = verify_timed(&system, &protocol, &proof)?;
         samples.push(prover_seconds, &verified, proof.0.len());
         if i + 1 == repeats {
             last = Some((proof, verified.alpha, verified.folding_challenges));
@@ -219,15 +218,11 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
     if let Some(path) = out {
         OpenOptions::new().create_new(true).write(true).open(path)?.write_all(&proof.0)?;
     }
-    let verifier_threads = crate::with_verifier(serial_verifier, zo0k::parallel::threads);
-    assert!(!serial_verifier || verifier_threads == 1);
-    assert!(zo0k::parallel::threads() >= verifier_threads);
     let report = object([
         ("field", F::NAME.to_json()),
         ("hash", H::NAME.to_json()),
         ("variant", protocol.variant().to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
-        ("verifier_threads", verifier_threads.to_json()),
         ("isa", protocol.cpu().isa().name().to_json()),
         ("gpu", gpu.name().to_json()),
         ("gpu_dispatches", gpu.proof_dispatches().to_json()),
@@ -256,19 +251,16 @@ pub fn bench<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
 }
 
 pub fn verify<F: RsField, H: Hasher>(matches: &Matches) -> Result<()> {
-    let serial_verifier = matches.flag("serial-verifier");
-    assert!(!serial_verifier || zo0k::parallel::threads() == 1);
     let system = instance::<F>(&matches.path("instance").ok_or("missing instance")?)?;
     let protocol = protocol::<F, H>(&system, matches)?;
     let proof = Proof(fs::read(matches.path("proof").ok_or("missing proof")?)?);
     let soundness = r1cs::round_soundness(&system, &protocol)?;
     let verified = verify_timed(&system, &protocol, &proof)?;
-    let verifier_threads = zo0k::parallel::threads();
-    assert!(!serial_verifier || verifier_threads == 1);
+    assert!(soundness.total_bits > 0.0);
+    assert!(!verified.alpha.is_empty());
     let report = object([
         ("verified", Value::Bool(true)),
         ("variant", protocol.variant().to_json()),
-        ("verifier_threads", verifier_threads.to_json()),
         ("isa", protocol.cpu().isa().name().to_json()),
         ("opening_round_soundness_bits", soundness.opening_bits.to_json()),
         ("r1cs_reduction_round_soundness_bits", soundness.reduction_bits.to_json()),

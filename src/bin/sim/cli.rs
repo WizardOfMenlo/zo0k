@@ -615,87 +615,6 @@ fn isa_flag_r1cs(scratch: &Scratch) -> Result<(), String> {
     ensure(verified.text(&["isa"])? == "portable", || "r1cs-verify --isa portable reports another isa".into())
 }
 
-pub fn serial_verifier() -> Result<(), String> {
-    let scratch = Scratch::new("serial-verifier");
-    let out = scratch.text();
-    let base = ["--threads", "3", "bench", "--num-variables", "8", "--security", "30"];
-    let report =
-        document(&succeeds(&[&base[..], &["--repeats", "2", "--serial-verifier", "--out", out]].concat())?)?;
-    ensure(report.number(&["threads"])? == 3.0, || "serial verifier changes the prover thread count".into())?;
-    ensure(report.number(&["verifier_threads"])? == 1.0, || {
-        "serial verifier ignores its thread limit".into()
-    })?;
-    let parallel_report = document(&succeeds(&[&base[..], &["--repeats", "1"]].concat())?)?;
-    ensure(parallel_report.number(&["threads"])? == 3.0, || "bench changes its thread count".into())?;
-    ensure(parallel_report.number(&["verifier_threads"])? == 3.0, || {
-        "parallel bench reports wrong verifier_threads".into()
-    })?;
-    succeeds(&["--threads", "3", "verify", out, "--serial-verifier"])?;
-    succeeds(&["--threads", "3", "verify", out])?;
-    fails(&["--serial-verifier", "bench", "--num-variables", "8"])?;
-    fails(&["analyze", "--num-variables", "8", "--serial-verifier"])?;
-    fails(&["bench", "--num-variables", "8", "--serial-verifier=true"])?;
-    fails(&["verify", out, "--serial-verifier", "--serial-verifier"])?;
-    let path = scratch.0.join("proof.bin");
-    let mut proof = fs::read(&path).map_err(|e| e.to_string())?;
-    ensure(!proof.is_empty(), || "the saved proof is empty".into())?;
-    proof.pop();
-    fs::write(path, &proof).map_err(|e| e.to_string())?;
-    fails(&["--threads", "3", "verify", out, "--serial-verifier"])?;
-    serial_verifier_r1cs(&scratch)
-}
-
-fn serial_verifier_r1cs(scratch: &Scratch) -> Result<(), String> {
-    let proof_path = scratch.0.join("r1cs.bin");
-    let proof = proof_path.to_str().ok_or("non-UTF-8 proof path")?;
-    let data = Path::new(ROOT).join("examples/r1cs");
-    let instance = data.join("instance.json");
-    let instance = instance.to_str().ok_or("non-UTF-8 instance path")?;
-    let witness = data.join("witness.json");
-    let witness = witness.to_str().ok_or("non-UTF-8 witness path")?;
-    let bench_base = [
-        "--threads",
-        "3",
-        "r1cs-bench",
-        "--instance",
-        instance,
-        "--witness",
-        witness,
-        "--security",
-        "24",
-        "--repeats",
-        "1",
-    ];
-    let serial_bench =
-        document(&succeeds(&[&bench_base[..], &["--serial-verifier", "--out", proof]].concat())?)?;
-    ensure(serial_bench.number(&["threads"])? == 3.0, || {
-        "r1cs-bench --serial-verifier changes prover threads".into()
-    })?;
-    ensure(serial_bench.number(&["verifier_threads"])? == 1.0, || {
-        "r1cs-bench --serial-verifier ignores verifier limit".into()
-    })?;
-    let parallel_bench = document(&succeeds(&bench_base)?)?;
-    ensure(parallel_bench.number(&["verifier_threads"])? == 3.0, || {
-        "r1cs-bench reports wrong parallel verifier_threads".into()
-    })?;
-    let verify_base =
-        ["--threads", "3", "r1cs-verify", "--instance", instance, "--proof", proof, "--security", "24"];
-    let serial_verify = document(&succeeds(&[&verify_base[..], &["--serial-verifier"]].concat())?)?;
-    ensure(serial_verify.number(&["verifier_threads"])? == 1.0, || {
-        "r1cs-verify --serial-verifier ignores verifier limit".into()
-    })?;
-    let parallel_verify = document(&succeeds(&verify_base)?)?;
-    ensure(parallel_verify.number(&["verifier_threads"])? == 3.0, || {
-        "r1cs-verify reports wrong parallel verifier_threads".into()
-    })?;
-    let mut bytes = fs::read(&proof_path).map_err(|e| e.to_string())?;
-    ensure(!bytes.is_empty(), || "the saved R1CS proof is empty".into())?;
-    bytes.pop();
-    fs::write(&proof_path, &bytes).map_err(|e| e.to_string())?;
-    fails(&[&verify_base[..], &["--serial-verifier"]].concat())?;
-    Ok(())
-}
-
 pub fn bench_with_keccak() -> Result<(), String> {
     let scratch = Scratch::new("keccak");
     let out = scratch.text();
@@ -1060,7 +979,7 @@ fn no_zk_r1cs(scratch: &Scratch) -> Result<(), String> {
         "non-ZK R1CS proof is not smaller than ZK".into()
     })?;
     let verify_base = ["r1cs-verify", "--instance", instance, "--proof", base_proof, "--security", "24"];
-    let verified = document(&succeeds(&[&verify_base[..], &["--no-zk", "--serial-verifier"]].concat())?)?;
+    let verified = document(&succeeds(&[&verify_base[..], &["--no-zk"]].concat())?)?;
     ensure(verified.text(&["variant"])? == "baseline", || "r1cs-verify --no-zk wrong variant".into())?;
     fails(&verify_base)?;
     fails(&["r1cs-verify", "--instance", instance, "--proof", zk_proof, "--security", "24", "--no-zk"])?;
@@ -1124,13 +1043,11 @@ pub fn no_zk() -> Result<(), String> {
         "--repeats",
         "2",
         "--no-zk",
-        "--serial-verifier",
         "--out",
         base_text,
     ])?)?;
     ensure(zk_report.text(&["variant"])? == "zero_knowledge", || "zk bench variant".into())?;
     ensure(base_report.text(&["variant"])? == "baseline", || "no-zk bench variant".into())?;
-    ensure(base_report.number(&["verifier_threads"])? == 1.0, || "no-zk serial verifier threads".into())?;
     ensure(base_report.number(&["soundness_bits"])? >= 30.0, || "no-zk soundness".into())?;
     ensure(base_report.number(&["argument_bytes"])? < zk_report.number(&["argument_bytes"])?, || {
         "no-zk argument is not smaller than zk".into()

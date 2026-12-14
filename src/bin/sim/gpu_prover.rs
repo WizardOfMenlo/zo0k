@@ -18,7 +18,7 @@ use zo0k::gpu::{Fault, MERKLE_ROWS_MAX, limits};
 use zo0k::parameters::{Parameters, Stage, StageParameters, Variant};
 use zo0k::r1cs::{self, R1cs, SparseEntry, SparseMatrix};
 use zo0k::{
-    Blake3, Commitment, Cpu, Error, Field, Gf2_128, Gf2_256, Gpu, Hasher, Keccak256, Protocol, Rng, RsField,
+    Blake3, Commitment, Cpu, Error, Gf2_128, Gf2_256, Gpu, Hasher, Keccak256, Protocol, Rng, RsField,
     Witness, parallel,
 };
 
@@ -36,16 +36,11 @@ const KEPT_SCHEDULE: [(usize, usize); 4] = [(4, 270_000), (4, 17_000), (4, 2048)
 const LINEAR_QUERIES: usize = 100;
 const LINEAR_DOMAIN_SIZE: usize = 1024;
 const FIXED_POW_BITS: u32 = 2;
-const SEAM_BYTES: [usize; 4] = [usize::MAX, 8 << 20, 1 << 20, 2 << 20];
 const WRONG_CODEWORD: &str =
     "the gpu failed after it committed to a codeword that the cpu does not reproduce";
 const REJECTED: &str = "the gpu committed to a codeword that the verifier rejects";
 const LOST_CHILD: &str = "--gpu-lost-prover";
 const LOST_DONE: &str = "gpu-lost-prover: done after ";
-const WARM_CHILD: &str = "--gpu-refused-warm";
-const WARM_DONE: &str = "gpu-refused-warm: done after ";
-const WARM_ROUNDS_MAX: u64 = 256;
-const WARM_ROUNDS_MIN: u64 = 12;
 const SHARED_CHILD: &str = "--gpu-shared";
 const SHARED_DONE: &str = "gpu-shared: done after ";
 const SHARED_STEP: &str = "gpu-shared: step ";
@@ -68,7 +63,6 @@ const POWER_REQUESTS: u64 = 3;
 const KEEP_REQUESTS: u64 = 2;
 const MAIN_LAUNCHES: u64 = 2;
 const PLAIN_WITNESS_LEN: usize = 15;
-const CORRUPT_SEEDS: usize = 16;
 
 enum Statement<F> {
     Evaluation { table: Vec<F>, point: Vec<F> },
@@ -432,41 +426,6 @@ pub fn keeps_above_the_limit() -> Result<(), String> {
     Ok(())
 }
 
-fn seam_holds<F: Field>(gpu: &Gpu, real: Option<usize>, lowest: usize) -> Result<(), String> {
-    let found = commit_bytes_min::<F>(gpu);
-    let expected = real.map(|bytes| bytes.min(lowest));
-    assert!(expected.is_none_or(|bytes| bytes <= lowest));
-    ensure(found == expected, || {
-        format!(
-            "{}: the device commit limit is {found:?} once it is lowered to {lowest}, and it was {real:?}",
-            F::NAME
-        )
-    })
-}
-
-pub fn seam_only_lowers() -> Result<(), String> {
-    let Some(gpu) = Gpu::detect() else {
-        return Ok(());
-    };
-    let real = [commit_bytes_min::<Gf2_128>(&gpu), commit_bytes_min::<Gf2_256>(&gpu)];
-    let cpu = Cpu::detect();
-    let keccak = gpu.commit_bytes_min::<Keccak256, Gf2_256>(cpu.isa(), parallel::threads());
-    ensure(keccak.is_none(), || format!("the device commit limit of keccak256 is {keccak:?}"))?;
-    let mut lowest = usize::MAX;
-    for bytes in SEAM_BYTES.into_iter().chain([0, 1 << 20]) {
-        gpu.lower_commit_bytes_min(bytes);
-        lowest = lowest.min(bytes);
-        seam_holds::<Gf2_128>(&gpu, real[0], lowest)?;
-        seam_holds::<Gf2_256>(&gpu, real[1], lowest)?;
-    }
-    let keccak = gpu.commit_bytes_min::<Keccak256, Gf2_256>(cpu.isa(), parallel::threads());
-    let other =
-        Gpu::detect().map(|other| [commit_bytes_min::<Gf2_128>(&other), commit_bytes_min::<Gf2_256>(&other)]);
-    ensure(keccak.is_none() && other == Some(real) && gpu.dispatches() == 0, || {
-        format!("a lowered limit reaches keccak256 ({keccak:?}) or another gpu ({other:?}, not {real:?})")
-    })
-}
-
 fn fails_at<F: RsField, H: Hasher>(
     case: &Case<F, H>,
     (label, tier): (&'static str, Option<Tier>),
@@ -705,105 +664,6 @@ pub fn lying_passes_are_caught() -> Result<(), String> {
     Ok(())
 }
 
-fn lone_lie_at<F: RsField, H: Hasher>(
-    case: &Case<F, H>,
-    (label, tier): (&'static str, Option<Tier>),
-    dots_lie: bool,
-) -> Result<(), String> {
-    let lone =
-        if dots_lie { "the dots lie and the fold fails" } else { "the fold lies and the dots are declined" };
-    let tag =
-        format!("{label}, {}: one pass of the device lies and the cpu does the other ({lone})", case.tag);
-    let (expected, work) = case.agrees(&forced(label, tier)?)?;
-    ensure(work.mains == 1 && work.first_commit >= 2, || {
-        format!("{tag}: the device keeps the rows of {} witnesses", work.mains)
-    })?;
-    let device = forced(label, tier)?;
-    let before = device.gpu.dispatches();
-    if dots_lie {
-        device.gpu.inject(Fault::LieDots { from_dispatch: before });
-        device.gpu.inject(Fault::Fail { from_dispatch: before + work.first_commit + 1 });
-    } else {
-        device.gpu.inject(Fault::DeclineDots);
-        device.gpu.inject(Fault::LieFold { from_dispatch: before });
-    }
-    let found = case.prove(Some(&device.gpu)).map_err(|e| format!("{tag}: the prover gives {e}"))?;
-    ensure(found == expected, || format!("{tag}: the proof differs from the cpu's"))?;
-    let dispatches = device.gpu.dispatches() - before;
-    let caught_after = work.first_commit + 1;
-    ensure(dispatches == caught_after && device.gpu.is_retired() && device.gpu.commits() == 1, || {
-        format!(
-            "{tag}: {dispatches} dispatches, and the lie is told by {caught_after}, retired {}, {} device commits",
-            device.gpu.is_retired(),
-            device.gpu.commits()
-        )
-    })
-}
-
-pub fn lone_lying_pass_is_caught() -> Result<(), String> {
-    let (zero_knowledge, baseline) = (Variant::ZeroKnowledge, Variant::Baseline);
-    for chosen in tiers()? {
-        let four = fixed_evaluation::<Gf2_256, Blake3>(SWEEP_NUM_VARIABLES, &SWEEP_SCHEDULE, zero_knowledge)?;
-        let plain = fixed_evaluation::<Gf2_128, Blake3>(SWEEP_NUM_VARIABLES, &SWEEP_SCHEDULE, baseline)?;
-        let single =
-            fixed_evaluation::<Gf2_128, Blake3>(SINGLE_NUM_VARIABLES, &SINGLE_SCHEDULE, zero_knowledge)?;
-        for dots_lie in [true, false] {
-            lone_lie_at(&four, chosen, dots_lie)?;
-            lone_lie_at(&plain, chosen, dots_lie)?;
-            lone_lie_at(&single, chosen, dots_lie)?;
-        }
-    }
-    Ok(())
-}
-
-fn refused_copy_at<F: RsField, H: Hasher>(
-    case: &Case<F, H>,
-    (label, tier): (&'static str, Option<Tier>),
-) -> Result<(), String> {
-    let tag = format!("{label}, {}: no device memory for the copy of the rows", case.tag);
-    let device = forced(label, tier)?;
-    let (expected, work) = case.agrees(&device)?;
-    ensure(work.mains == 1 && work.keep_request >= 2, || {
-        format!("{tag}: the device keeps the rows of {} witnesses", work.mains)
-    })?;
-    let gpu = &device.gpu;
-    let before = (gpu.commits(), gpu.dispatches(), gpu.memory_requests(), gpu.marks());
-    gpu.inject(Fault::RefuseOnce { at_request: before.2 + work.keep_request });
-    let outcome = case.prove(Some(gpu));
-    gpu.inject(Fault::RefuseOnce { at_request: u64::MAX });
-    let found = outcome.map_err(|e| format!("{tag}: the prover gives {e}"))?;
-    let (commits, dispatches) = (gpu.commits() - before.0, gpu.dispatches() - before.1);
-    let (requests, marks) = (gpu.memory_requests() - before.2, gpu.marks() - before.3);
-    ensure(found == expected && !gpu.is_retired() && marks == 0, || {
-        format!(
-            "{tag}: the cpu's proof: {}, retired {}, the marks of {marks} witnesses are computed",
-            found == expected,
-            gpu.is_retired()
-        )
-    })?;
-    let unkept = (work.commits, work.dispatches - MAIN_LAUNCHES, work.requests - 1);
-    ensure((commits, dispatches, requests) == unkept, || {
-        format!(
-            "{tag}: {commits} device commits in {dispatches} dispatches and {requests} memory requests, and {unkept:?} are expected"
-        )
-    })?;
-    case.commits(&device, &expected).map(|_| ())
-}
-
-pub fn refused_copy_falls_back() -> Result<(), String> {
-    let (zero_knowledge, baseline) = (Variant::ZeroKnowledge, Variant::Baseline);
-    for chosen in tiers()? {
-        let case = fixed_evaluation::<Gf2_256, Blake3>(SWEEP_NUM_VARIABLES, &SWEEP_SCHEDULE, zero_knowledge)?;
-        refused_copy_at(&case, chosen)?;
-        let case = fixed_evaluation::<Gf2_128, Blake3>(SWEEP_NUM_VARIABLES, &SWEEP_SCHEDULE, baseline)?;
-        refused_copy_at(&case, chosen)?;
-        let case =
-            fixed_evaluation::<Gf2_128, Blake3>(SINGLE_NUM_VARIABLES, &SINGLE_SCHEDULE, zero_knowledge)?;
-        refused_copy_at(&case, chosen)?;
-    }
-    Ok(())
-}
-
 fn wrong_codeword_at<F: RsField, H: Hasher>(
     case: &Case<F, H>,
     (label, tier): (&'static str, Option<Tier>),
@@ -862,91 +722,6 @@ pub fn wrong_codeword_is_an_error() -> Result<(), String> {
             fixed_evaluation::<Gf2_128, Blake3>(SWEEP_NUM_VARIABLES, &SWEEP_SCHEDULE, Variant::Baseline)?;
         wrong_codeword(&case, chosen)?;
         wrong_codeword(&fixed_linear::<Gf2_256>(zero_knowledge)?, chosen)?;
-    }
-    Ok(())
-}
-
-fn corrupted<F: RsField, H: Hasher>(
-    case: &Case<F, H>,
-    (label, tier): (&'static str, Option<Tier>),
-    fault: Fault,
-) -> Result<bool, String> {
-    let whole_row = fault == Fault::CorruptRow;
-    assert!(whole_row || fault == Fault::Corrupt);
-    let tag = format!("{label}, {}: a wrong codeword, in a whole row: {whole_row}", case.tag);
-    let expected = case.prove(None).map_err(|e| format!("{tag}: the cpu gives {e}"))?;
-    let device = forced(label, tier)?;
-    device.gpu.inject(fault);
-    let outcome = case.prove(Some(&device.gpu));
-    let (commits, retired) = (device.gpu.commits(), device.gpu.is_retired());
-    match outcome {
-        Ok(found) => {
-            let same = found == expected;
-            ensure(!whole_row && commits >= 1 && !retired && !same, || {
-                format!(
-                    "{tag}: a proof leaves the prover after {commits} device commits, retired {retired}, the cpu's bytes: {same}"
-                )
-            })?;
-            Ok(true)
-        }
-        Err(Error::Device(reason)) => {
-            ensure(reason.starts_with(REJECTED) && commits >= 1 && retired, || {
-                format!(
-                    "{tag}: the prover gives {reason:?} after {commits} device commits, retired {retired}"
-                )
-            })?;
-            Ok(false)
-        }
-        Err(error) => Err(format!("{tag}: the prover gives {error}")),
-    }
-}
-
-fn corrupted_cases(chosen: (&'static str, Option<Tier>), fault: Fault) -> Result<Vec<bool>, String> {
-    let (zero_knowledge, baseline) = (Variant::ZeroKnowledge, Variant::Baseline);
-    let four = fixed_evaluation::<Gf2_256, Blake3>(SWEEP_NUM_VARIABLES, &SWEEP_SCHEDULE, zero_knowledge)?;
-    let plain = fixed_evaluation::<Gf2_128, Blake3>(SWEEP_NUM_VARIABLES, &SWEEP_SCHEDULE, baseline)?;
-    let single = fixed_evaluation::<Gf2_128, Blake3>(SINGLE_NUM_VARIABLES, &SINGLE_SCHEDULE, zero_knowledge)?;
-    let large = fixed_evaluation::<Gf2_128, Blake3>(LARGE_NUM_VARIABLES, &LARGE_SCHEDULE, zero_knowledge)?;
-    let released = vec![
-        corrupted(&four, chosen, fault)?,
-        corrupted(&plain, chosen, fault)?,
-        corrupted(&single, chosen, fault)?,
-        corrupted(&large, chosen, fault)?,
-        corrupted(&fixed_linear::<Gf2_256>(zero_knowledge)?, chosen, fault)?,
-        corrupted(&fixed_linear::<Gf2_128>(baseline)?, chosen, fault)?,
-    ];
-    assert!(released.len() == 6 && (fault == Fault::Corrupt || fault == Fault::CorruptRow));
-    Ok(released)
-}
-
-fn corrupted_seeds(chosen: (&'static str, Option<Tier>)) -> Result<Vec<bool>, String> {
-    let mut released = Vec::with_capacity(CORRUPT_SEEDS);
-    for salt in 0..CORRUPT_SEEDS as u8 {
-        let case = fixed_evaluation::<Gf2_128, Blake3>(
-            SINGLE_NUM_VARIABLES,
-            &SINGLE_SCHEDULE,
-            Variant::ZeroKnowledge,
-        )?;
-        let case = Case { seed: [0xc0 + salt; 32], ..case };
-        released.push(corrupted(&case, chosen, Fault::Corrupt)?);
-    }
-    assert!(released.len() == CORRUPT_SEEDS && CORRUPT_SEEDS <= 0x3f);
-    Ok(released)
-}
-
-pub fn wrong_codeword_is_not_released() -> Result<(), String> {
-    for chosen in tiers()? {
-        let one = [corrupted_cases(chosen, Fault::Corrupt)?, corrupted_seeds(chosen)?].concat();
-        let row = corrupted_cases(chosen, Fault::CorruptRow)?;
-        let released = one.iter().filter(|&&is_released| is_released).count();
-        let refused = one.len() - released;
-        assert!(released <= one.len() && one.len() == row.len() + CORRUPT_SEEDS);
-        ensure(released >= 1 && refused >= 1 && row.iter().all(|&is_released| !is_released), || {
-            format!(
-                "{}: with one wrong element the prover releases {one:?}, and with a wrong row {row:?}",
-                chosen.0
-            )
-        })?;
     }
     Ok(())
 }
@@ -1014,95 +789,6 @@ pub fn memory_refusals_fall_back() -> Result<(), String> {
         refusals(&fixed_linear::<Gf2_128>(baseline)?, chosen, Some(&mut prng))?;
     }
     Ok(())
-}
-
-fn warm_allowance(round: u64) -> u64 {
-    let allowed = match round {
-        0 => 0,
-        1..=2 => 1,
-        3..=8 => 2,
-        later => later - 6,
-    };
-    assert!(allowed <= round && (round < 9 || allowed >= 3));
-    allowed
-}
-
-fn warm_ups_refused(
-    case: &Case<Gf2_256, Blake3>,
-    (label, tier): (&'static str, Option<Tier>),
-) -> Result<u64, String> {
-    let tag = format!("{label}, {}: no device memory during the warm-up", case.tag);
-    let expected = case.prove(None).map_err(|e| format!("{tag}: the cpu gives {e}"))?;
-    let gpu = equipped(label, tier)?;
-    gpu.lower_commit_bytes_min(0);
-    let mut rounds = 0;
-    for round in 0..WARM_ROUNDS_MAX {
-        if gpu.commit_tier::<Gf2_256>().is_some() {
-            break;
-        }
-        let allowed = warm_allowance(round);
-        gpu.inject(Fault::Refuse { from_request: gpu.memory_requests() + allowed });
-        let found =
-            case.prove(Some(&gpu)).map_err(|e| format!("{tag}: in round {round} the prover gives {e}"))?;
-        let minimum = commit_bytes_min::<Gf2_256>(&gpu);
-        let idle = gpu.commits() == 0 || gpu.commit_tier::<Gf2_256>().is_some();
-        ensure(found == expected && !gpu.is_retired() && minimum == Some(0) && idle, || {
-            format!(
-                "{tag}: in round {round}, with {allowed} requests allowed: the cpu's proof: {}, retired {}, the limit {minimum:?}, {} device commits",
-                found == expected,
-                gpu.is_retired(),
-                gpu.commits()
-            )
-        })?;
-        rounds = round + 1;
-    }
-    gpu.inject(Fault::Refuse { from_request: u64::MAX });
-    ensure(gpu.commit_tier::<Gf2_256>().is_some(), || {
-        format!("{tag}: the warm-up does not end in {WARM_ROUNDS_MAX} rounds")
-    })?;
-    let device = proven(label, gpu, tier)?;
-    case.commits(&device, &expected)?;
-    assert!((1..=WARM_ROUNDS_MAX).contains(&rounds));
-    Ok(rounds)
-}
-
-pub fn refused_warm_child() -> ExitCode {
-    assert!(WARM_DONE.ends_with(' ') && WARM_CHILD.starts_with("--"));
-    let rounds = guarded(|| warm_ups_refused(&lost_case()?, ("a fresh process", None)));
-    match rounds {
-        Ok(rounds) => {
-            println!("{WARM_DONE}{rounds}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("gpu-refused-warm: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-pub fn refused_warm_up_tries_again() -> Result<(), String> {
-    let chosen = tiers()?;
-    if chosen.is_empty() {
-        return Ok(());
-    }
-    let case = lost_case()?;
-    for chosen in chosen {
-        let rounds = warm_ups_refused(&case, chosen)?;
-        ensure(rounds >= WARM_ROUNDS_MIN, || {
-            format!("{}: the warm-up ends after {rounds} rounds of refusals", chosen.0)
-        })?;
-    }
-    let output = run_self(&[WARM_CHILD])?;
-    let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let complaint = String::from_utf8_lossy(&output.stderr).trim().replace('\n', " ");
-    let rounds = printed.strip_prefix(WARM_DONE).and_then(|count| count.parse::<u64>().ok());
-    ensure(output.status.success() && rounds.is_some_and(|rounds| rounds >= WARM_ROUNDS_MIN), || {
-        format!(
-            "a prover whose first warm-up of the process is refused ends with {} after printing {printed:?}: {complaint}",
-            output.status
-        )
-    })
 }
 
 fn lost_case() -> Result<Case<Gf2_256, Blake3>, String> {

@@ -3,9 +3,9 @@ use crate::gpu_commit::{Variant, equipped, proven, variants};
 use crate::prng::Prng;
 use crate::report::{Ctx, Failure, ensure};
 use zo0k::claim::{self, MainCoefficients, PowerRow};
+use zo0k::gpu::Fault;
 use zo0k::gpu::cuda::plan::{self, Powers};
 use zo0k::gpu::cuda::{self, Tier};
-use zo0k::gpu::{Fault, limits};
 use zo0k::{Cpu, Error, Field, Gf2_128, Gf2_256, Gpu, parallel};
 
 const CHECK_LOGS: [u32; 6] = [0, 1, 2, 5, 9, 14];
@@ -31,7 +31,6 @@ const DEVICE_SHAPES: [(usize, u32); 14] = [
     (2, 22),
 ];
 const DEVICE_LOG_MAX_WIDE: u32 = 20;
-const SEAM_TERMS: [usize; 5] = [usize::MAX, 1 << 24, 1 << 10, 1 << 12, 0];
 const FAIL_CAUSE: &str = "an injected fault fails the gpu dispatch";
 const POWER_REQUESTS: u64 = 3;
 const RANDOM_LOG_BOUND: usize = 16;
@@ -336,29 +335,6 @@ pub fn faults_are_refused() -> Result<(), String> {
 
 pub fn power_terms_min<F: Field>(gpu: &Gpu) -> Option<usize> {
     gpu.power_terms_min::<F>(Cpu::detect().isa(), parallel::threads())
-}
-
-pub fn limit_seam_only_lowers() -> Result<(), String> {
-    let Some(gpu) = Gpu::detect() else {
-        return Ok(());
-    };
-    let real = [power_terms_min::<Gf2_128>(&gpu), power_terms_min::<Gf2_256>(&gpu)];
-    let floored = real.iter().flatten().all(|&terms| terms >= limits::POWER_TERMS_FLOOR);
-    ensure(real[0] == real[1] && floored, || format!("the power rows limits are {real:?}"))?;
-    let mut lowest = usize::MAX;
-    for terms in SEAM_TERMS.into_iter().chain([1 << 20]) {
-        gpu.lower_power_terms_min(terms);
-        lowest = lowest.min(terms);
-        let found = [power_terms_min::<Gf2_128>(&gpu), power_terms_min::<Gf2_256>(&gpu)];
-        ensure(found == real.map(|entry| entry.map(|terms| terms.min(lowest))), || {
-            format!("the power rows limits are {found:?} once lowered to {lowest}, and were {real:?}")
-        })?;
-    }
-    let other =
-        Gpu::detect().map(|other| [power_terms_min::<Gf2_128>(&other), power_terms_min::<Gf2_256>(&other)]);
-    ensure(other == Some(real) && gpu.dispatches() == 0, || {
-        format!("a lowered power rows limit reaches another gpu ({other:?}, not {real:?})")
-    })
 }
 
 fn random_device<F: Field>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {

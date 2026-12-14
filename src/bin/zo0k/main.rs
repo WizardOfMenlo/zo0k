@@ -271,10 +271,6 @@ fn on_backend<F: zo0k::RsField, H: Hasher>(
     }
 }
 
-fn with_verifier<T>(serial: bool, f: impl FnOnce() -> T) -> T {
-    if serial { zo0k::parallel::with_single_thread(f) } else { f() }
-}
-
 fn warn_if_above_limit(threads: usize) {
     assert!(threads <= zo0k::parallel::THREADS_MAX);
     if threads <= 1 {
@@ -326,14 +322,10 @@ fn run(invocation: &Invocation) -> Result<()> {
         }
         Command::Verify => {
             let cpu = cpu(matches.isa("isa"))?;
-            with_verifier(matches.flag("serial-verifier"), || {
-                bench::verify(matches.positional.as_ref().expect("a directory"), cpu)
-            })
+            bench::verify(matches.positional.as_ref().expect("a directory"), cpu)
         }
         Command::R1csBench => with_types!(invocation.field, invocation.hash, r1cs::bench, matches),
-        Command::R1csVerify => with_verifier(matches.flag("serial-verifier"), || {
-            with_types!(invocation.field, invocation.hash, r1cs::verify, matches)
-        }),
+        Command::R1csVerify => with_types!(invocation.field, invocation.hash, r1cs::verify, matches),
         Command::Analyze => {
             let source = Source::new(matches);
             let variant = if matches.flag("baseline") || matches.flag("no-zk") {

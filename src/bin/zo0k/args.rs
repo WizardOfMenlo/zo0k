@@ -155,9 +155,6 @@ const PROVER: &[Spec] = &[Spec::new(
      NVIDIA GPU, the power rows of every stage and the two passes over the first message",
 )];
 
-const VERIFIER: &[Spec] =
-    &[Spec::new("serial-verifier", "", Kind::Flag, "Use one thread for verification, keeping SIMD enabled")];
-
 const R1CS_INSTANCE: &[Spec] = &[
     Spec::new("instance", "FILE", Kind::Path, "Sparse public R1CS instance as JSON").required(),
     Spec::new("params", "FILE", Kind::Path, "Trusted parameters for the zo0k opening"),
@@ -294,7 +291,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::Bench,
         name: "bench",
         about: "Commit to a random table, prove an evaluation, verify it, and report times and sizes",
-        options: &[SOURCE, BENCH, CPU, PROVER, VERIFIER],
+        options: &[SOURCE, BENCH, CPU, PROVER],
         positional: None,
         conflicts: SOURCE_CONFLICTS,
     },
@@ -302,7 +299,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::Verify,
         name: "verify",
         about: "Verify a proof saved by `bench --out`",
-        options: &[CPU, VERIFIER],
+        options: &[CPU],
         positional: Some(("DIRECTORY", "The directory that holds `statement.json` and `proof.bin`")),
         conflicts: &[],
     },
@@ -310,7 +307,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::R1csBench,
         name: "r1cs-bench",
         about: "Prove a sparse R1CS witness and report public-matrix evaluation separately",
-        options: &[R1CS_INSTANCE, R1CS_BENCH, CPU, PROVER, VERIFIER],
+        options: &[R1CS_INSTANCE, R1CS_BENCH, CPU, PROVER],
         positional: None,
         conflicts: R1CS_CONFLICTS,
     },
@@ -318,7 +315,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         command: Command::R1csVerify,
         name: "r1cs-verify",
         about: "Verify a proof against an independently supplied R1CS instance",
-        options: &[R1CS_INSTANCE, R1CS_VERIFY, CPU, VERIFIER],
+        options: &[R1CS_INSTANCE, R1CS_VERIFY, CPU],
         positional: None,
         conflicts: R1CS_CONFLICTS,
     },

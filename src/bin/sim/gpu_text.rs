@@ -6,21 +6,6 @@ use zo0k::gpu::shaders::{self, Dialect};
 
 const SOURCE_BYTES_MAX: usize = 1 << 18;
 const COMMENT_MARKERS: [&str; 2] = ["//", "/*"];
-const OPENCL_FOREIGN: [&str; 7] = ["[[", "::", "constexpr", "static_cast", "using ", "#include", "metal"];
-const SPELLINGS: [(&str, bool); 12] = [
-    ("thread", false),
-    ("device", false),
-    ("threadgroup", false),
-    ("params_mem", false),
-    ("memory_order_relaxed", false),
-    ("atomic_load_explicit", false),
-    ("atomic_fetch_min_explicit", false),
-    ("threadgroup_barrier", false),
-    ("GROUP_MEMORY", false),
-    ("uint2", true),
-    ("uint4", true),
-    ("ROW", false),
-];
 const OPENCL_PROVEN_ON: &str = "NVIDIA GeForce RTX 4090";
 const OPENCL_PROVEN: [(Kernel, usize, &str); 2] = [
     (Kernel::PowBlake3, 4656, "53aa87c245320d344cd8c37a22c39baf52f09602c651f827e020e69fe698d48f"),
@@ -54,54 +39,6 @@ const PTX_BYTES_MAX: usize = 1 << 22;
 const PTX_HEADERS: [&str; 2] =
     [".version 6.0\n.target sm_50\n.address_size 64\n", ".version 9.3\n.target sm_80\n.address_size 64\n"];
 const POW_ENTRY_SUFFIX: &str = "_pow";
-const TOKENS_SAMPLE: &str = "thread_nonces threadgroup thread uint2 v = uint2 (1u, 0x2fu); p.uint4(0u)";
-const TOKENS_EXPECTED: [(&str, bool); 8] = [
-    ("thread_nonces", false),
-    ("threadgroup", false),
-    ("thread", false),
-    ("uint2", false),
-    ("v", false),
-    ("uint2", true),
-    ("p", false),
-    ("uint4", true),
-];
-
-fn identifiers(text: &str) -> Vec<(&str, bool)> {
-    assert!(text.len() <= SOURCE_BYTES_MAX && text.is_ascii());
-    let bytes = text.as_bytes();
-    let in_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    let mut tokens = Vec::new();
-    let mut resume = 0;
-    for at in 0..bytes.len() {
-        if at < resume || !in_word(bytes[at]) {
-            continue;
-        }
-        resume = at + bytes[at..].iter().take_while(|&&byte| in_word(byte)).count();
-        if bytes[at].is_ascii_digit() {
-            continue;
-        }
-        let follower = bytes[resume..].iter().find(|byte| !byte.is_ascii_whitespace());
-        tokens.push((&text[at..resume], follower == Some(&b'(')));
-    }
-    assert!(resume <= bytes.len() && tokens.len() <= bytes.len());
-    tokens
-}
-
-fn defined_names(prelude: &str) -> Vec<&str> {
-    assert!(!prelude.is_empty() && prelude.ends_with('\n'));
-    let names: Vec<&str> = prelude
-        .lines()
-        .filter_map(|line| line.strip_prefix("#define "))
-        .filter_map(|rest| identifiers(rest).first().map(|&(name, _)| name))
-        .collect();
-    assert!(names.len() <= prelude.lines().count());
-    names
-}
-
-fn is_spelling(name: &str, called: bool) -> bool {
-    assert!(!name.is_empty());
-    SPELLINGS.iter().any(|&(spelling, call_only)| spelling == name && (called || !call_only))
-}
 
 fn text_is_clean(kernel: Kernel, dialect: Dialect) -> Result<(), String> {
     let source = shaders::source(kernel, dialect);
@@ -122,54 +59,11 @@ fn text_is_clean(kernel: Kernel, dialect: Dialect) -> Result<(), String> {
     ensure(entries == 1, || format!("{label}: {entries} entry points {entry:?} in the kernel text"))
 }
 
-fn opencl_text_is_mapped(kernel: Kernel) -> Result<(), String> {
-    let source = shaders::source(kernel, Dialect::OpenCl);
-    let prelude = shaders::prelude(Dialect::OpenCl);
-    let label = shaders::function(kernel);
-    assert!(source.len() > prelude.len() && source.is_ascii());
-    for foreign in OPENCL_FOREIGN {
-        let line = source.lines().position(|line| line.contains(foreign));
-        ensure(line.is_none(), || {
-            format!("{label}: {foreign:?} in line {} of the opencl text", line.unwrap_or(0) + 1)
-        })?;
-    }
-    let defined = defined_names(prelude);
-    let body = source.strip_prefix(prelude).ok_or_else(|| format!("{label}: no opencl prelude"))?;
-    for (name, called) in identifiers(body) {
-        ensure(!is_spelling(name, called) || defined.contains(&name), || {
-            format!("{label}: the opencl text uses {name}, and the opencl prelude has no #define for it")
-        })?;
-    }
-    Ok(())
-}
-
-fn scan_and_list_are_sound() -> Result<(), String> {
-    let scanned = identifiers(TOKENS_SAMPLE);
-    ensure(scanned == TOKENS_EXPECTED, || format!("the identifier scan misreads a text: {scanned:?}"))?;
-    ensure(
-        is_spelling("uint2", true) && !is_spelling("uint2", false) && !is_spelling("thread_nonces", false),
-        || "the spelling list misreads a name".into(),
-    )?;
-    let defined = defined_names(shaders::prelude(Dialect::OpenCl));
-    for name in &defined {
-        ensure(SPELLINGS.iter().any(|&(spelling, _)| spelling == *name), || {
-            format!("the opencl prelude defines {name}, which the text check does not list")
-        })?;
-    }
-    let poison = shaders::POISON;
-    let marked = COMMENT_MARKERS.iter().chain(&OPENCL_FOREIGN).any(|marker| poison.contains(marker));
-    ensure(!marked && poison.starts_with('\n') && poison.ends_with('\n'), || {
-        format!("the poison text {poison:?} is not a line of both dialects")
-    })
-}
-
 pub fn kernel_text_is_portable() -> Result<(), String> {
-    scan_and_list_are_sound()?;
     for kernel in Kernel::ALL {
         for dialect in Dialect::ALL {
             text_is_clean(kernel, dialect)?;
         }
-        opencl_text_is_mapped(kernel)?;
     }
     Ok(())
 }

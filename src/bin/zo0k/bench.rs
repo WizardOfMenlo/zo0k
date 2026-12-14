@@ -13,7 +13,6 @@ pub struct Bench {
     source: Source,
     repeats: usize,
     out: Option<PathBuf>,
-    serial_verifier: bool,
     isa: Option<Isa>,
     gpu: bool,
     variant: Variant,
@@ -27,7 +26,6 @@ impl Bench {
             source: Source::new(matches),
             repeats: matches.count("repeats").expect("a default number of repeats"),
             out: matches.path("out"),
-            serial_verifier: matches.flag("serial-verifier"),
             isa: matches.isa("isa"),
             gpu: matches.flag("gpu"),
             variant: if matches.flag("no-zk") { Variant::Baseline } else { Variant::ZeroKnowledge },
@@ -233,11 +231,9 @@ pub fn bench<F: RsField, H: Hasher>(arguments: &Bench) -> Result<()> {
         let start = Instant::now();
         let (value, proof) = protocol.prove(&commitment, witness, &point, &mut rng)?;
         repeats.prove_seconds.push(start.elapsed().as_secs_f64());
-        repeats.verify_seconds.push(crate::with_verifier(arguments.serial_verifier, || {
-            let start = Instant::now();
-            protocol.verify(&commitment, &point, value, &proof)?;
-            Ok::<_, zo0k::Error>(start.elapsed().as_secs_f64())
-        })?);
+        let start = Instant::now();
+        protocol.verify(&commitment, &point, value, &proof)?;
+        repeats.verify_seconds.push(start.elapsed().as_secs_f64());
         repeats.argument_bytes.push((proof.0.len() + commitment.0.len()) as f64);
         last = Some((commitment, value, proof));
     }
@@ -265,9 +261,6 @@ fn report<F: RsField, H: Hasher>(
     assert_eq!(repeats.prove_seconds.len(), arguments.repeats);
     assert_eq!(repeats.verify_seconds.len(), arguments.repeats);
     assert_eq!(repeats.argument_bytes.len(), arguments.repeats);
-    let verifier_threads = crate::with_verifier(arguments.serial_verifier, zo0k::parallel::threads);
-    assert!(!arguments.serial_verifier || verifier_threads == 1);
-    assert!(zo0k::parallel::threads() >= verifier_threads);
     let costs = &analysis.costs;
     let report = object([
         ("field", F::NAME.to_json()),
@@ -275,7 +268,6 @@ fn report<F: RsField, H: Hasher>(
         ("variant", arguments.variant.to_json()),
         ("parameters", protocol.parameters().to_json()),
         ("threads", zo0k::parallel::threads().to_json()),
-        ("verifier_threads", verifier_threads.to_json()),
         ("isa", protocol.cpu().isa().name().to_json()),
         ("profile", protocol.cpu().profile().name.to_json()),
         ("gpu", gpu.name().to_json()),

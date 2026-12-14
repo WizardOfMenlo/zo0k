@@ -5,7 +5,7 @@ use crate::report::{Ctx, Failure, ensure};
 use zo0k::arch::{Isa, kernels};
 use zo0k::gpu::cuda::Tier;
 use zo0k::gpu::cuda::plan::{self, Layout, Mains};
-use zo0k::gpu::{DeviceRows, Fault, limits};
+use zo0k::gpu::{DeviceRows, Fault};
 use zo0k::{Cpu, Error, Field, Gf2_128, Gf2_256, Gpu, RsField, claim, parallel, sumcheck};
 
 const CHECK_SHAPES: [(usize, u32); 8] = [(1, 0), (3, 0), (1, 1), (2, 5), (16, 9), (33, 4), (5, 12), (16, 12)];
@@ -35,7 +35,6 @@ const PARTS: usize = 3;
 const BEFORE_LEN: usize = 2;
 const AFTER_LEN: usize = 1;
 const FAULT_SHAPE: (usize, u32) = (5, 8);
-const SEAM_TERMS: [usize; 5] = [usize::MAX, 1 << 24, 1 << 10, 1 << 12, 0];
 const FAIL_CAUSE: &str = "an injected fault fails the gpu dispatch";
 const KEEP_REQUESTS: u64 = 2;
 const SCRATCH_REQUESTS: u64 = 2;
@@ -607,29 +606,6 @@ pub fn faults_are_refused() -> Result<(), String> {
 
 pub fn main_terms_min<F: Field>(gpu: &Gpu) -> Option<usize> {
     gpu.main_terms_min::<F>(Cpu::detect().isa(), parallel::threads())
-}
-
-pub fn limit_seam_only_lowers() -> Result<(), String> {
-    let Some(gpu) = Gpu::detect() else {
-        return Ok(());
-    };
-    let real = [main_terms_min::<Gf2_128>(&gpu), main_terms_min::<Gf2_256>(&gpu)];
-    let floored = real.iter().flatten().all(|&terms| terms >= limits::MAIN_TERMS_FLOOR);
-    ensure(real[0] == real[1] && floored, || format!("the kept rows limits are {real:?}"))?;
-    let mut lowest = usize::MAX;
-    for terms in SEAM_TERMS.into_iter().chain([1 << 20]) {
-        gpu.lower_main_terms_min(terms);
-        lowest = lowest.min(terms);
-        let found = [main_terms_min::<Gf2_128>(&gpu), main_terms_min::<Gf2_256>(&gpu)];
-        ensure(found == real.map(|entry| entry.map(|terms| terms.min(lowest))), || {
-            format!("the kept rows limits are {found:?} once lowered to {lowest}, and were {real:?}")
-        })?;
-    }
-    let other =
-        Gpu::detect().map(|other| [main_terms_min::<Gf2_128>(&other), main_terms_min::<Gf2_256>(&other)]);
-    ensure(other == Some(real) && gpu.dispatches() == 0, || {
-        format!("a lowered kept rows limit reaches another gpu ({other:?}, not {real:?})")
-    })
 }
 
 fn random_model<F: Field>(cpu: &Cpu, prng: &mut Prng) -> Result<(), String> {

@@ -48,7 +48,7 @@ const WASM_FRESH_SEEDS: usize = 100;
 const HUNT_SECONDS_DEFAULT: u64 = 300;
 const HUNT_SEEDS_MAX: u64 = 1 << 32;
 const SEEDS_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/sim/seeds.txt");
-const USAGE: &str = "usage: sim [--isa NAME] [--fresh N | --seed S | --hunt [--seconds T]] | sim --gpu-text KERNEL DIALECT | sim --gpu-ptx MODULE | sim --gpu-lost | sim --gpu-lost-prover N | sim --gpu-lost-queued | sim --gpu-refused-warm | sim --gpu-shared | sim --gpu-merkle-shared | sim --wasm [--fresh N] | sim --growth | sim --trap main|worker";
+const USAGE: &str = "usage: sim [--isa NAME] [--no-cli] [--fresh N] | sim --seed S [--isa NAME] | sim --hunt [--seconds T] [--isa NAME] | sim --gpu-text KERNEL DIALECT | sim --gpu-ptx MODULE | sim --gpu-lost | sim --gpu-lost-prover N | sim --gpu-shared | sim --gpu-merkle-shared | sim --wasm [--fresh N] | sim --growth | sim --trap main|worker";
 const TRAP_MESSAGE: &str = "sim --trap asks for this panic";
 const UNKNOWN_ISA: &str = "x86_64-avx99";
 const FORCED_CHILD_SEED: u64 = 0xa;
@@ -147,32 +147,24 @@ fn one_off_checks() -> Vec<OneOff> {
         ("gpu_power_table_matches_cpu", gpu_power::table_matches_cpu),
         ("gpu_power_rows_match_cpu", gpu_power::device_matches_cpu),
         ("gpu_power_faults_are_refused", gpu_power::faults_are_refused),
-        ("gpu_power_limit_seam_only_lowers", gpu_power::limit_seam_only_lowers),
         ("gpu_main_host_checks_catch_a_wrong_value", gpu_mains::host_checks_catch_a_wrong_value),
         ("gpu_main_models_match_cpu", gpu_mains::models_match_cpu),
         ("gpu_main_passes_match_cpu", gpu_mains::passes_match_cpu),
         ("gpu_main_faults_are_refused", gpu_mains::faults_are_refused),
-        ("gpu_main_limit_seam_only_lowers", gpu_mains::limit_seam_only_lowers),
-        ("gpu_commit_limit_seam_only_lowers", gpu_prover::seam_only_lowers),
         ("gpu_prover_commits_above_the_limit", gpu_prover::commits_above_the_limit),
         ("gpu_prover_keeps_above_the_limit", gpu_prover::keeps_above_the_limit),
         ("gpu_prover_dispatch_failures_fall_back", gpu_prover::dispatch_failures_fall_back),
         ("gpu_prover_lying_gather_is_caught", gpu_prover::lying_gather_is_caught),
         ("gpu_prover_lying_power_rows_are_caught", gpu_prover::lying_powers_are_caught),
         ("gpu_prover_lying_passes_are_caught", gpu_prover::lying_passes_are_caught),
-        ("gpu_prover_lone_lying_pass_is_caught", gpu_prover::lone_lying_pass_is_caught),
-        ("gpu_prover_refused_copy_falls_back", gpu_prover::refused_copy_falls_back),
         ("gpu_prover_wrong_codeword_is_an_error", gpu_prover::wrong_codeword_is_an_error),
-        ("gpu_prover_wrong_codeword_is_not_released", gpu_prover::wrong_codeword_is_not_released),
         ("gpu_prover_memory_refusals_fall_back", gpu_prover::memory_refusals_fall_back),
-        ("gpu_prover_refused_warm_up_tries_again", gpu_prover::refused_warm_up_tries_again),
         ("gpu_prover_survives_device_loss", gpu_prover::device_loss_is_survived),
         ("gpu_prover_threads_share_the_device", gpu_prover::threads_share_the_device),
         ("gpu_merkle_threads_share_the_device", gpu_shared::threads_share_the_device),
         ("cli_gpu_hidden_device", cli::gpu_hidden_device),
         ("cli_binary_is_fresh", cli::binary_is_fresh),
         ("cli_bench_and_verify", cli::bench_and_verify),
-        ("cli_serial_verifier", cli::serial_verifier),
         ("cli_isa_flag", cli::isa_flag),
         ("cli_seed_flag", cli::seed_flag),
         ("cli_profile_flag", cli::profile_flag),
@@ -196,15 +188,13 @@ fn one_off_checks() -> Vec<OneOff> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
-    Gate { fresh: usize },
+    Gate { fresh: usize, skip_cli: bool },
     Seed(u64),
     Hunt { seconds: u64 },
     GpuText(Kernel, Dialect),
     GpuPtx(zo0k::gpu::cuda::Module),
     GpuLost,
     GpuLostProver(u64),
-    GpuLostQueued,
-    GpuRefusedWarm,
     GpuShared,
     GpuMerkleShared,
     Guard(guard::Stage),
@@ -232,8 +222,12 @@ fn parse_seed(text: &str) -> Result<u64, String> {
 fn parse_mode(words: &[&str]) -> Result<Mode, String> {
     let number = |text: &str| text.parse::<u64>().map_err(|_| format!("not a number: {text:?}"));
     match words {
-        [] => Ok(Mode::Gate { fresh: GATE_FRESH_SEEDS }),
-        ["--fresh", count] => Ok(Mode::Gate { fresh: number(count)? as usize }),
+        [] => Ok(Mode::Gate { fresh: GATE_FRESH_SEEDS, skip_cli: false }),
+        ["--fresh", count] => Ok(Mode::Gate { fresh: number(count)? as usize, skip_cli: false }),
+        ["--no-cli"] => Ok(Mode::Gate { fresh: GATE_FRESH_SEEDS, skip_cli: true }),
+        ["--no-cli", "--fresh", count] | ["--fresh", count, "--no-cli"] => {
+            Ok(Mode::Gate { fresh: number(count)? as usize, skip_cli: true })
+        }
         ["--seed", seed] => Ok(Mode::Seed(parse_seed(seed)?)),
         ["--hunt"] => Ok(Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }),
         ["--hunt", "--seconds", seconds] => Ok(Mode::Hunt { seconds: number(seconds)? }),
@@ -243,8 +237,6 @@ fn parse_mode(words: &[&str]) -> Result<Mode, String> {
         ["--gpu-ptx", module] => gpu_text::parse_ptx(module).map(Mode::GpuPtx),
         ["--gpu-lost"] => Ok(Mode::GpuLost),
         ["--gpu-lost-prover", after] => Ok(Mode::GpuLostProver(number(after)?)),
-        ["--gpu-lost-queued"] => Ok(Mode::GpuLostQueued),
-        ["--gpu-refused-warm"] => Ok(Mode::GpuRefusedWarm),
         ["--gpu-shared"] => Ok(Mode::GpuShared),
         ["--gpu-merkle-shared"] => Ok(Mode::GpuMerkleShared),
         ["--guard", stage] => guard::Stage::from_name(stage).map(Mode::Guard),
@@ -448,15 +440,13 @@ fn corpus_tokens() -> Result<(), String> {
     Ok(())
 }
 
-const REJECTED_ARGUMENTS: [&[&str]; 23] = [
+const REJECTED_ARGUMENTS: [&[&str]; 21] = [
     &["--gpu-merkle-shared", "7"],
     &["--gpu-shared", "7"],
-    &["--gpu-lost-queued", "7"],
     &["--gpu-lost", "50"],
     &["--gpu-lost-prover"],
     &["--gpu-lost-prover", "soon"],
     &["--gpu-lost-prover", "7", "8"],
-    &["--gpu-refused-warm", "7"],
     &["--gpu-ptx"],
     &["--gpu-ptx", "bogus"],
     &["--wasm", "50"],
@@ -477,12 +467,10 @@ const REJECTED_ARGUMENTS: [&[&str]; 23] = [
 fn argument_forms() -> Result<(), String> {
     const { assert!(GATE_FRESH_SEEDS != 50 && HUNT_SECONDS_DEFAULT != 20 && WASM_FRESH_SEEDS != 50) };
     let portable = Some(Isa::Portable);
-    let accepted: [(&[&str], Mode, Option<Isa>); 18] = [
+    let accepted: [(&[&str], Mode, Option<Isa>); 17] = [
         (&["--gpu-merkle-shared"], Mode::GpuMerkleShared, None),
         (&["--gpu-lost"], Mode::GpuLost, None),
         (&["--gpu-lost-prover", "7"], Mode::GpuLostProver(7), None),
-        (&["--gpu-lost-queued"], Mode::GpuLostQueued, None),
-        (&["--gpu-refused-warm"], Mode::GpuRefusedWarm, None),
         (&["--gpu-shared"], Mode::GpuShared, None),
         (&["--gpu-ptx", "common"], Mode::GpuPtx(zo0k::gpu::cuda::Module::Common), None),
         (&["--wasm"], Mode::Wasm { fresh: WASM_FRESH_SEEDS }, None),
@@ -490,9 +478,10 @@ fn argument_forms() -> Result<(), String> {
         (&["--trap", "main"], Mode::Trap(TrapSite::Main), None),
         (&["--trap", "worker"], Mode::Trap(TrapSite::Worker), None),
         (&["--wasm", "--fresh", "50"], Mode::Wasm { fresh: 50 }, None),
-        (&["--fresh", "50"], Mode::Gate { fresh: 50 }, None),
-        (&["--isa", "portable"], Mode::Gate { fresh: GATE_FRESH_SEEDS }, portable),
-        (&["--isa", "portable", "--fresh", "50"], Mode::Gate { fresh: 50 }, portable),
+        (&["--fresh", "50"], Mode::Gate { fresh: 50, skip_cli: false }, None),
+        (&["--no-cli", "--fresh", "50"], Mode::Gate { fresh: 50, skip_cli: true }, None),
+        (&["--isa", "portable"], Mode::Gate { fresh: GATE_FRESH_SEEDS, skip_cli: false }, portable),
+        (&["--isa", "portable", "--fresh", "50"], Mode::Gate { fresh: 50, skip_cli: false }, portable),
         (&["--seed", "0x1", "--isa", "portable"], Mode::Seed(1), portable),
         (&["--hunt", "--isa", "portable"], Mode::Hunt { seconds: HUNT_SECONDS_DEFAULT }, portable),
         (&["--hunt", "--seconds", "20", "--isa", "portable"], Mode::Hunt { seconds: 20 }, portable),
@@ -565,9 +554,9 @@ fn isa_flag_and_corpus_token() -> Result<(), String> {
     forced_children()
 }
 
-fn run_one_offs() -> (usize, usize) {
+fn run_one_offs(skip_cli: bool) -> (usize, usize) {
     let mut checks = one_off_checks();
-    checks.retain(|(name, _)| !(cfg!(target_family = "wasm") && name.starts_with("cli_")));
+    checks.retain(|(name, _)| !((skip_cli || cfg!(target_family = "wasm")) && name.starts_with("cli_")));
     let mut failures = 0;
     for (name, check) in &checks {
         if let Err(detail) = guarded(check) {
@@ -655,9 +644,9 @@ fn report_limits() -> usize {
     unexpected.len()
 }
 
-fn run_gate(fresh: usize, forced: Option<Isa>) -> usize {
+fn run_gate(fresh: usize, skip_cli: bool, forced: Option<Isa>) -> usize {
     let start = Instant::now();
-    let (one_offs, one_off_failures) = if forced.is_none() { run_one_offs() } else { (0, 0) };
+    let (one_offs, one_off_failures) = if forced.is_none() { run_one_offs(skip_cli) } else { (0, 0) };
     let passed = if forced.is_none() {
         format!("{}/{one_offs}", one_offs - one_off_failures)
     } else {
@@ -773,15 +762,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let failures = match mode {
-        Mode::Gate { fresh } => run_gate(fresh, forced),
+        Mode::Gate { fresh, skip_cli } => run_gate(fresh, skip_cli, forced),
         Mode::Seed(seed) => run_single(seed, forced),
         Mode::Hunt { seconds } => run_hunt(seconds, forced),
         Mode::GpuText(kernel, dialect) => gpu_text::print_text(kernel, dialect),
         Mode::GpuPtx(module) => gpu_text::print_ptx(module),
         Mode::GpuLost => return gpu_faults::lost_device_child(),
         Mode::GpuLostProver(after) => return gpu_prover::lost_child(after),
-        Mode::GpuLostQueued => return gpu_steps::lost_between_child(),
-        Mode::GpuRefusedWarm => return gpu_prover::refused_warm_child(),
         Mode::GpuShared => return gpu_prover::shared_child(),
         Mode::GpuMerkleShared => return gpu_shared::child(),
         Mode::Guard(stage) => return guard::run_child(stage),

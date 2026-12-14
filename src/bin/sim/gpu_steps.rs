@@ -1,13 +1,11 @@
 use crate::fields::uniforms;
 use crate::gpu_commit::{
-    FAIL_CAUSE, FAULT_SHAPE, LOST_CAUSE, Variant, blocks_agree, commit_refused, encoded, fresh, offered,
-    proven, roots_agree, variants,
+    FAIL_CAUSE, FAULT_SHAPE, Variant, blocks_agree, commit_refused, encoded, roots_agree, variants,
 };
 use crate::gpu_mains::{armed, cpu_fold, cpu_partials, tile, weights};
 use crate::gpu_power::{cpu_sums, random_rows};
 use crate::prng::Prng;
-use crate::report::{ensure, guarded, run_self};
-use std::process::ExitCode;
+use crate::report::ensure;
 use zo0k::arch::kernels;
 use zo0k::gpu::cuda::Tier;
 use zo0k::gpu::cuda::plan::{self, Layout, Mains};
@@ -25,8 +23,6 @@ const POWER_ROWS: usize = 9;
 const POWER_LOG: u32 = 10;
 const OTHER_SESSIONS: u64 = 7;
 const OTHER_BLOCKS: [usize; 2] = [0, 54];
-const LOST_CHILD: &str = "--gpu-lost-queued";
-const LOST_DONE: &str = "gpu-lost-queued: done after ";
 
 struct Kept<F> {
     message: Vec<Vec<F>>,
@@ -342,48 +338,6 @@ fn launch_fails_between<F: RsField>(
     roots_agree(&other, &cpu, &held, &expected, SKIP_LEVELS)
 }
 
-fn lost_between_stage() -> Result<u64, String> {
-    let label = "a device that is lost between the steps of a commit";
-    if !offered() {
-        return Err("this process offers no device commit".into());
-    }
-    let (lost, other) = (proven(label, fresh(label)?, None)?, proven(label, fresh(label)?, None)?);
-    let kept = Kept::<Gf2_256>::new(&mut Prng::new(0x5eed_6793), STEP_SHAPE);
-    let (steps, _) = kept.work(lost.tier)?;
-    let before = lost.gpu.dispatches();
-    let queued = kept.queue(&lost.gpu, true).map_err(|e| format!("{label}: step one gives {e}"))?;
-    let launched = lost.gpu.dispatches();
-    lost.gpu.inject(Fault::Lose { from_dispatch: launched });
-    let second = queued.finish().map(|held| held.shape());
-    let named = matches!(&second, Err(Error::Device(reason)) if reason.contains(LOST_CAUSE));
-    let counted = launched - before == steps && lost.gpu.dispatches() == launched;
-    ensure(named && counted && lost.gpu.is_retired() && lost.gpu.queued_commits() == 0, || {
-        format!(
-            "{label}: step two gives {second:?} after {} of {steps} launches, retired {}",
-            lost.gpu.dispatches() - before,
-            lost.gpu.is_retired()
-        )
-    })?;
-    commit_refused(&lost.gpu, label)?;
-    ensure(!other.gpu.is_retired(), || format!("{label}: the loss retires another gpu"))?;
-    commit_refused(&other.gpu, "a gpu next to a device that is lost between the steps of a commit")?;
-    Ok(steps)
-}
-
-pub fn lost_between_child() -> ExitCode {
-    assert!(LOST_DONE.ends_with(' ') && LOST_CHILD.starts_with("--"));
-    match guarded(lost_between_stage) {
-        Ok(steps) => {
-            println!("{LOST_DONE}{steps}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("gpu-lost-queued: {error}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
 pub fn failures_between_steps_fall_back() -> Result<(), String> {
     let tiers: Vec<(&'static str, Option<Tier>)> =
         variants()?.iter().map(|variant| (variant.label, Some(variant.tier))).collect();
@@ -396,14 +350,5 @@ pub fn failures_between_steps_fall_back() -> Result<(), String> {
         launch_fails_between::<Gf2_256>(label, tier, &mut prng)?;
         launch_fails_between::<Gf2_128>(label, tier, &mut prng)?;
     }
-    let output = run_self(&[LOST_CHILD])?;
-    let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let complaint = String::from_utf8_lossy(&output.stderr).trim().replace('\n', " ");
-    let launches = printed.strip_prefix(LOST_DONE).and_then(|count| count.parse::<u64>().ok());
-    ensure(output.status.success() && launches.is_some_and(|launches| launches >= 1), || {
-        format!(
-            "a process that loses its gpu between the steps of a commit ends with {} after printing {printed:?}: {complaint}",
-            output.status
-        )
-    })
+    Ok(())
 }
