@@ -56,6 +56,7 @@ fn hash_rows_scratch<H: Hasher, F: Field>(
     crate::merkle::hash_rows_scratch_with(
         rows,
         start,
+        start,
         count,
         CacheProfile::detect(),
         Isa::detect().hash_lanes(),
@@ -188,7 +189,7 @@ impl Hasher for Blake3 {
         assert!(!rows.is_empty());
         assert!(out.len() == count);
         const KEY: [u32; 8] = Domain::MerkleLeaf.key_words();
-        let done = blake3_arch::hash_rows_direct(Isa::detect(), &KEY, rows, start, out);
+        let done = blake3_arch::hash_rows_direct(Isa::detect(), &KEY, rows, start, start, out);
         if done < count {
             hash_rows_scratch::<Self, F>(rows, start + done, count - done, scratch, &mut out[done..]);
         }
@@ -253,7 +254,7 @@ impl Hasher for Keccak256 {
         assert!(!rows.is_empty());
         assert!(out.len() == count);
         const KEY: [u64; 4] = Domain::MerkleLeaf.key_lanes();
-        let done = keccak_arch::hash_rows_direct(Isa::detect(), &KEY, rows, start, out);
+        let done = keccak_arch::hash_rows_direct(Isa::detect(), &KEY, rows, start, start, out);
         if done < count {
             hash_rows_scratch::<Self, F>(rows, start + done, count - done, scratch, &mut out[done..]);
         }

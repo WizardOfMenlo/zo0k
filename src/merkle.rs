@@ -8,8 +8,8 @@ use crate::parallel;
 use std::ptr;
 
 const PARALLEL_THRESHOLD: usize = 1 << 10;
-const SUBTREE_HEIGHT: usize = 9;
-const SUBTREE_LEAVES: usize = 1 << SUBTREE_HEIGHT;
+pub(crate) const SUBTREE_HEIGHT: usize = 9;
+pub(crate) const SUBTREE_LEAVES: usize = 1 << SUBTREE_HEIGHT;
 const SUBTREE_PIECE_MIN: usize = 4;
 const PRUNE_LEAVES_SMALL: usize = 1 << 15;
 const PRUNE_LEAVES_LARGE: usize = 1 << 18;
@@ -63,9 +63,10 @@ pub fn leaf_tile_row(rows_count: usize, visit: usize) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn hash_rows_scratch_with<F: Field>(
-    rows: &[Vec<F>],
-    start: usize,
+pub(crate) fn hash_rows_scratch_with<F: Field, S: AsRef<[F]>>(
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     count: usize,
     profile: CacheProfile,
     lanes: usize,
@@ -84,14 +85,15 @@ pub(crate) fn hash_rows_scratch_with<F: Field>(
     let mut done = 0;
     while done < count {
         let batch = (count - done).min(tile_cap);
-        let base = start + done;
+        let base = slice_start + done;
+        let leaf_base = leaf_start + done;
         for lane in 0..batch {
             let off = lane * leaf_len_bytes;
-            scratch[off..off + 8].copy_from_slice(&((base + lane) as u64).to_le_bytes());
+            scratch[off..off + 8].copy_from_slice(&((leaf_base + lane) as u64).to_le_bytes());
         }
         for visit in 0..rows.len() {
             let row_index = leaf_tile_row(rows.len(), visit);
-            let row = &rows[row_index];
+            let row = rows[row_index].as_ref();
             let col_off = 8 + row_index * F::BYTES;
             let slice = &row[base..base + batch];
             for (lane, &element) in slice.iter().enumerate() {
@@ -388,6 +390,100 @@ fn try_from_rows_gpu<H: Hasher, F: Field>(
     Some(MerkleTree { levels, num_leaves: len, skip_levels })
 }
 
+pub(crate) fn will_use_gpu<H: Hasher, F: Field>(cpu: &Cpu, gpu: &Gpu, rows_count: usize, len: usize) -> bool {
+    if len < SUBTREE_LEAVES * 2 || !Gpu::has_merkle_kernel::<H, F>() || !gpu.supports_merkle() {
+        return false;
+    }
+    let leaf_len_bytes = 8 + rows_count * F::BYTES;
+    let skip_levels = choose_skip_levels(len, leaf_len_bytes);
+    rows_count <= MERKLE_ROWS_MAX
+        && skip_levels <= MERKLE_SKIP_MAX
+        && len >= (1usize << skip_levels)
+        && gpu
+            .merkle_bytes_min::<H>(cpu.isa(), parallel::threads())
+            .is_some_and(|min| len.saturating_mul(leaf_len_bytes) >= min)
+}
+
+pub(crate) struct TreeBuilder {
+    levels: Vec<Vec<Digest>>,
+    ptrs: Vec<(RawMut, usize)>,
+    lens: Vec<usize>,
+    num_leaves: usize,
+    skip_levels: usize,
+}
+
+impl TreeBuilder {
+    pub(crate) fn new(num_leaves: usize, leaf_len_bytes: usize) -> Self {
+        assert!(num_leaves >= SUBTREE_LEAVES * 2 && leaf_len_bytes >= 8);
+        let skip_levels = choose_skip_levels(num_leaves, leaf_len_bytes);
+        let lens = level_lengths(num_leaves, SUBTREE_HEIGHT + 1);
+        let mut levels: Vec<Vec<Digest>> =
+            lens[skip_levels..].iter().map(|&n| Vec::with_capacity(n)).collect();
+        let mut ptrs: Vec<(RawMut, usize)> = vec![(RawMut(ptr::null_mut()), 0); skip_levels];
+        for (level, &n) in levels.iter_mut().zip(&lens[skip_levels..]) {
+            ptrs.push((RawMut(level.as_mut_ptr()), n));
+        }
+        assert!(ptrs.len() == SUBTREE_HEIGHT + 1);
+        Self { levels, ptrs, lens, num_leaves, skip_levels }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hash_subtrees<H: Hasher, F: Field, S: AsRef<[F]>>(
+        &self,
+        isa: Isa,
+        profile: CacheProfile,
+        rows: &[S],
+        slice_start: usize,
+        leaf_start: usize,
+        count: usize,
+        scratch: &mut Vec<u8>,
+    ) {
+        assert!(leaf_start.is_multiple_of(SUBTREE_LEAVES) && count >= 1);
+        assert!(leaf_start + count <= self.num_leaves);
+        assert!(count.is_multiple_of(SUBTREE_LEAVES) || leaf_start + count == self.num_leaves);
+        let mut buf_a = [[0u8; 32]; SUBTREE_LEAVES];
+        let mut buf_b = [[0u8; 32]; SUBTREE_LEAVES / 2];
+        let num_subtrees = count.div_ceil(SUBTREE_LEAVES);
+        for local_sub in 0..num_subtrees {
+            let local_off = local_sub << SUBTREE_HEIGHT;
+            let cur_len = (count - local_off).min(SUBTREE_LEAVES);
+            let col = leaf_start + local_off;
+            let subtree = col >> SUBTREE_HEIGHT;
+            kernels::hash_row_slices::<H, F, S>(
+                isa,
+                profile,
+                rows,
+                slice_start + local_off,
+                col,
+                scratch,
+                &mut buf_a[..cur_len],
+            );
+            if self.skip_levels == 0 {
+                write_disjoint(self.ptrs[0].0, col, self.ptrs[0].1, &buf_a[..cur_len]);
+            }
+            build_subtree_from_depth::<H>(
+                isa,
+                subtree,
+                cur_len,
+                0,
+                &mut buf_a,
+                &mut buf_b,
+                &self.ptrs,
+                self.skip_levels,
+            );
+        }
+    }
+
+    pub(crate) fn finish<H: Hasher>(mut self, isa: Isa) -> MerkleTree {
+        for (level, &n) in self.levels.iter_mut().zip(&self.lens[self.skip_levels..]) {
+            unsafe { level.set_len(n) };
+        }
+        finish_levels::<H>(isa, &mut self.levels);
+        assert_eq!(self.levels.last().expect("root").len(), 1);
+        MerkleTree { levels: self.levels, num_leaves: self.num_leaves, skip_levels: self.skip_levels }
+    }
+}
+
 pub(crate) fn skip_levels_of(len: usize, leaf_len_bytes: usize) -> usize {
     assert!(len > 0 && leaf_len_bytes >= 8);
     let skip = if len < SUBTREE_LEAVES * 2 { 0 } else { choose_skip_levels(len, leaf_len_bytes) };
@@ -446,45 +542,26 @@ impl MerkleTree {
         {
             return tree;
         }
-        let lens = level_lengths(len, SUBTREE_HEIGHT + 1);
-        let mut levels: Vec<Vec<Digest>> =
-            lens[skip_levels..].iter().map(|&n| Vec::with_capacity(n)).collect();
-        let mut ptrs: Vec<(RawMut, usize)> = vec![(RawMut(ptr::null_mut()), 0); skip_levels];
-        for (level, &n) in levels.iter_mut().zip(&lens[skip_levels..]) {
-            ptrs.push((RawMut(level.as_mut_ptr()), n));
-        }
-        assert!(ptrs.len() == SUBTREE_HEIGHT + 1);
+        let builder = TreeBuilder::new(len, leaf_len_bytes);
         let num_subtrees = len.div_ceil(SUBTREE_LEAVES);
         let piece_min = subtree_piece_min(num_subtrees, leaf_len_bytes);
         parallel::map_pieces(num_subtrees, piece_min, |range| {
             let mut scratch = Vec::new();
-            let mut buf_a = [[0u8; 32]; SUBTREE_LEAVES];
-            let mut buf_b = [[0u8; 32]; SUBTREE_LEAVES / 2];
-            for subtree in range {
-                let start = subtree << SUBTREE_HEIGHT;
-                let end = ((subtree + 1) << SUBTREE_HEIGHT).min(len);
-                let cur_len = end - start;
-                kernels::hash_rows::<H, F>(isa, profile, rows, start, &mut scratch, &mut buf_a[..cur_len]);
-                if skip_levels == 0 {
-                    write_disjoint(ptrs[0].0, start, ptrs[0].1, &buf_a[..cur_len]);
-                }
-                build_subtree_from_depth::<H>(
+            let start = range.start << SUBTREE_HEIGHT;
+            let end = (range.end << SUBTREE_HEIGHT).min(len);
+            if start < end {
+                builder.hash_subtrees::<H, F, Vec<F>>(
                     isa,
-                    subtree,
-                    cur_len,
-                    0,
-                    &mut buf_a,
-                    &mut buf_b,
-                    &ptrs,
-                    skip_levels,
+                    profile,
+                    rows,
+                    start,
+                    start,
+                    end - start,
+                    &mut scratch,
                 );
             }
         });
-        for (level, &n) in levels.iter_mut().zip(&lens[skip_levels..]) {
-            unsafe { level.set_len(n) };
-        }
-        finish_levels::<H>(isa, &mut levels);
-        Self { levels, num_leaves: len, skip_levels }
+        builder.finish::<H>(isa)
     }
 
     pub fn root(&self) -> Digest {

@@ -462,6 +462,36 @@ macro_rules! define_gf2_isa_kernels {
             unsafe { k128::round_coefficients::<$lane>(a_low, a_high, b_low, b_high) }
         }
 
+        #[allow(clippy::too_many_arguments)]
+        $($(#[$attr])+)?
+        pub(crate) unsafe fn r1cs_round_first_128(
+            a_low: &[Gf2_128],
+            a_high: &[Gf2_128],
+            b_low: &[Gf2_128],
+            b_high: &[Gf2_128],
+            eq_low: &[Gf2_128],
+            eq_high: &[Gf2_128],
+        ) -> [Gf2_128; 4] {
+            unsafe { k128::r1cs_round_first::<$lane>(a_low, a_high, b_low, b_high, eq_low, eq_high) }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        $($(#[$attr])+)?
+        pub(crate) unsafe fn r1cs_round_general_128(
+            a_low: &[Gf2_128],
+            a_high: &[Gf2_128],
+            b_low: &[Gf2_128],
+            b_high: &[Gf2_128],
+            c_low: &[Gf2_128],
+            c_high: &[Gf2_128],
+            eq_low: &[Gf2_128],
+            eq_high: &[Gf2_128],
+        ) -> [Gf2_128; 4] {
+            unsafe {
+                k128::r1cs_round_general::<$lane>(a_low, a_high, b_low, b_high, c_low, c_high, eq_low, eq_high)
+            }
+        }
+
         $($(#[$attr])+)?
         pub(crate) unsafe fn fold_slice_128(low: &mut [Gf2_128], high: &[Gf2_128], challenge: Gf2_128) {
             unsafe { k128::fold_slice::<$lane>(low, high, challenge) };
@@ -771,6 +801,36 @@ macro_rules! define_gf2_isa_kernels {
             b_high: &[Gf2_256],
         ) -> (Gf2_256, Gf2_256) {
             unsafe { k256::round_coefficients::<$lane>(a_low, a_high, b_low, b_high) }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        $($(#[$attr])+)?
+        pub(crate) unsafe fn r1cs_round_first_256(
+            a_low: &[Gf2_256],
+            a_high: &[Gf2_256],
+            b_low: &[Gf2_256],
+            b_high: &[Gf2_256],
+            eq_low: &[Gf2_256],
+            eq_high: &[Gf2_256],
+        ) -> [Gf2_256; 4] {
+            unsafe { k256::r1cs_round_first::<$lane>(a_low, a_high, b_low, b_high, eq_low, eq_high) }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        $($(#[$attr])+)?
+        pub(crate) unsafe fn r1cs_round_general_256(
+            a_low: &[Gf2_256],
+            a_high: &[Gf2_256],
+            b_low: &[Gf2_256],
+            b_high: &[Gf2_256],
+            c_low: &[Gf2_256],
+            c_high: &[Gf2_256],
+            eq_low: &[Gf2_256],
+            eq_high: &[Gf2_256],
+        ) -> [Gf2_256; 4] {
+            unsafe {
+                k256::r1cs_round_general::<$lane>(a_low, a_high, b_low, b_high, c_low, c_high, eq_low, eq_high)
+            }
         }
 
         $($(#[$attr])+)?

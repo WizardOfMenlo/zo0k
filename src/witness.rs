@@ -5,14 +5,16 @@ use crate::field::Field;
 use crate::gpu::{Gpu, MERKLE_ROWS_MAX, QueuedRows};
 use crate::hash::Hasher;
 use crate::mask::Mask;
+use crate::merkle;
 use crate::oracle::{Opening, Oracle};
 use crate::pages;
 use crate::parallel;
 use crate::parameters::{MASK_LEN, Stage};
-use crate::reed_solomon::RsField;
+use crate::reed_solomon::{self, RsField};
 use crate::rng::Rng;
 use crate::sumcheck;
 use crate::transcript::ProverTranscript;
+use std::marker::PhantomData;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row<F> {
@@ -114,6 +116,8 @@ trait Encoder<F: RsField> {
 
 struct OnCpu<'a>(&'a Cpu);
 
+struct OnCpuCommit<'a, H>(&'a Cpu, PhantomData<H>);
+
 struct OnDevice<'a> {
     gpu: &'a Gpu,
     kept_rows: Option<usize>,
@@ -127,6 +131,17 @@ impl<F: RsField> Encoder<F> for OnCpu<'_> {
         let encoded = kernels::encode_batch(self.0.isa(), self.0.profile(), parts, len);
         assert_eq!(encoded.len(), parts.len());
         encoded
+    }
+}
+
+impl<F: RsField, H: Hasher> Encoder<F> for OnCpuCommit<'_, H> {
+    type Code = Oracle<F>;
+
+    fn encode<const P: usize>(self, parts: &[[&[F]; P]], len: usize, main_part: usize) -> Oracle<F> {
+        assert!(!parts.is_empty() && main_part < P);
+        let (rows, tree) = reed_solomon::encode_and_commit_batch_rs::<F, H, P>(parts, len, self.0);
+        assert_eq!(rows.len(), parts.len());
+        Oracle::from_parts(rows, tree)
     }
 }
 
@@ -161,6 +176,14 @@ impl<F: RsField> Message<F> {
         assert_eq!(encoded.len(), total_rows);
         assert!(encoded.iter().all(|row| row.len() == stage.domain_size));
         encoded
+    }
+
+    fn commit_cpu<H: Hasher>(&self, cpu: &Cpu, stage: &Stage, extra_row: Option<&Row<F>>) -> Oracle<F> {
+        let total_rows = stage.rows() + usize::from(extra_row.is_some());
+        let oracle = self.encode_with(stage, extra_row, OnCpuCommit::<H>(cpu, PhantomData));
+        assert_eq!(oracle.shape(), (total_rows, stage.domain_size));
+        assert!(!oracle.is_on_device());
+        oracle
     }
 
     fn encode_with<E: Encoder<F>>(&self, stage: &Stage, extra_row: Option<&Row<F>>, encoder: E) -> E::Code {
@@ -318,9 +341,16 @@ impl<F: RsField> Witness<F> {
         let (oracle, marks) = match on_device {
             Some(committed) => committed,
             None => {
-                let rows = message.encode(cpu, stage, extra);
-                assert_eq!(rows.len(), total_rows);
-                (Oracle::commit_with_gpu::<H>(cpu, gpu, rows), None)
+                let use_gpu_merkle =
+                    gpu.is_some_and(|g| merkle::will_use_gpu::<H, F>(cpu, g, total_rows, stage.domain_size));
+                let oracle = if use_gpu_merkle {
+                    let rows = message.encode(cpu, stage, extra);
+                    assert_eq!(rows.len(), total_rows);
+                    Oracle::commit_with_gpu::<H>(cpu, gpu, rows)
+                } else {
+                    message.commit_cpu::<H>(cpu, stage, extra)
+                };
+                (oracle, None)
             }
         };
         assert!(oracle.shape() == (total_rows, stage.domain_size));
@@ -351,8 +381,7 @@ impl<F: RsField> Committed<'_, F> {
         let Some(message) = self.message else {
             return Err(error);
         };
-        let rows = message.encode(cpu, self.stage, self.base_case_mask);
-        let rebuilt = Oracle::commit::<H>(cpu, rows);
+        let rebuilt = message.commit_cpu::<H>(cpu, self.stage, self.base_case_mask);
         if rebuilt.root() != self.oracle.root() {
             self.oracle.distrust();
             return Err(Error::Device(format!(

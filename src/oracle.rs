@@ -63,6 +63,13 @@ impl<F: Field> Oracle<F> {
         Self { tree, rows: Rows::Host(rows) }
     }
 
+    pub(crate) fn from_parts(rows: Vec<Vec<F>>, tree: MerkleTree) -> Self {
+        assert!(!rows.is_empty());
+        let len = rows[0].len();
+        assert!(rows.iter().all(|row| row.len() == len) && len > 0);
+        Self { tree, rows: Rows::Host(rows) }
+    }
+
     pub(crate) fn commit_device<H: Hasher>(cpu: &Cpu, held: DeviceRows) -> Result<Self> {
         held.holds::<F>()?;
         let (width, len) = held.shape();

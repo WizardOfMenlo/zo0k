@@ -1,6 +1,9 @@
 use crate::arch::gf2;
 use crate::arch::{CacheProfile, Isa};
+use crate::backend::Cpu;
 use crate::field::{BinaryField, Field, Gf2_128, Gf2_256};
+use crate::hash::Hasher;
+use crate::merkle::{self, MerkleTree, TreeBuilder};
 use crate::pages;
 use crate::parallel;
 use std::any::TypeId;
@@ -79,6 +82,7 @@ const TRANSPOSE_MIN_LEN: usize = 4096;
 const TRANSPOSE_MIN_QUERIES: usize = 12;
 const PRUNED_EVAL_MIN_LEN: usize = 32;
 const PRUNED_EVAL_MIN_QUERIES: usize = 8;
+const L2_TILE_FUSE_BYTES: usize = 1 << 20;
 
 #[inline(always)]
 fn is_same<A: 'static, B: 'static>() -> bool {
@@ -151,6 +155,30 @@ pub(crate) fn encode_batch_rs<F: RsField, const P: usize>(
         return encode_batch_with(&r, len, isa, profile).into_iter().map(cast_vec).collect();
     }
     F::encode_batch(rows, len)
+}
+
+pub(crate) fn encode_and_commit_batch_rs<F: RsField, H: Hasher, const P: usize>(
+    rows: &[[&[F]; P]],
+    len: usize,
+    cpu: &Cpu,
+) -> (Vec<Vec<F>>, MerkleTree) {
+    assert!(!rows.is_empty() && len > 0);
+    assert!(len as u64 <= MAX_DOMAIN_SIZE);
+    if is_same::<F, Gf2_128>() {
+        let r: Vec<[&[Gf2_128]; P]> =
+            rows.iter().map(|row| std::array::from_fn(|k| cast_slice::<F, Gf2_128>(row[k]))).collect();
+        let (encoded, tree) = encode_and_commit_batch_with::<Gf2_128, H, P>(&r, len, cpu);
+        return (encoded.into_iter().map(cast_vec).collect(), tree);
+    }
+    if is_same::<F, Gf2_256>() {
+        let r: Vec<[&[Gf2_256]; P]> =
+            rows.iter().map(|row| std::array::from_fn(|k| cast_slice::<F, Gf2_256>(row[k]))).collect();
+        let (encoded, tree) = encode_and_commit_batch_with::<Gf2_256, H, P>(&r, len, cpu);
+        return (encoded.into_iter().map(cast_vec).collect(), tree);
+    }
+    let encoded = F::encode_batch(rows, len);
+    let tree = MerkleTree::from_rows_with_gpu::<H, F>(cpu, None, &encoded);
+    (encoded, tree)
 }
 
 pub(crate) fn evaluate_at_rs<F: RsField>(coefficients: &[F], index: usize, isa: Isa) -> F {
@@ -1354,48 +1382,50 @@ fn run_sub_octant_tasks<F: BinaryField>(
     );
 }
 
-fn evaluate_batch_half0_fused64<F: BinaryField>(
-    buffers: &mut [Vec<F>],
-    half: usize,
-    len: usize,
-    exec: RsExec,
-) {
+fn outer_batch_half0_fused64<F: BinaryField>(buffers: &mut [Vec<F>], half: usize, exec: RsExec) {
     let e = half / 8;
     let e2 = e / 8;
     let slice_len = exec.profile.fft_fused64_split_elems.min(e2);
     let slices = e2 / slice_len;
     let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(exec.profile.fft_fused64_tile::<F>());
     assert!(!buffers.is_empty() && slices >= 1 && slices * slice_len == e2);
-    assert!(half <= len && half.is_multiple_of(64));
+    assert!(half.is_multiple_of(64));
     let domain = Domain::get();
     let a_tw = domain.radix8_twiddle_pairs(0, e);
     let b_tw: [([(u128, u128); 5], bool); 8] =
         std::array::from_fn(|k| domain.radix8_twiddle_pairs(k * e, e2));
-    {
-        let mut tasks: Vec<[[&mut [F]; 8]; 8]> = Vec::with_capacity(buffers.len() * slices);
-        for buf in buffers.iter_mut() {
-            let h0 = unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr(), half) };
-            let mut iters: [[_; 8]; 8] = split_octants_mut(h0).map(|oct| {
-                let mut subs = oct.chunks_exact_mut(e2);
-                std::array::from_fn(|_| subs.next().expect("sub").chunks_exact_mut(slice_len))
-            });
-            for _ in 0..slices {
-                tasks.push(std::array::from_fn(|k| {
-                    std::array::from_fn(|s| iters[k][s].next().expect("slice"))
-                }));
-            }
+    let mut tasks: Vec<[[&mut [F]; 8]; 8]> = Vec::with_capacity(buffers.len() * slices);
+    for buf in buffers.iter_mut() {
+        let h0 = unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr(), half) };
+        let mut iters: [[_; 8]; 8] = split_octants_mut(h0).map(|oct| {
+            let mut subs = oct.chunks_exact_mut(e2);
+            std::array::from_fn(|_| subs.next().expect("sub").chunks_exact_mut(slice_len))
+        });
+        for _ in 0..slices {
+            tasks.push(std::array::from_fn(|k| std::array::from_fn(|s| iters[k][s].next().expect("slice"))));
         }
-        parallel::for_each_piece_mut_with(
-            &mut tasks,
-            1,
-            || vec![MaybeUninit::uninit(); 8 * oct_stride],
-            |scratch, _, piece| {
-                for subs in piece {
-                    run_half0_fused64_task(subs, scratch, slice_len, &a_tw, &b_tw, exec);
-                }
-            },
-        );
     }
+    parallel::for_each_piece_mut_with(
+        &mut tasks,
+        1,
+        || vec![MaybeUninit::uninit(); 8 * oct_stride],
+        |scratch, _, piece| {
+            for subs in piece {
+                run_half0_fused64_task(subs, scratch, slice_len, &a_tw, &b_tw, exec);
+            }
+        },
+    );
+}
+
+fn evaluate_batch_half0_fused64<F: BinaryField>(
+    buffers: &mut [Vec<F>],
+    half: usize,
+    len: usize,
+    exec: RsExec,
+) {
+    assert!(!buffers.is_empty() && half <= len && half.is_multiple_of(64));
+    let e2 = half / 64;
+    outer_batch_half0_fused64(buffers, half, exec);
     let mut sub_tasks: Vec<(usize, &mut [F])> = Vec::with_capacity(buffers.len() * 64);
     for buf in buffers.iter_mut() {
         let h0 = unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr(), half) };
@@ -1406,6 +1436,30 @@ fn evaluate_batch_half0_fused64<F: BinaryField>(
     run_sub_octant_tasks(&mut sub_tasks, e2, len, exec);
 }
 
+fn outer_batch_half0_radix8<F: BinaryField>(buffers: &mut [Vec<F>], half: usize, exec: RsExec) {
+    assert!(!buffers.is_empty() && half >= RADIX8_OUTER_MIN && half.is_power_of_two());
+    let e = half / 8;
+    let domain = Domain::get();
+    let (w4, w2, w1) = domain.radix8_twiddles(0, e);
+    let slice_len = if e >= 2 * exec.profile.fft_slice_elems { exec.profile.fft_slice_elems } else { e };
+    let slices_per_row = e / slice_len;
+    assert_eq!(slices_per_row * slice_len, e);
+    let mut r8_tasks: Vec<[&mut [F]; 8]> = Vec::with_capacity(buffers.len() * slices_per_row);
+    for buf in buffers.iter_mut() {
+        let h0 = unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr(), half) };
+        let mut iters: [_; 8] = split_octants_mut(h0).map(|s| s.chunks_exact_mut(slice_len));
+        for _ in 0..slices_per_row {
+            r8_tasks.push(std::array::from_fn(|k| iters[k].next().expect("slice")));
+        }
+    }
+    parallel::for_each_piece_mut(&mut r8_tasks, 1, |_, piece| {
+        for task in piece {
+            let [o0, o1, o2, o3, o4, o5, o6, o7] = task;
+            gf2::butterfly_radix8_octants(exec.isa, [o0, o1, o2, o3, o4, o5, o6, o7], w4, w2, w1);
+        }
+    });
+}
+
 fn evaluate_batch_half0<F: BinaryField>(buffers: &mut [Vec<F>], half: usize, len: usize, exec: RsExec) {
     assert!(!buffers.is_empty() && half >= 1 && half.is_power_of_two());
     if exec.profile.fft_use_fused64::<F>(half) && half <= len {
@@ -1413,27 +1467,7 @@ fn evaluate_batch_half0<F: BinaryField>(buffers: &mut [Vec<F>], half: usize, len
     }
     if buffers.len() < 2 * parallel::threads() && half >= RADIX8_OUTER_MIN && half <= len {
         let e = half / 8;
-        let domain = Domain::get();
-        let (w4, w2, w1) = domain.radix8_twiddles(0, e);
-        let slice_len = if e >= 2 * exec.profile.fft_slice_elems { exec.profile.fft_slice_elems } else { e };
-        let slices_per_row = e / slice_len;
-        assert_eq!(slices_per_row * slice_len, e);
-        {
-            let mut r8_tasks: Vec<[&mut [F]; 8]> = Vec::with_capacity(buffers.len() * slices_per_row);
-            for buf in buffers.iter_mut() {
-                let h0 = unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr(), half) };
-                let mut iters: [_; 8] = split_octants_mut(h0).map(|s| s.chunks_exact_mut(slice_len));
-                for _ in 0..slices_per_row {
-                    r8_tasks.push(std::array::from_fn(|k| iters[k].next().expect("slice")));
-                }
-            }
-            parallel::for_each_piece_mut(&mut r8_tasks, 1, |_, piece| {
-                for task in piece {
-                    let [o0, o1, o2, o3, o4, o5, o6, o7] = task;
-                    gf2::butterfly_radix8_octants(exec.isa, [o0, o1, o2, o3, o4, o5, o6, o7], w4, w2, w1);
-                }
-            });
-        }
+        outer_batch_half0_radix8(buffers, half, exec);
         let mut oct_tasks: Vec<(usize, &mut [F])> = Vec::with_capacity(buffers.len() * 8);
         for buf in buffers.iter_mut() {
             let h0 = unsafe { slice::from_raw_parts_mut(buf.as_mut_ptr(), half) };
@@ -1568,6 +1602,50 @@ fn run_split_fused64_task<F: BinaryField>(
     }
 }
 
+fn outer_batch_rest_fused64<F: BinaryField>(
+    buffers: &mut [Vec<F>],
+    quotients: &[Vec<F>],
+    half: usize,
+    alloc_len: usize,
+    split_rest: bool,
+    exec: RsExec,
+) {
+    let e2 = half / 64;
+    let slice_len = if split_rest { exec.profile.fft_fused64_split_elems.min(e2) } else { e2 };
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(exec.profile.fft_fused64_tile::<F>());
+    assert!(!buffers.is_empty() && e2.is_multiple_of(slice_len));
+    assert_eq!(buffers.len(), quotients.len());
+    let mut tasks: Vec<SplitFused64Task<'_, F>> = Vec::new();
+    let mut novel_lows: Vec<&[F]> = Vec::with_capacity(buffers.len());
+    for (row_idx, buf) in buffers.iter_mut().enumerate() {
+        let spare = &mut buf.spare_capacity_mut()[..alloc_len];
+        let (first_half, rest_halves) = spare.split_at_mut(half);
+        novel_lows.push(unsafe { slice::from_raw_parts(first_half.as_ptr().cast::<F>(), half) });
+        push_split_fused64_tasks(&mut tasks, row_idx, rest_halves, half, slice_len);
+    }
+    let novel_lows = &novel_lows;
+    parallel::for_each_piece_mut_with(
+        &mut tasks,
+        1,
+        || vec![MaybeUninit::uninit(); 8 * oct_stride],
+        |scratch, _, piece| {
+            for (row_idx, half_idx, off, dst_subs) in piece {
+                run_split_fused64_task(
+                    novel_lows[*row_idx],
+                    &quotients[*row_idx],
+                    scratch,
+                    *half_idx,
+                    *off,
+                    dst_subs,
+                    half,
+                    slice_len,
+                    exec,
+                );
+            }
+        },
+    );
+}
+
 fn evaluate_batch_rest_split_fused64<F: BinaryField>(
     buffers: &mut [Vec<F>],
     quotients: &[Vec<F>],
@@ -1577,41 +1655,8 @@ fn evaluate_batch_rest_split_fused64<F: BinaryField>(
     exec: RsExec,
 ) {
     let e2 = half / 64;
-    let slice_len = exec.profile.fft_fused64_split_elems.min(e2);
-    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(exec.profile.fft_fused64_tile::<F>());
-    assert!(!buffers.is_empty() && e2.is_multiple_of(slice_len));
-    assert_eq!(buffers.len(), quotients.len());
-    {
-        let mut tasks: Vec<SplitFused64Task<'_, F>> = Vec::new();
-        let mut novel_lows: Vec<&[F]> = Vec::with_capacity(buffers.len());
-        for (row_idx, buf) in buffers.iter_mut().enumerate() {
-            let spare = &mut buf.spare_capacity_mut()[..alloc_len];
-            let (first_half, rest_halves) = spare.split_at_mut(half);
-            novel_lows.push(unsafe { slice::from_raw_parts(first_half.as_ptr().cast::<F>(), half) });
-            push_split_fused64_tasks(&mut tasks, row_idx, rest_halves, half, slice_len);
-        }
-        let novel_lows = &novel_lows;
-        parallel::for_each_piece_mut_with(
-            &mut tasks,
-            1,
-            || vec![MaybeUninit::uninit(); 8 * oct_stride],
-            |scratch, _, piece| {
-                for (row_idx, half_idx, off, dst_subs) in piece {
-                    run_split_fused64_task(
-                        novel_lows[*row_idx],
-                        &quotients[*row_idx],
-                        scratch,
-                        *half_idx,
-                        *off,
-                        dst_subs,
-                        half,
-                        slice_len,
-                        exec,
-                    );
-                }
-            },
-        );
-    }
+    assert!(!buffers.is_empty() && buffers.len() == quotients.len());
+    outer_batch_rest_fused64(buffers, quotients, half, alloc_len, true, exec);
     let mut sub_tasks: Vec<(usize, &mut [F])> = Vec::new();
     for buf in buffers.iter_mut() {
         let spare = &mut buf.spare_capacity_mut()[..alloc_len];
@@ -1627,6 +1672,55 @@ fn evaluate_batch_rest_split_fused64<F: BinaryField>(
     run_sub_octant_tasks(&mut sub_tasks, e2, len, exec);
 }
 
+fn outer_batch_rest_radix8<F: BinaryField>(
+    buffers: &mut [Vec<F>],
+    quotients: &[Vec<F>],
+    half: usize,
+    alloc_len: usize,
+    exec: RsExec,
+) {
+    let e = half / 8;
+    let slice_len = if e >= 2 * exec.profile.fft_slice_elems { exec.profile.fft_slice_elems } else { e };
+    let slices_per = e / slice_len;
+    assert!(half >= RADIX8_OUTER_MIN && !buffers.is_empty() && buffers.len() == quotients.len());
+    assert_eq!(slices_per * slice_len, e);
+    let domain = Domain::get();
+    let mut copy_tasks: Vec<CopySliceTask<'_, F>> = Vec::new();
+    let mut novel_lows: Vec<&[F]> = Vec::with_capacity(buffers.len());
+    for (row_idx, buf) in buffers.iter_mut().enumerate() {
+        let spare = &mut buf.spare_capacity_mut()[..alloc_len];
+        let (first_half, rest_halves) = spare.split_at_mut(half);
+        novel_lows.push(unsafe { slice::from_raw_parts(first_half.as_ptr().cast::<F>(), half) });
+        for (idx, dst) in rest_halves.chunks_mut(half).enumerate() {
+            let octants = dst.len() / e;
+            let mut oct_iters: Vec<_> =
+                dst.chunks_exact_mut(e).map(|o| o.chunks_exact_mut(slice_len)).collect();
+            for s in 0..slices_per {
+                let mut out_slices = Vec::with_capacity(octants);
+                for iter in &mut oct_iters {
+                    out_slices.push(iter.next().expect("slice"));
+                }
+                copy_tasks.push((row_idx, idx + 1, s * slice_len, out_slices));
+            }
+        }
+    }
+    let novel_lows = &novel_lows;
+    parallel::for_each_piece_mut(&mut copy_tasks, 1, |_, piece| {
+        for (row_idx, half_idx, off, dst_slices) in piece {
+            let nl = novel_lows[*row_idx];
+            let nh = &quotients[*row_idx];
+            let low_oct: [&[F]; 8] = std::array::from_fn(|k| &nl[k * e + *off..k * e + *off + slice_len]);
+            let high_oct: [&[F]; 8] = std::array::from_fn(|k| {
+                let start = k * e + *off;
+                if start < nh.len() { &nh[start..nh.len().min(start + slice_len)] } else { &[] }
+            });
+            let w_eff = domain.point(*half_idx);
+            let (w4, w2, w1) = domain.radix8_twiddles(*half_idx * half, e);
+            gf2::copy_half_radix8_octants_uninit(exec.isa, low_oct, high_oct, dst_slices, w_eff, w4, w2, w1);
+        }
+    });
+}
+
 fn evaluate_batch_rest_split<F: BinaryField>(
     buffers: &mut [Vec<F>],
     quotients: &[Vec<F>],
@@ -1639,49 +1733,8 @@ fn evaluate_batch_rest_split<F: BinaryField>(
         return evaluate_batch_rest_split_fused64(buffers, quotients, half, alloc_len, len, exec);
     }
     let e = half / 8;
-    let slice_len = if e >= 2 * exec.profile.fft_slice_elems { exec.profile.fft_slice_elems } else { e };
-    let slices_per = e / slice_len;
     assert!(half >= RADIX8_OUTER_MIN && !buffers.is_empty());
-    assert_eq!(slices_per * slice_len, e);
-    let domain = Domain::get();
-    {
-        let mut copy_tasks: Vec<CopySliceTask<'_, F>> = Vec::new();
-        let mut novel_lows: Vec<&[F]> = Vec::with_capacity(buffers.len());
-        for (row_idx, buf) in buffers.iter_mut().enumerate() {
-            let spare = &mut buf.spare_capacity_mut()[..alloc_len];
-            let (first_half, rest_halves) = spare.split_at_mut(half);
-            novel_lows.push(unsafe { slice::from_raw_parts(first_half.as_ptr().cast::<F>(), half) });
-            for (idx, dst) in rest_halves.chunks_mut(half).enumerate() {
-                let octants = dst.len() / e;
-                let mut oct_iters: Vec<_> =
-                    dst.chunks_exact_mut(e).map(|o| o.chunks_exact_mut(slice_len)).collect();
-                for s in 0..slices_per {
-                    let mut out_slices = Vec::with_capacity(octants);
-                    for iter in &mut oct_iters {
-                        out_slices.push(iter.next().expect("slice"));
-                    }
-                    copy_tasks.push((row_idx, idx + 1, s * slice_len, out_slices));
-                }
-            }
-        }
-        let novel_lows = &novel_lows;
-        parallel::for_each_piece_mut(&mut copy_tasks, 1, |_, piece| {
-            for (row_idx, half_idx, off, dst_slices) in piece {
-                let nl = novel_lows[*row_idx];
-                let nh = &quotients[*row_idx];
-                let low_oct: [&[F]; 8] = std::array::from_fn(|k| &nl[k * e + *off..k * e + *off + slice_len]);
-                let high_oct: [&[F]; 8] = std::array::from_fn(|k| {
-                    let start = k * e + *off;
-                    if start < nh.len() { &nh[start..nh.len().min(start + slice_len)] } else { &[] }
-                });
-                let w_eff = domain.point(*half_idx);
-                let (w4, w2, w1) = domain.radix8_twiddles(*half_idx * half, e);
-                gf2::copy_half_radix8_octants_uninit(
-                    exec.isa, low_oct, high_oct, dst_slices, w_eff, w4, w2, w1,
-                );
-            }
-        });
-    }
+    outer_batch_rest_radix8(buffers, quotients, half, alloc_len, exec);
     let mut oct_tasks: Vec<(usize, &mut [F])> = Vec::new();
     for buf in buffers.iter_mut() {
         let spare = &mut buf.spare_capacity_mut()[..alloc_len];
@@ -1771,8 +1824,68 @@ fn evaluate_batch_rest_fused<F: BinaryField>(
 type Radix8Twiddle = ([(u128, u128); 5], bool);
 
 #[allow(clippy::too_many_arguments)]
+fn run_all_halves_fused64_step1<F: BinaryField>(
+    base_ptr: *const F,
+    novel_high: &[F],
+    scratch: &mut [MaybeUninit<F>],
+    octants: usize,
+    e: usize,
+    e2: usize,
+    blk_off: usize,
+    tile: usize,
+    oct_stride: usize,
+    w_eff: u128,
+    a_pairs: &[(u128, u128); 5],
+    a_zero: bool,
+    a_raw: (u128, [u128; 2], [u128; 4]),
+    isa: Isa,
+) {
+    assert!((1..=8).contains(&octants) && blk_off + tile <= e2);
+    assert!(scratch.len() >= 8 * oct_stride && 8 * tile <= oct_stride);
+    let (aw4, aw2, aw1) = a_raw;
+    for s in 0..8 {
+        let pos = s * e2 + blk_off;
+        let low_oct: [&[F]; 8] =
+            std::array::from_fn(|k| unsafe { slice::from_raw_parts(base_ptr.add(k * e + pos), tile) });
+        if pos >= novel_high.len() {
+            gf2::copy_radix8_to_strided_uninit(
+                isa,
+                low_oct,
+                &mut scratch[s * tile..],
+                oct_stride,
+                a_pairs,
+                a_zero,
+            );
+        } else {
+            let high_oct: [&[F]; 8] = std::array::from_fn(|k| {
+                let st = k * e + pos;
+                if st < novel_high.len() { &novel_high[st..novel_high.len().min(st + tile)] } else { &[] }
+            });
+            let mut dst_vec: [&mut [MaybeUninit<F>]; 8] = Default::default();
+            let mut rest = &mut *scratch;
+            for slot in dst_vec.iter_mut().take(octants) {
+                let (head, tail) = rest.split_at_mut(oct_stride);
+                *slot = &mut head[s * tile..s * tile + tile];
+                rest = tail;
+            }
+            gf2::copy_half_radix8_octants_uninit(
+                isa,
+                low_oct,
+                high_oct,
+                &mut dst_vec[..octants],
+                w_eff,
+                aw4,
+                aw2,
+                aw1,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_pow2_fused64_slice<F: BinaryField>(
     base_ptr: *mut F,
+    novel_high: &[F],
     alloc_len: usize,
     half: usize,
     num_halves: usize,
@@ -1791,27 +1904,38 @@ fn run_pow2_fused64_slice<F: BinaryField>(
     assert!(half.is_multiple_of(64) && slice_len.is_multiple_of(tile));
     assert!(off + slice_len <= e2 && scratch.len() >= 8 * oct_stride);
     assert!(alloc_len >= (num_halves - 1) * half + last_octants * e);
+    let domain = Domain::get();
     let blocks = slice_len / tile;
     for h_ord in 0..num_halves {
         let h = if h_ord + 1 == num_halves { 0 } else { h_ord + 1 };
         let octants = if h + 1 == num_halves { last_octants } else { 8 };
         let (a_pairs, a_zero) = &a_tw[h];
         let b_h = &b_tw[h];
+        let use_high = h != 0 && !novel_high.is_empty();
+        let w_eff = if use_high { domain.point(h) } else { 0 };
+        let a_raw = if use_high { domain.radix8_twiddles(h * half, e) } else { (0, [0; 2], [0; 4]) };
         for block in 0..blocks {
             let blk_off = off + block * tile;
-            for s in 0..8 {
-                let pos = s * e2 + blk_off;
-                let src8: [&[F]; 8] = std::array::from_fn(|k| unsafe {
-                    slice::from_raw_parts(base_ptr.add(k * e + pos), tile)
-                });
-                gf2::copy_radix8_to_strided_uninit(
-                    exec.isa,
-                    src8,
-                    &mut scratch[s * tile..],
-                    oct_stride,
-                    a_pairs,
-                    *a_zero,
+            if use_high && blk_off < novel_high.len() {
+                run_all_halves_fused64_step1(
+                    base_ptr, novel_high, scratch, octants, e, e2, blk_off, tile, oct_stride, w_eff, a_pairs,
+                    *a_zero, a_raw, exec.isa,
                 );
+            } else {
+                for s in 0..8 {
+                    let pos = s * e2 + blk_off;
+                    let src8: [&[F]; 8] = std::array::from_fn(|k| unsafe {
+                        slice::from_raw_parts(base_ptr.add(k * e + pos), tile)
+                    });
+                    gf2::copy_radix8_to_strided_uninit(
+                        exec.isa,
+                        src8,
+                        &mut scratch[s * tile..],
+                        oct_stride,
+                        a_pairs,
+                        *a_zero,
+                    );
+                }
             }
             for (k, (b_pairs, b_zero)) in b_h.iter().enumerate().take(octants) {
                 let src_k = unsafe {
@@ -1850,8 +1974,9 @@ fn evaluate_batch_all_sub_octants<F: BinaryField>(
     run_sub_octant_tasks(&mut sub_tasks, e2, len, exec);
 }
 
-fn evaluate_batch_pow2_fused64<F: BinaryField>(
+fn outer_batch_all_fused64<F: BinaryField>(
     buffers: &mut [Vec<F>],
+    quotients: &[Vec<F>],
     half: usize,
     alloc_len: usize,
     len: usize,
@@ -1868,45 +1993,269 @@ fn evaluate_batch_pow2_fused64<F: BinaryField>(
     let slices = e2 / slice_len;
     assert!(!buffers.is_empty() && num_halves >= 2 && (1..=8).contains(&last_octants));
     assert!(slices >= 1 && slices * slice_len == e2 && e2.is_multiple_of(tile));
+    assert!(quotients.is_empty() || quotients.len() == buffers.len());
     let domain = Domain::get();
     let a_tw: Vec<Radix8Twiddle> =
         (0..num_halves).map(|h| domain.radix8_twiddle_pairs(h * half, e)).collect();
     let b_tw: Vec<[Radix8Twiddle; 8]> = (0..num_halves)
         .map(|h| std::array::from_fn(|k| domain.radix8_twiddle_pairs(h * half + k * e, e2)))
         .collect();
-    {
-        let raw: Vec<RawBuf<F>> = buffers.iter_mut().map(|buf| RawBuf(buf.as_mut_ptr(), alloc_len)).collect();
-        let rows_len = raw.len();
-        let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(rows_len * slices);
-        for s in 0..slices {
-            for row in 0..rows_len {
-                tasks.push((row, s * slice_len));
+    let raw: Vec<RawBuf<F>> = buffers.iter_mut().map(|buf| RawBuf(buf.as_mut_ptr(), alloc_len)).collect();
+    let rows_len = raw.len();
+    let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(rows_len * slices);
+    for s in 0..slices {
+        for row in 0..rows_len {
+            tasks.push((row, s * slice_len));
+        }
+    }
+    parallel::for_each_piece_mut_with(
+        &mut tasks,
+        1,
+        || vec![MaybeUninit::uninit(); 8 * oct_stride],
+        |scratch, _, piece| {
+            for &mut (row_idx, off) in piece {
+                let novel_high: &[F] = if quotients.is_empty() { &[] } else { &quotients[row_idx] };
+                run_pow2_fused64_slice(
+                    raw[row_idx].0,
+                    novel_high,
+                    raw[row_idx].1,
+                    half,
+                    num_halves,
+                    last_octants,
+                    off,
+                    slice_len,
+                    scratch,
+                    &a_tw,
+                    &b_tw,
+                    exec,
+                );
+            }
+        },
+    );
+}
+
+fn evaluate_batch_pow2_fused64<F: BinaryField>(
+    buffers: &mut [Vec<F>],
+    half: usize,
+    alloc_len: usize,
+    len: usize,
+    exec: RsExec,
+) {
+    assert!(!buffers.is_empty() && half.is_multiple_of(64));
+    outer_batch_all_fused64(buffers, &[], half, alloc_len, len, exec);
+    evaluate_batch_all_sub_octants(buffers, half / 64, alloc_len, len, exec);
+}
+
+fn evaluate_down_to<F: BinaryField>(
+    values: &mut [F],
+    start: usize,
+    target_len: usize,
+    len: usize,
+    exec: RsExec,
+) {
+    let size = values.len();
+    assert!(size >= target_len && size.is_power_of_two() && target_len.is_power_of_two());
+    assert!(start < len);
+    if size == target_len {
+        return;
+    }
+    if start + size <= len && size >= target_len * 8 && size >= RADIX8_OUTER_MIN {
+        radix8_outer_at(values, start, exec.isa);
+        let e = size / 8;
+        for (k, chunk) in values.chunks_exact_mut(e).enumerate() {
+            evaluate_down_to(chunk, start + k * e, target_len, len, exec);
+        }
+        return;
+    }
+    let half = size / 2;
+    let twiddle = Domain::get().point(start / half);
+    let (low, high) = values.split_at_mut(half);
+    gf2::butterfly_slice(exec.isa, low, high, twiddle);
+    evaluate_down_to(low, start, target_len, len, exec);
+    if start + half < len {
+        evaluate_down_to(high, start + half, target_len, len, exec);
+    }
+}
+
+fn choose_fuse_tile_cols<F: BinaryField>(rows_len: usize, sub_len: usize) -> usize {
+    assert!(rows_len >= 1 && sub_len >= merkle::SUBTREE_LEAVES && sub_len.is_power_of_two());
+    let col_bytes = rows_len.saturating_mul(F::BYTES).max(1);
+    let max_cols = (L2_TILE_FUSE_BYTES / col_bytes).max(merkle::SUBTREE_LEAVES).min(sub_len);
+    let tile_cols = (1usize << max_cols.ilog2()).max(merkle::SUBTREE_LEAVES).min(sub_len);
+    assert!(tile_cols >= merkle::SUBTREE_LEAVES && sub_len.is_multiple_of(tile_cols));
+    tile_cols
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_and_hash_block<F: BinaryField, H: Hasher>(
+    row_slices: &mut [&mut [F]],
+    start: usize,
+    sub_len: usize,
+    tile_cols: usize,
+    len: usize,
+    builder: &TreeBuilder,
+    fft_scratch: &mut [MaybeUninit<F>],
+    hash_scratch: &mut Vec<u8>,
+    exec: RsExec,
+) {
+    assert!(!row_slices.is_empty() && sub_len.is_multiple_of(tile_cols));
+    assert!(start < len && tile_cols >= merkle::SUBTREE_LEAVES);
+    if tile_cols < sub_len {
+        for chunk in row_slices.iter_mut() {
+            evaluate_down_to(chunk, start, tile_cols, len, exec);
+        }
+    }
+    let strips = sub_len / tile_cols;
+    for strip in 0..strips {
+        let off = strip * tile_cols;
+        let strip_start = start + off;
+        if strip_start >= len {
+            break;
+        }
+        for chunk in row_slices.iter_mut() {
+            let sub = &mut chunk[off..off + tile_cols];
+            if !fft_scratch.is_empty() && strip_start + tile_cols <= len {
+                radix64_in_place_with(sub, strip_start, fft_scratch, exec);
+                evaluate_sub_octants(sub, strip_start, tile_cols / 64, 64, len, false, exec);
+            } else {
+                evaluate_full(sub, strip_start, len, false, exec);
             }
         }
-        parallel::for_each_piece_mut_with(
-            &mut tasks,
-            1,
-            || vec![MaybeUninit::uninit(); 8 * oct_stride],
-            |scratch, _, piece| {
-                for &mut (row_idx, off) in piece {
-                    run_pow2_fused64_slice(
-                        raw[row_idx].0,
-                        raw[row_idx].1,
-                        half,
-                        num_halves,
-                        last_octants,
-                        off,
-                        slice_len,
-                        scratch,
-                        &a_tw,
-                        &b_tw,
-                        exec,
-                    );
-                }
-            },
+        let count = (len - strip_start).min(tile_cols);
+        builder.hash_subtrees::<H, F, &mut [F]>(
+            exec.isa,
+            exec.profile,
+            row_slices,
+            off,
+            strip_start,
+            count,
+            hash_scratch,
         );
     }
-    evaluate_batch_all_sub_octants(buffers, e2, alloc_len, len, exec);
+}
+
+fn evaluate_and_hash_sub_blocks<F: BinaryField, H: Hasher>(
+    buffers: &mut [Vec<F>],
+    sub_len: usize,
+    alloc_len: usize,
+    len: usize,
+    exec: RsExec,
+) -> MerkleTree {
+    assert!(!buffers.is_empty() && sub_len >= merkle::SUBTREE_LEAVES && sub_len.is_power_of_two());
+    assert!(alloc_len >= len && alloc_len.is_multiple_of(sub_len));
+    for buf in buffers.iter_mut() {
+        assert!(buf.capacity() >= alloc_len);
+        unsafe { buf.set_len(alloc_len) };
+    }
+    let active_subs = len.div_ceil(sub_len);
+    let builder = TreeBuilder::new(len, 8 + buffers.len() * F::BYTES);
+    let tile_cols = choose_fuse_tile_cols::<F>(buffers.len(), sub_len);
+    let oct_stride = exec.profile.fft_fused64_oct_stride::<F>(exec.profile.fft_fused64_tile::<F>());
+    let scratch_len = if exec.profile.fft_use_fused64::<F>(tile_cols) { 8 * oct_stride } else { 0 };
+    let rows_len = buffers.len();
+    let mut iters: Vec<_> = buffers.iter_mut().map(|buf| buf.chunks_exact_mut(sub_len)).collect();
+    let mut tasks: Vec<(usize, Vec<&mut [F]>)> = Vec::with_capacity(active_subs);
+    for s in 0..active_subs {
+        let mut row_slices = Vec::with_capacity(rows_len);
+        for iter in &mut iters {
+            row_slices.push(iter.next().expect("sub block"));
+        }
+        tasks.push((s * sub_len, row_slices));
+    }
+    parallel::for_each_piece_mut_with(
+        &mut tasks,
+        1,
+        || (vec![MaybeUninit::uninit(); scratch_len], Vec::new()),
+        |(fft_scratch, hash_scratch), _, piece| {
+            for (start, row_slices) in piece {
+                evaluate_and_hash_block::<F, H>(
+                    row_slices,
+                    *start,
+                    sub_len,
+                    tile_cols,
+                    len,
+                    &builder,
+                    fft_scratch,
+                    hash_scratch,
+                    exec,
+                );
+            }
+        },
+    );
+    for buf in buffers.iter_mut() {
+        buf.truncate(len);
+    }
+    builder.finish::<H>(exec.isa)
+}
+
+fn prepare_batch_novel<F: BinaryField, const P: usize>(
+    rows: &[[&[F]; P]],
+    count: usize,
+    half: usize,
+    alloc_len: usize,
+    exec: RsExec,
+) -> (Vec<Vec<F>>, Vec<Vec<F>>) {
+    assert!(!rows.is_empty() && half >= 1 && half.is_power_of_two());
+    assert!(half <= count && count <= 2 * half && alloc_len >= count);
+    let split_novel = half >= 2 * PARALLEL_THRESHOLD;
+    if split_novel {
+        let prepared: Vec<(Vec<F>, Vec<F>, usize)> = parallel::map_range(rows.len(), 1, |row| {
+            let row_count: usize = rows[row].iter().map(|part| part.len()).sum();
+            assert_eq!(row_count, count);
+            prepare_novel_factored(&rows[row], count, half, alloc_len, exec)
+        });
+        let inner_b = prepared[0].2;
+        let (mut buffers, quotients): (Vec<Vec<F>>, Vec<Vec<F>>) =
+            prepared.into_iter().map(|(v, q, _)| (v, q)).unzip();
+        finish_batch_novel_blocks(&mut buffers, half, inner_b, exec);
+        (buffers, quotients)
+    } else {
+        let prepared: Vec<(Vec<F>, Vec<F>)> = parallel::map_range(rows.len(), 1, |row| {
+            let row_count: usize = rows[row].iter().map(|part| part.len()).sum();
+            assert_eq!(row_count, count);
+            prepare_novel_buffer(&rows[row], count, half, alloc_len, false, exec)
+        });
+        prepared.into_iter().unzip()
+    }
+}
+
+pub(crate) fn encode_and_commit_batch_with<F: BinaryField, H: Hasher, const P: usize>(
+    rows: &[[&[F]; P]],
+    len: usize,
+    cpu: &Cpu,
+) -> (Vec<Vec<F>>, MerkleTree) {
+    let (isa, profile) = (cpu.isa(), cpu.profile());
+    let exec = RsExec { isa, profile };
+    assert!(!rows.is_empty() && len > 0 && len as u64 <= MAX_DOMAIN_SIZE);
+    let count: usize = rows[0].iter().map(|part| part.len()).sum();
+    let fallback = || {
+        let encoded = encode_batch_with(rows, len, isa, profile);
+        let tree = MerkleTree::from_rows_with_gpu::<H, F>(cpu, None, &encoded);
+        (encoded, tree)
+    };
+    if len < merkle::SUBTREE_LEAVES * 2 || count < 2 || (count == len && count.is_power_of_two()) {
+        return fallback();
+    }
+    let half = encoding_half(count, len);
+    let num_halves = len.div_ceil(half);
+    let use_fused64 = profile.fft_use_fused64::<F>(half) && half / 64 >= merkle::SUBTREE_LEAVES;
+    let use_radix8 = !use_fused64 && half >= merkle::SUBTREE_LEAVES * 8;
+    if num_halves < 2 || (!use_fused64 && !use_radix8) {
+        return fallback();
+    }
+    let (alloc_len, _) = alloc_len_for(half, num_halves, len);
+    let (mut buffers, quotients) = prepare_batch_novel(rows, count, half, alloc_len, exec);
+    let sub_len = if use_fused64 {
+        outer_batch_all_fused64(&mut buffers, &quotients, half, alloc_len, len, exec);
+        half / 64
+    } else {
+        outer_batch_rest_radix8(&mut buffers, &quotients, half, alloc_len, exec);
+        outer_batch_half0_radix8(&mut buffers, half, exec);
+        half / 8
+    };
+    let tree = evaluate_and_hash_sub_blocks::<F, H>(&mut buffers, sub_len, alloc_len, len, exec);
+    assert_eq!(buffers.len(), rows.len());
+    (buffers, tree)
 }
 
 pub(crate) fn encode_batch_with<F: BinaryField, const P: usize>(
@@ -1939,27 +2288,7 @@ pub(crate) fn encode_batch_with<F: BinaryField, const P: usize>(
         });
     }
     let (alloc_len, _) = alloc_len_for(half, num_halves, len);
-    let split_novel = half >= 2 * PARALLEL_THRESHOLD;
-    let mut inner_b = 0usize;
-    let (mut buffers, quotients): (Vec<Vec<F>>, Vec<Vec<F>>) = if split_novel {
-        let prepared: Vec<(Vec<F>, Vec<F>, usize)> = parallel::map_range(rows.len(), 1, |row| {
-            let row_count: usize = rows[row].iter().map(|part| part.len()).sum();
-            assert_eq!(row_count, count);
-            prepare_novel_factored(&rows[row], count, half, alloc_len, exec)
-        });
-        inner_b = prepared[0].2;
-        prepared.into_iter().map(|(v, q, _)| (v, q)).unzip()
-    } else {
-        let prepared: Vec<(Vec<F>, Vec<F>)> = parallel::map_range(rows.len(), 1, |row| {
-            let row_count: usize = rows[row].iter().map(|part| part.len()).sum();
-            assert_eq!(row_count, count);
-            prepare_novel_buffer(&rows[row], count, half, alloc_len, false, exec)
-        });
-        prepared.into_iter().unzip()
-    };
-    if split_novel {
-        finish_batch_novel_blocks(&mut buffers, half, inner_b, exec);
-    }
+    let (mut buffers, quotients) = prepare_batch_novel(rows, count, half, alloc_len, exec);
     let split_rest = rows.len() * (num_halves - 1) < 4 * threads
         && half >= RADIX8_OUTER_MIN
         && half * F::BYTES >= exec.profile.fft_split_half_bytes;

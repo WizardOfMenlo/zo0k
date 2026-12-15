@@ -238,8 +238,9 @@ fn announce(calls: &mut usize, label: Arguments) {
 
 fn reductions<F: RsField + Plain>(run: &mut Run, isa: Isa, len: usize) {
     let Run { regions, side, prng, calls, .. } = run;
-    let [a, b, c, d, ..] = regions;
+    let [a, b, c, d, e, f, g, h, ..] = regions;
     let (a, b, c, d) = (a.slice::<F>(len), b.slice::<F>(len), c.slice::<F>(len), d.slice::<F>(len));
+    let (e, f, g, h) = (e.slice::<F>(len), f.slice::<F>(len), g.slice::<F>(len), h.slice::<F>(len));
     let x: F = uniform(prng);
     let narrow: F = from_limbs(limbs(x).0, 0);
     let shape = format!("{len} {} elements {side}", F::NAME);
@@ -248,12 +249,16 @@ fn reductions<F: RsField + Plain>(run: &mut Run, isa: Isa, len: usize) {
     black_box(kernels::inner_product(isa, a, b));
     say("round_coefficients");
     black_box(kernels::round_coefficients(isa, a, b, c, d));
+    say("r1cs_round_first");
+    black_box(kernels::r1cs_round_first(isa, a, b, c, d, e, f));
+    say("r1cs_round_general");
+    black_box(kernels::r1cs_round_general(isa, a, b, c, d, e, f, g, h));
     say("eval_horner");
     black_box(kernels::eval_horner(isa, a, x));
     black_box(kernels::eval_horner(isa, a, narrow));
     say("evaluate_at");
     black_box(kernels::evaluate_at(isa, a, prng.below(POSITIONS)));
-    assert!(a.len() == len && d.len() == len);
+    assert!(a.len() == len && h.len() == len);
     assert_eq!(limbs(narrow), (limbs(x).0, 0));
 }
 

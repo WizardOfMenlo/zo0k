@@ -597,19 +597,23 @@ pub(crate) unsafe fn reduce_256<L: Lane128>(
 }
 
 #[inline(always)]
-pub(crate) unsafe fn mul_128<L: Lane128>(a: u128, b: u128) -> u128 {
+pub(crate) unsafe fn mul_128_v<L: Lane128>(a: L::V, b: L::V) -> L::V {
     unsafe {
-        let (a, b) = (L::load(a), L::load(b));
         if !L::HAS_CLMUL {
             let (low, high) = L::full_product(a, b);
-            return L::store(L::reduce(low, high));
+            return L::reduce(low, high);
         }
         let low_raw = L::mul_low(a, b);
         let high_raw = L::mul_high(a, b);
         let bs = L::swap_lanes(b);
         let middle = L::xor(L::mul_low(a, bs), L::mul_high(a, bs));
-        L::store(L::reduce_karatsuba(low_raw, middle, high_raw))
+        L::reduce_karatsuba(low_raw, middle, high_raw)
     }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn mul_128<L: Lane128>(a: u128, b: u128) -> u128 {
+    unsafe { L::store(mul_128_v::<L>(L::load(a), L::load(b))) }
 }
 
 #[inline(always)]
@@ -621,13 +625,19 @@ pub(crate) unsafe fn square_128<L: Lane128>(a: u128) -> u128 {
 }
 
 #[inline(always)]
-pub(crate) unsafe fn mul_256<L: Lane128>(lhs: Gf2_256, rhs: Gf2_256) -> Gf2_256 {
+pub(crate) unsafe fn mul_256_v<L: Lane128>(a: L::V, b: L::V, c: L::V, d: L::V) -> (L::V, L::V) {
     unsafe {
-        let (a, b, c, d) = (L::load(lhs.0), L::load(lhs.1), L::load(rhs.0), L::load(rhs.1));
         let ac = mul_wide::<L>(a, c);
         let bd = mul_wide::<L>(b, d);
         let cross = mul_wide::<L>(L::xor(a, b), L::xor(c, d));
-        let (lo, hi) = reduce_256::<L>(ac, bd, cross);
+        reduce_256::<L>(ac, bd, cross)
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn mul_256<L: Lane128>(lhs: Gf2_256, rhs: Gf2_256) -> Gf2_256 {
+    unsafe {
+        let (lo, hi) = mul_256_v::<L>(L::load(lhs.0), L::load(lhs.1), L::load(rhs.0), L::load(rhs.1));
         Gf2_256(L::store(lo), L::store(hi))
     }
 }

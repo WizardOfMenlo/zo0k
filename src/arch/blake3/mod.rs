@@ -116,11 +116,12 @@ pub fn root_blocks_8x(
 }
 
 #[inline(always)]
-pub fn hash_rows_direct<F: Field>(
+pub fn hash_rows_direct<F: Field, S: AsRef<[F]>>(
     isa: Isa,
     key: &[u32; 8],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [Digest],
 ) -> usize {
     assert!(isa.is_supported());
@@ -129,11 +130,11 @@ pub fn hash_rows_direct<F: Field>(
     if isa != Isa::Portable && (F::BYTES == 16 || F::BYTES == 32) {
         let (o8, _) = out.as_chunks_mut::<8>();
         if !o8.is_empty() {
-            unsafe { aarch64::hash_rows_8x_direct(key, rows, start, o8) };
+            unsafe { aarch64::hash_rows_8x_direct(key, rows, slice_start, leaf_start, o8) };
         }
         return o8.len() * 8;
     }
-    let _ = (key, start, out);
+    let _ = (key, slice_start, leaf_start, out);
     0
 }
 

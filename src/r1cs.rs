@@ -1,9 +1,9 @@
 use std::any::TypeId;
-use std::ops::Range;
 use std::sync::Arc;
 
 use crate::arch::{Isa, kernels};
 use crate::hash::Domain;
+use crate::pages;
 use crate::parallel;
 use crate::parameters::MAX_NUM_VARIABLES;
 use crate::transcript::{Challenges, ProverTranscript, VerifierTranscript};
@@ -20,7 +20,8 @@ const PROTOCOL_LABEL: &[u8] = b"zo0k/r1cs/degree-6/v2";
 const BASELINE_PROTOCOL_LABEL: &[u8] = b"zo0k/r1cs/baseline/degree-4/v1";
 const DIRECT_EQ_BITS_MAX: usize = 10;
 const ROW_DOT_BATCH: usize = 64;
-const COL_WEIGHTS_PRECOMPUTE_MAX: usize = 1 << 17;
+const COL_WEIGHTS_PRECOMPUTE_MAX: usize = 1 << 20;
+const PARALLEL_ZERO_PIECE_MIN: usize = 1 << 12;
 const PARALLEL_ROUND_THRESHOLD: usize = 1 << 12;
 const PARALLEL_ROUND_PIECE_MIN: usize = 1 << 10;
 const PARALLEL_ENTRIES_THRESHOLD: usize = 1 << 12;
@@ -471,14 +472,8 @@ impl<F: Field> R1cs<F> {
             })
         };
         let compute_coeffs = || {
-            let mut coefficients = vec![F::ZERO; commitment_len];
-            for (index, entries) in self.witness_entries.iter().enumerate() {
-                let batch = reduced.batching[index];
-                if batch == F::ZERO || entries.is_empty() {
-                    continue;
-                }
-                accumulate_witness_coefficients(entries, &weights, batch, &mut coefficients);
-            }
+            let mut coefficients =
+                self.accumulate_all_witness(cpu.isa(), &weights, &reduced.batching, commitment_len);
             if variant.is_zero_knowledge() {
                 reduced.with_mask_coefficients(self.half_len, |index, value| coefficients[index] = value);
             }
@@ -491,6 +486,45 @@ impl<F: Field> R1cs<F> {
             (compute_public(), compute_coeffs())
         };
         (coefficients, reduced.target(&public_products))
+    }
+
+    fn accumulate_all_witness(
+        &self,
+        isa: Isa,
+        weights: &[F],
+        batching: &[F; MATRIX_COUNT + 1],
+        commitment_len: usize,
+    ) -> Vec<F> {
+        assert!(self.witness_len <= commitment_len);
+        let active: Vec<usize> = (0..MATRIX_COUNT)
+            .filter(|&idx| batching[idx] != F::ZERO && !self.witness_entries[idx].is_empty())
+            .collect();
+        let total_entries: usize = active.iter().map(|&idx| self.witness_entries[idx].len()).sum();
+        if active.len() <= 1 || total_entries < PARALLEL_ENTRIES_THRESHOLD || parallel::threads() <= 1 {
+            let mut coefficients = zeroed_vec(commitment_len);
+            for idx in active {
+                accumulate_witness_coefficients(
+                    &self.witness_entries[idx],
+                    weights,
+                    batching[idx],
+                    &mut coefficients,
+                );
+            }
+            return coefficients;
+        }
+        let partials: Vec<Vec<F>> = parallel::map_range(active.len(), 1, |pos| {
+            let idx = active[pos];
+            let mut local = zeroed_vec(if pos == 0 { commitment_len } else { self.witness_len });
+            accumulate_witness_coefficients(&self.witness_entries[idx], weights, batching[idx], &mut local);
+            local
+        });
+        let mut iter = partials.into_iter();
+        let mut coefficients = iter.next().expect("at least one active matrix");
+        for partial in iter {
+            xor_slice_parallel(isa, &mut coefficients[..self.witness_len], &partial);
+        }
+        assert_eq!(coefficients.len(), commitment_len);
+        coefficients
     }
 
     fn products(&self, witness: &[F]) -> Result<[Vec<F>; MATRIX_COUNT]> {
@@ -530,6 +564,33 @@ impl<F: Field> R1cs<F> {
         }
         Ok(products)
     }
+}
+
+fn zeroed_vec<F: Field>(len: usize) -> Vec<F> {
+    if len < 4 * PARALLEL_ZERO_PIECE_MIN || parallel::threads() <= 1 {
+        return vec![F::ZERO; len];
+    }
+    let mut out: Vec<F> = pages::vec_with_capacity(len);
+    let spare = &mut out.spare_capacity_mut()[..len];
+    parallel::for_each_piece_mut(spare, PARALLEL_ZERO_PIECE_MIN, |_, piece| {
+        for slot in piece {
+            slot.write(F::ZERO);
+        }
+    });
+    unsafe { out.set_len(len) };
+    assert_eq!(out.len(), len);
+    out
+}
+
+fn xor_slice_parallel<F: Field>(isa: Isa, dst: &mut [F], src: &[F]) {
+    assert_eq!(dst.len(), src.len());
+    if dst.len() < 4 * PARALLEL_ZERO_PIECE_MIN || parallel::threads() <= 1 {
+        kernels::xor_slice(isa, dst, src);
+        return;
+    }
+    parallel::for_each_piece_mut(dst, PARALLEL_ZERO_PIECE_MIN, |start, piece| {
+        kernels::xor_slice(isa, piece, &src[start..start + piece.len()]);
+    });
 }
 
 fn eval_public_entries<F: Field>(
@@ -1010,91 +1071,37 @@ fn folding_round_last<F: Field>(
     round
 }
 
-fn folding_round_first_slice<F: Field>(
-    a: &[F],
-    b: &[F],
-    equality: &[F],
-    half: usize,
-    range: Range<usize>,
-) -> BaselineRound<F> {
-    assert!(range.end <= half);
-    assert_eq!(a.len(), 2 * half);
-    let mut sum_lo = F::ZERO;
-    let mut sum_slope = F::ZERO;
-    for index in range {
-        let r2 = (a[index + half] - a[index]) * (b[index + half] - b[index]);
-        let e_lo = equality[index];
-        let e_slope = equality[index + half] - e_lo;
-        sum_lo += r2 * e_lo;
-        sum_slope += r2 * e_slope;
-    }
-    [F::ZERO, -sum_lo, sum_lo - sum_slope, sum_slope]
-}
-
-fn folding_round_general_slice<F: Field>(
-    products: &[Vec<F>; MATRIX_COUNT],
-    equality: &[F],
-    half: usize,
-    range: Range<usize>,
-) -> BaselineRound<F> {
-    assert!(range.end <= half);
-    assert_eq!(equality.len(), 2 * half);
-    let [a, b, c] = products;
-    let mut round = [F::ZERO; BASELINE_DEGREE];
-    for index in range {
-        let (a_lo, a_hi) = (a[index], a[index + half]);
-        let (b_lo, b_hi) = (b[index], b[index + half]);
-        let (c_lo, c_hi) = (c[index], c[index + half]);
-        let (e_lo, e_hi) = (equality[index], equality[index + half]);
-        let e_slope = e_hi - e_lo;
-        let r0 = a_lo * b_lo - c_lo;
-        let r_at_1 = a_hi * b_hi - c_hi;
-        let r2 = (a_hi - a_lo) * (b_hi - b_lo);
-        let r1 = r_at_1 - r0 - r2;
-        let p0 = r0 * e_lo;
-        let p3 = r2 * e_slope;
-        let p_at_1 = r_at_1 * e_hi;
-        let p2 = r2 * e_lo + r1 * e_slope;
-        let p1 = p_at_1 - p0 - p2 - p3;
-        round[0] += p0;
-        round[1] += p1;
-        round[2] += p2;
-        round[3] += p3;
-    }
-    round
-}
-
 fn add_baseline_rounds<F: Field>(dst: &mut BaselineRound<F>, src: BaselineRound<F>) {
     for (d, s) in dst.iter_mut().zip(src) {
         *d += s;
     }
 }
 
-fn folding_round_baseline<F: Field>(
-    products: &[Vec<F>; MATRIX_COUNT],
-    equality: &[F],
-    first_round: bool,
-) -> BaselineRound<F> {
+fn folding_round_first<F: Field>(cpu: &Cpu, a: &[F], b: &[F], equality: &[F]) -> BaselineRound<F> {
     let half = equality.len() / 2;
     assert!(half > 0 && half.is_power_of_two());
-    assert!(products.iter().all(|product| product.len() == equality.len()));
+    assert!(a.len() == equality.len() && b.len() == equality.len());
+    let isa = cpu.isa();
+    let (a_lo, a_hi) = a.split_at(half);
+    let (b_lo, b_hi) = b.split_at(half);
+    let (e_lo, e_hi) = equality.split_at(half);
     if half < PARALLEL_ROUND_THRESHOLD {
-        return if first_round {
-            folding_round_first_slice(&products[0], &products[1], equality, half, 0..half)
-        } else {
-            folding_round_general_slice(products, equality, half, 0..half)
-        };
+        return kernels::r1cs_round_first(isa, a_lo, a_hi, b_lo, b_hi, e_lo, e_hi);
     }
     let partials = parallel::fold_pieces(
         half,
         PARALLEL_ROUND_PIECE_MIN,
         || [F::ZERO; BASELINE_DEGREE],
         |acc, range| {
-            let chunk = if first_round {
-                folding_round_first_slice(&products[0], &products[1], equality, half, range)
-            } else {
-                folding_round_general_slice(products, equality, half, range)
-            };
+            let chunk = kernels::r1cs_round_first(
+                isa,
+                &a_lo[range.clone()],
+                &a_hi[range.clone()],
+                &b_lo[range.clone()],
+                &b_hi[range.clone()],
+                &e_lo[range.clone()],
+                &e_hi[range],
+            );
             add_baseline_rounds(acc, chunk);
         },
     );
@@ -1105,20 +1112,155 @@ fn folding_round_baseline<F: Field>(
     round
 }
 
-fn folding_round<F: Field>(
-    products: &[Vec<F>; MATRIX_COUNT],
-    equality: &[F],
-    inner_masks: &[F; MATRIX_COUNT],
-    first_round: bool,
-) -> Round<F> {
-    let half = equality.len() / 2;
-    assert!(half > 0 && half.is_power_of_two());
-    assert!(products.iter().all(|product| product.len() == equality.len()));
-    if half == 1 {
-        return folding_round_last(products, equality, inner_masks);
+struct FoldRoundPiece<'a, F> {
+    start: usize,
+    a0: &'a mut [F],
+    a1: &'a mut [F],
+    b0: &'a mut [F],
+    b1: &'a mut [F],
+    c0: &'a mut [F],
+    c1: &'a mut [F],
+    e0: &'a mut [F],
+    e1: &'a mut [F],
+    acc: BaselineRound<F>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold_and_round_tile<F: Field>(
+    isa: Isa,
+    tile: usize,
+    piece: &mut FoldRoundPiece<'_, F>,
+    a2: &[F],
+    a3: &[F],
+    b2: &[F],
+    b3: &[F],
+    c2: &[F],
+    c3: &[F],
+    e2: &[F],
+    e3: &[F],
+    point: F,
+) {
+    let len = piece.a0.len();
+    assert!(tile >= 1 && piece.e1.len() == len);
+    let mut offset = 0;
+    while offset < len {
+        let stop = (offset + tile).min(len);
+        let src = piece.start + offset..piece.start + stop;
+        kernels::fold_slice(isa, &mut piece.a0[offset..stop], &a2[src.clone()], point);
+        kernels::fold_slice(isa, &mut piece.a1[offset..stop], &a3[src.clone()], point);
+        kernels::fold_slice(isa, &mut piece.b0[offset..stop], &b2[src.clone()], point);
+        kernels::fold_slice(isa, &mut piece.b1[offset..stop], &b3[src.clone()], point);
+        kernels::fold_slice(isa, &mut piece.c0[offset..stop], &c2[src.clone()], point);
+        kernels::fold_slice(isa, &mut piece.c1[offset..stop], &c3[src.clone()], point);
+        kernels::fold_slice(isa, &mut piece.e0[offset..stop], &e2[src.clone()], point);
+        kernels::fold_slice(isa, &mut piece.e1[offset..stop], &e3[src], point);
+        let chunk = kernels::r1cs_round_general(
+            isa,
+            &piece.a0[offset..stop],
+            &piece.a1[offset..stop],
+            &piece.b0[offset..stop],
+            &piece.b1[offset..stop],
+            &piece.c0[offset..stop],
+            &piece.c1[offset..stop],
+            &piece.e0[offset..stop],
+            &piece.e1[offset..stop],
+        );
+        add_baseline_rounds(&mut piece.acc, chunk);
+        offset = stop;
     }
-    let base = folding_round_baseline(products, equality, first_round);
-    [base[0], base[1], base[2], base[3], F::ZERO, F::ZERO]
+    assert_eq!(offset, len);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_fold_round_pieces<'a, F: Field>(
+    a0: &'a mut [F],
+    a1: &'a mut [F],
+    b0: &'a mut [F],
+    b1: &'a mut [F],
+    c0: &'a mut [F],
+    c1: &'a mut [F],
+    e0: &'a mut [F],
+    e1: &'a mut [F],
+) -> Vec<FoldRoundPiece<'a, F>> {
+    let quarter = a0.len();
+    assert!(quarter >= PARALLEL_ROUND_THRESHOLD && e1.len() == quarter);
+    let pieces = (parallel::threads() * 4).min(quarter / PARALLEL_ROUND_PIECE_MIN).max(1);
+    let piece_len = quarter.div_ceil(pieces);
+    let (ia0, mut ia1) = (a0.chunks_mut(piece_len), a1.chunks_mut(piece_len));
+    let (mut ib0, mut ib1) = (b0.chunks_mut(piece_len), b1.chunks_mut(piece_len));
+    let (mut ic0, mut ic1) = (c0.chunks_mut(piece_len), c1.chunks_mut(piece_len));
+    let (mut ie0, mut ie1) = (e0.chunks_mut(piece_len), e1.chunks_mut(piece_len));
+    let mut tasks = Vec::with_capacity(pieces);
+    let mut start = 0;
+    for pa0 in ia0 {
+        let chunk_len = pa0.len();
+        tasks.push(FoldRoundPiece {
+            start,
+            a0: pa0,
+            a1: ia1.next().expect("a1"),
+            b0: ib0.next().expect("b0"),
+            b1: ib1.next().expect("b1"),
+            c0: ic0.next().expect("c0"),
+            c1: ic1.next().expect("c1"),
+            e0: ie0.next().expect("e0"),
+            e1: ie1.next().expect("e1"),
+            acc: [F::ZERO; BASELINE_DEGREE],
+        });
+        start += chunk_len;
+    }
+    assert_eq!(start, quarter);
+    tasks
+}
+
+fn fold_and_r1cs_round<F: Field>(
+    cpu: &Cpu,
+    products: &mut [Vec<F>; MATRIX_COUNT],
+    equality: &mut Vec<F>,
+    point: F,
+) -> BaselineRound<F> {
+    let len = equality.len();
+    assert!(len >= 4 && len.is_multiple_of(4));
+    assert!(products.iter().all(|product| product.len() == len));
+    let half = len / 2;
+    let quarter = half / 2;
+    let isa = cpu.isa();
+    let tile = (cpu.profile().sumcheck_fused_tile_len::<F>() / 2).max(64);
+    let [a, b, c] = products;
+    let (a_dst, a_src) = a.split_at_mut(half);
+    let (b_dst, b_src) = b.split_at_mut(half);
+    let (c_dst, c_src) = c.split_at_mut(half);
+    let (e_dst, e_src) = equality.split_at_mut(half);
+    let (a0, a1) = a_dst.split_at_mut(quarter);
+    let (b0, b1) = b_dst.split_at_mut(quarter);
+    let (c0, c1) = c_dst.split_at_mut(quarter);
+    let (e0, e1) = e_dst.split_at_mut(quarter);
+    let (a2, a3) = a_src.split_at(quarter);
+    let (b2, b3) = b_src.split_at(quarter);
+    let (c2, c3) = c_src.split_at(quarter);
+    let (e2, e3) = e_src.split_at(quarter);
+    let round = if quarter < PARALLEL_ROUND_THRESHOLD || parallel::threads() <= 1 {
+        let mut piece =
+            FoldRoundPiece { start: 0, a0, a1, b0, b1, c0, c1, e0, e1, acc: [F::ZERO; BASELINE_DEGREE] };
+        fold_and_round_tile(isa, tile, &mut piece, a2, a3, b2, b3, c2, c3, e2, e3, point);
+        piece.acc
+    } else {
+        let mut tasks = build_fold_round_pieces(a0, a1, b0, b1, c0, c1, e0, e1);
+        parallel::for_each_piece_mut(&mut tasks, 1, |_, slice| {
+            for piece in slice {
+                fold_and_round_tile(isa, tile, piece, a2, a3, b2, b3, c2, c3, e2, e3, point);
+            }
+        });
+        let mut total = [F::ZERO; BASELINE_DEGREE];
+        for task in tasks {
+            add_baseline_rounds(&mut total, task.acc);
+        }
+        total
+    };
+    a.truncate(half);
+    b.truncate(half);
+    c.truncate(half);
+    equality.truncate(half);
+    round
 }
 
 fn fold_reduction_tables<F: Field>(
@@ -1159,11 +1301,20 @@ fn prove_reduction<F: Field, H: Hasher>(
     let mut equality = cpu.eq_table(&beta);
     let mut alpha = Vec::with_capacity(rounds);
     let mut target = F::ZERO;
+    let mut base_round = if rounds > 1 {
+        folding_round_first(cpu, &products[0], &products[1], &equality)
+    } else {
+        [F::ZERO; 4]
+    };
     for index in 0..rounds {
         if index != 0 {
             polynomial = mask_round(outer_masks, &alpha);
         }
-        let constraint_round = folding_round(&products, &equality, &inner_masks, index == 0);
+        let constraint_round = if index + 1 == rounds {
+            folding_round_last(&products, &equality, &inner_masks)
+        } else {
+            [base_round[0], base_round[1], base_round[2], base_round[3], F::ZERO, F::ZERO]
+        };
         for (coefficient, from_constraints) in polynomial.iter_mut().zip(constraint_round) {
             *coefficient += eta * from_constraints;
         }
@@ -1171,7 +1322,11 @@ fn prove_reduction<F: Field, H: Hasher>(
         let point = round_challenge(transcript, index + 1 == rounds)?;
         alpha.push(point);
         target = round_evaluate(&polynomial, point);
-        fold_reduction_tables(cpu, &mut products, &mut equality, point);
+        if index + 2 < rounds {
+            base_round = fold_and_r1cs_round(cpu, &mut products, &mut equality, point);
+        } else {
+            fold_reduction_tables(cpu, &mut products, &mut equality, point);
+        }
     }
     assert_eq!(equality.len(), 1);
     assert!(products.iter().all(|product| product.len() == 1));
@@ -1192,12 +1347,16 @@ fn prove_baseline_reduction<F: Field, H: Hasher>(
     let beta: Vec<F> = transcript.challenge_fields(rounds);
     let mut equality = cpu.eq_table(&beta);
     let mut alpha = Vec::with_capacity(rounds);
+    let mut polynomial = folding_round_first(cpu, &products[0], &products[1], &equality);
     for index in 0..rounds {
-        let polynomial = folding_round_baseline(&products, &equality, index == 0);
         transcript.send_fields(&polynomial);
         let point: F = transcript.challenge_field();
         alpha.push(point);
-        fold_reduction_tables(cpu, &mut products, &mut equality, point);
+        if index + 1 < rounds {
+            polynomial = fold_and_r1cs_round(cpu, &mut products, &mut equality, point);
+        } else {
+            fold_reduction_tables(cpu, &mut products, &mut equality, point);
+        }
     }
     assert_eq!(equality.len(), 1);
     assert!(products.iter().all(|product| product.len() == 1));
@@ -1219,6 +1378,32 @@ pub fn prove<F: RsField, H: Hasher>(
     Ok(proof)
 }
 
+fn build_padded_table<F: Field>(witness: &[F], total_len: usize) -> Vec<F> {
+    assert!(witness.len() <= total_len);
+    if total_len < 4 * PARALLEL_ZERO_PIECE_MIN || parallel::threads() <= 1 {
+        let mut table = vec![F::ZERO; total_len];
+        table[..witness.len()].copy_from_slice(witness);
+        return table;
+    }
+    let mut table: Vec<F> = pages::vec_with_capacity(total_len);
+    let spare = &mut table.spare_capacity_mut()[..total_len];
+    let wlen = witness.len();
+    parallel::for_each_piece_mut(spare, PARALLEL_ZERO_PIECE_MIN, |start, piece| {
+        let copy_end = wlen.saturating_sub(start).min(piece.len());
+        if copy_end > 0 {
+            for (slot, &val) in piece[..copy_end].iter_mut().zip(&witness[start..start + copy_end]) {
+                slot.write(val);
+            }
+        }
+        for slot in &mut piece[copy_end..] {
+            slot.write(F::ZERO);
+        }
+    });
+    unsafe { table.set_len(total_len) };
+    assert_eq!(table.len(), total_len);
+    table
+}
+
 fn prove_unreleased<F: RsField, H: Hasher>(
     instance: &R1cs<F>,
     protocol: &Protocol<F, H>,
@@ -1226,14 +1411,17 @@ fn prove_unreleased<F: RsField, H: Hasher>(
     rng: &mut Rng,
 ) -> Result<Finished> {
     let statement = statement(instance, protocol)?;
-    let products = instance.products(witness)?;
+    if witness.len() != instance.witness_len {
+        return Err(Error::InvalidInput("the R1CS witness has the wrong length"));
+    }
     let variant = protocol.variant();
     let cpu = protocol.cpu();
     if !variant.is_zero_knowledge() {
-        let mut table = vec![F::ZERO; instance.baseline_commitment_len];
-        assert!(witness.len() <= table.len());
-        table[..witness.len()].copy_from_slice(witness);
-        let (commitment, committed_witness) = protocol.commit_unmarked(table, rng)?;
+        let table = build_padded_table(witness, instance.baseline_commitment_len);
+        let (products, committed) =
+            parallel::join(|| instance.products(witness), || protocol.commit_unmarked(table, rng));
+        let products = products?;
+        let (commitment, committed_witness) = committed?;
         let mut transcript = ProverTranscript::new(&statement).with_gpu(protocol.gpu().cloned());
         transcript.send_digest(&commitment.0);
         let reduced = prove_baseline_reduction(cpu, &mut transcript, products, instance.rounds);
@@ -1243,17 +1431,19 @@ fn prove_unreleased<F: RsField, H: Hasher>(
     let inner_masks: [F; MATRIX_COUNT] = std::array::from_fn(|_| rng.field());
     let outer_masks: Vec<OuterMask<F>> =
         (0..=instance.rounds).map(|_| std::array::from_fn(|_| rng.field())).collect();
-    let mut table = vec![F::ZERO; instance.commitment_len];
+    let mut table = build_padded_table(witness, instance.commitment_len);
     let offset = instance.half_len;
     assert!(witness.len() <= offset);
     assert_eq!(outer_masks.len(), instance.rounds + 1);
-    table[..witness.len()].copy_from_slice(witness);
     table[offset..offset + MATRIX_COUNT].copy_from_slice(&inner_masks);
     for (index, mask) in outer_masks.iter().enumerate() {
         let start = offset + MATRIX_COUNT + index * OUTER_POWERS;
         table[start..start + OUTER_POWERS].copy_from_slice(mask);
     }
-    let (commitment, committed_witness) = protocol.commit_unmarked(table, rng)?;
+    let (products, committed) =
+        parallel::join(|| instance.products(witness), || protocol.commit_unmarked(table, rng));
+    let products = products?;
+    let (commitment, committed_witness) = committed?;
     let mut transcript = ProverTranscript::new(&statement).with_gpu(protocol.gpu().cloned());
     transcript.send_digest(&commitment.0);
     let reduced = prove_reduction(cpu, &mut transcript, products, inner_masks, &outer_masks)?;

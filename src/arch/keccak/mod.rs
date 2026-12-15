@@ -110,11 +110,12 @@ pub fn find_pow_nonce(
 }
 
 #[inline(always)]
-pub fn hash_rows_direct<F: Field>(
+pub fn hash_rows_direct<F: Field, S: AsRef<[F]>>(
     isa: Isa,
     key_lanes: &[u64; 4],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [Digest],
 ) -> usize {
     assert!(isa.is_supported());
@@ -123,16 +124,16 @@ pub fn hash_rows_direct<F: Field>(
     if isa == Isa::NeonAesSha3 && (F::BYTES == 16 || F::BYTES == 32) {
         let (o3, rem3) = out.as_chunks_mut::<3>();
         if !o3.is_empty() {
-            unsafe { aarch64::hash_rows_3x_direct(key_lanes, rows, start, o3) };
+            unsafe { aarch64::hash_rows_3x_direct(key_lanes, rows, slice_start, leaf_start, o3) };
         }
         let d3 = o3.len() * 3;
         let (o2, _) = rem3.as_chunks_mut::<2>();
         if !o2.is_empty() {
-            unsafe { aarch64::hash_rows_2x_direct(key_lanes, rows, start + d3, o2) };
+            unsafe { aarch64::hash_rows_2x_direct(key_lanes, rows, slice_start + d3, leaf_start + d3, o2) };
         }
         return d3 + o2.len() * 2;
     }
-    let _ = (key_lanes, start, out);
+    let _ = (key_lanes, slice_start, leaf_start, out);
     0
 }
 

@@ -261,6 +261,126 @@ pub(crate) fn round_coefficients<F: Field>(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn r1cs_round_first<F: Field>(
+    isa: Isa,
+    a_low: &[F],
+    a_high: &[F],
+    b_low: &[F],
+    b_high: &[F],
+    eq_low: &[F],
+    eq_high: &[F],
+) -> [F; 4] {
+    let len = a_low.len();
+    assert!(a_high.len() == len && b_low.len() == len && b_high.len() == len);
+    assert!(eq_low.len() == len && eq_high.len() == len);
+    if is_same::<F, Gf2_128>() {
+        let r = dispatch_gf2!(
+            isa,
+            r1cs_round_first_128,
+            cast_slice(a_low),
+            cast_slice(a_high),
+            cast_slice(b_low),
+            cast_slice(b_high),
+            cast_slice(eq_low),
+            cast_slice(eq_high)
+        );
+        return r.map(cast_val);
+    }
+    if is_same::<F, Gf2_256>() {
+        let r = dispatch_gf2!(
+            isa,
+            r1cs_round_first_256,
+            cast_slice(a_low),
+            cast_slice(a_high),
+            cast_slice(b_low),
+            cast_slice(b_high),
+            cast_slice(eq_low),
+            cast_slice(eq_high)
+        );
+        return r.map(cast_val);
+    }
+    let mut sum_lo = F::ZERO;
+    let mut sum_slope = F::ZERO;
+    for i in 0..len {
+        let r2 = (a_high[i] - a_low[i]) * (b_high[i] - b_low[i]);
+        let e_lo = eq_low[i];
+        sum_lo += r2 * e_lo;
+        sum_slope += r2 * (eq_high[i] - e_lo);
+    }
+    [F::ZERO, -sum_lo, sum_lo - sum_slope, sum_slope]
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn r1cs_round_general<F: Field>(
+    isa: Isa,
+    a_low: &[F],
+    a_high: &[F],
+    b_low: &[F],
+    b_high: &[F],
+    c_low: &[F],
+    c_high: &[F],
+    eq_low: &[F],
+    eq_high: &[F],
+) -> [F; 4] {
+    let len = a_low.len();
+    assert!(a_high.len() == len && b_low.len() == len && b_high.len() == len);
+    assert!(c_low.len() == len && c_high.len() == len && eq_low.len() == len && eq_high.len() == len);
+    if is_same::<F, Gf2_128>() {
+        let r = dispatch_gf2!(
+            isa,
+            r1cs_round_general_128,
+            cast_slice(a_low),
+            cast_slice(a_high),
+            cast_slice(b_low),
+            cast_slice(b_high),
+            cast_slice(c_low),
+            cast_slice(c_high),
+            cast_slice(eq_low),
+            cast_slice(eq_high)
+        );
+        return r.map(cast_val);
+    }
+    if is_same::<F, Gf2_256>() {
+        let r = dispatch_gf2!(
+            isa,
+            r1cs_round_general_256,
+            cast_slice(a_low),
+            cast_slice(a_high),
+            cast_slice(b_low),
+            cast_slice(b_high),
+            cast_slice(c_low),
+            cast_slice(c_high),
+            cast_slice(eq_low),
+            cast_slice(eq_high)
+        );
+        return r.map(cast_val);
+    }
+    let mut round = [F::ZERO; 4];
+    for i in 0..len {
+        let (a_lo, a_hi) = (a_low[i], a_high[i]);
+        let (b_lo, b_hi) = (b_low[i], b_high[i]);
+        let (c_lo, c_hi) = (c_low[i], c_high[i]);
+        let (e_lo, e_hi) = (eq_low[i], eq_high[i]);
+        let e_slope = e_hi - e_lo;
+        let r0 = a_lo * b_lo - c_lo;
+        let r_at_1 = a_hi * b_hi - c_hi;
+        let r2 = (a_hi - a_lo) * (b_hi - b_lo);
+        let r1 = r_at_1 - r0 - r2;
+        let p0 = r0 * e_lo;
+        let p3 = r2 * e_slope;
+        let p_at_1 = r_at_1 * e_hi;
+        let p2 = r2 * e_lo + r1 * e_slope;
+        round[0] += p0;
+        round[1] += p_at_1 - p0 - p2 - p3;
+        round[2] += p2;
+        round[3] += p3;
+    }
+    round
+}
+
+#[inline(always)]
 pub(crate) fn fold_slice<F: Field>(isa: Isa, low: &mut [F], high: &[F], challenge: F) {
     if is_same::<F, Gf2_128>() {
         dispatch_gf2!(isa, fold_slice_128, cast_slice_mut(low), cast_slice(high), cast_val(challenge));

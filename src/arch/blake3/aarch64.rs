@@ -1237,17 +1237,17 @@ unsafe fn build_block_f32<F: crate::field::Field>(
 
 #[inline]
 #[target_feature(enable = "neon")]
-unsafe fn build_block_f16<F: crate::field::Field>(
-    rows: &[Vec<F>],
+unsafe fn build_block_f16<F: crate::field::Field, S: AsRef<[F]>>(
+    rows: &[S],
     base: usize,
     carry: &mut [V; 2],
 ) -> [V; 16] {
     assert!(rows.len() >= 4);
     unsafe {
-        let r0 = load_row_4x_16(&rows[0], base);
-        let r1 = load_row_4x_16(&rows[1], base);
-        let r2 = load_row_4x_16(&rows[2], base);
-        let r3 = load_row_4x_16(&rows[3], base);
+        let r0 = load_row_4x_16(rows[0].as_ref(), base);
+        let r1 = load_row_4x_16(rows[1].as_ref(), base);
+        let r2 = load_row_4x_16(rows[2].as_ref(), base);
+        let r3 = load_row_4x_16(rows[3].as_ref(), base);
         let m = [
             carry[0], carry[1], r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2],
             r2[3], r3[0], r3[1],
@@ -1402,14 +1402,15 @@ impl Rows8State {
 
 #[inline(never)]
 #[target_feature(enable = "neon")]
-unsafe fn hash_rows_8x_f32_single<F: crate::field::Field>(
+unsafe fn hash_rows_8x_f32_single<F: crate::field::Field, S: AsRef<[F]>>(
     key: &[u32; 8],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [[[u8; OUT_LEN]; 8]],
 ) {
     assert!(F::BYTES == 32 && !rows.is_empty());
-    assert!(8 + rows.len() * 32 <= CHUNK_LEN && start + out.len() * 8 <= rows[0].len());
+    assert!(8 + rows.len() * 32 <= CHUNK_LEN && slice_start + out.len() * 8 <= rows[0].as_ref().len());
     unsafe {
         let rot8 = vld1q_u8(ROT8_MASK.as_ptr());
         let zero = vdupq_n_u32(0);
@@ -1418,23 +1419,25 @@ unsafe fn hash_rows_8x_f32_single<F: crate::field::Field>(
         let odd = rows.len() % 2 == 1;
         let end_flags = KEYED_HASH | if pairs == 0 { CHUNK_START } else { 0 } | CHUNK_END | ROOT;
         for (group, dst) in out.iter_mut().enumerate() {
-            let base = start + group * 8;
+            let base = slice_start + group * 8;
+            let leaf_base = leaf_start + group * 8;
             let mut cv0 = key_v;
             let mut cv1 = key_v;
-            let (lo0, hi0) = counter_vecs(base as u64);
-            let (lo1, hi1) = counter_vecs((base + 4) as u64);
+            let (lo0, hi0) = counter_vecs(leaf_base as u64);
+            let (lo1, hi1) = counter_vecs((leaf_base + 4) as u64);
             let mut c0 = [lo0, hi0];
             let mut c1 = [lo1, hi1];
             for p in 0..pairs {
-                let m0 = build_block_f32(&rows[2 * p], &rows[2 * p + 1], base, &mut c0);
-                let m1 = build_block_f32(&rows[2 * p], &rows[2 * p + 1], base + 4, &mut c1);
+                let (r0, r1) = (rows[2 * p].as_ref(), rows[2 * p + 1].as_ref());
+                let m0 = build_block_f32(r0, r1, base, &mut c0);
+                let m1 = build_block_f32(r0, r1, base + 4, &mut c1);
                 let flags = KEYED_HASH | if p == 0 { CHUNK_START } else { 0 };
                 compress_cv_8x(&mut cv0, &mut cv1, &m0, &m1, 0, BLOCK_LEN as u32, flags, rot8);
             }
             if !odd {
                 compress_cv_8x_8b(&mut cv0, &mut cv1, c0[0], c0[1], c1[0], c1[1], 0, end_flags, rot8);
             } else {
-                let last = &rows[rows.len() - 1];
+                let last = rows[rows.len() - 1].as_ref();
                 let (mut m0, mut m1) = ([zero; 16], [zero; 16]);
                 m0[0] = c0[0];
                 m0[1] = c0[1];
@@ -1453,14 +1456,15 @@ unsafe fn hash_rows_8x_f32_single<F: crate::field::Field>(
 
 #[inline(never)]
 #[target_feature(enable = "neon")]
-unsafe fn hash_rows_8x_f16_single<F: crate::field::Field>(
+unsafe fn hash_rows_8x_f16_single<F: crate::field::Field, S: AsRef<[F]>>(
     key: &[u32; 8],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [[[u8; OUT_LEN]; 8]],
 ) {
     assert!(F::BYTES == 16 && !rows.is_empty());
-    assert!(8 + rows.len() * 16 <= CHUNK_LEN && start + out.len() * 8 <= rows[0].len());
+    assert!(8 + rows.len() * 16 <= CHUNK_LEN && slice_start + out.len() * 8 <= rows[0].as_ref().len());
     unsafe {
         let rot8 = vld1q_u8(ROT8_MASK.as_ptr());
         let zero = vdupq_n_u32(0);
@@ -1469,11 +1473,12 @@ unsafe fn hash_rows_8x_f16_single<F: crate::field::Field>(
         let rem = rows.len() % 4;
         let end_flags = KEYED_HASH | if quads == 0 { CHUNK_START } else { 0 } | CHUNK_END | ROOT;
         for (group, dst) in out.iter_mut().enumerate() {
-            let base = start + group * 8;
+            let base = slice_start + group * 8;
+            let leaf_base = leaf_start + group * 8;
             let mut cv0 = key_v;
             let mut cv1 = key_v;
-            let (lo0, hi0) = counter_vecs(base as u64);
-            let (lo1, hi1) = counter_vecs((base + 4) as u64);
+            let (lo0, hi0) = counter_vecs(leaf_base as u64);
+            let (lo1, hi1) = counter_vecs((leaf_base + 4) as u64);
             let mut c0 = [lo0, hi0];
             let mut c1 = [lo1, hi1];
             for q in 0..quads {
@@ -1492,7 +1497,7 @@ unsafe fn hash_rows_8x_f16_single<F: crate::field::Field>(
                 m1[0] = c1[0];
                 m1[1] = c1[1];
                 for r in 0..rem {
-                    let row = &rows[quads * 4 + r];
+                    let row = rows[quads * 4 + r].as_ref();
                     m0[2 + r * 4..6 + r * 4].copy_from_slice(&load_row_4x_16(row, base));
                     m1[2 + r * 4..6 + r * 4].copy_from_slice(&load_row_4x_16(row, base + 4));
                 }
@@ -1508,14 +1513,15 @@ unsafe fn hash_rows_8x_f16_single<F: crate::field::Field>(
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "neon")]
-unsafe fn hash_rows_8x_f32_multi<F: crate::field::Field>(
+unsafe fn hash_rows_8x_f32_multi<F: crate::field::Field, S: AsRef<[F]>>(
     key: &[u32; 8],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [[[u8; OUT_LEN]; 8]],
 ) {
     assert!(F::BYTES == 32 && 8 + rows.len() * 32 > CHUNK_LEN);
-    assert!(start + out.len() * 8 <= rows[0].len());
+    assert!(slice_start + out.len() * 8 <= rows[0].as_ref().len());
     unsafe {
         let mut st = Rows8State::new(key);
         let zero = vdupq_n_u32(0);
@@ -1523,20 +1529,22 @@ unsafe fn hash_rows_8x_f32_multi<F: crate::field::Field>(
         let odd = rows.len() % 2 == 1;
         for (group, dst) in out.iter_mut().enumerate() {
             st.reset();
-            let base = start + group * 8;
-            let (lo0, hi0) = counter_vecs(base as u64);
-            let (lo1, hi1) = counter_vecs((base + 4) as u64);
+            let base = slice_start + group * 8;
+            let leaf_base = leaf_start + group * 8;
+            let (lo0, hi0) = counter_vecs(leaf_base as u64);
+            let (lo1, hi1) = counter_vecs((leaf_base + 4) as u64);
             let mut c0 = [lo0, hi0];
             let mut c1 = [lo1, hi1];
             for p in 0..pairs {
-                let m0 = build_block_f32(&rows[2 * p], &rows[2 * p + 1], base, &mut c0);
-                let m1 = build_block_f32(&rows[2 * p], &rows[2 * p + 1], base + 4, &mut c1);
+                let (r0, r1) = (rows[2 * p].as_ref(), rows[2 * p + 1].as_ref());
+                let m0 = build_block_f32(r0, r1, base, &mut c0);
+                let m1 = build_block_f32(r0, r1, base + 4, &mut c1);
                 st.push_full_block(&m0, &m1);
             }
             if !odd {
                 st.finish_8b(c0, c1, dst);
             } else {
-                let last = &rows[rows.len() - 1];
+                let last = rows[rows.len() - 1].as_ref();
                 let (mut m0, mut m1) = ([zero; 16], [zero; 16]);
                 m0[0] = c0[0];
                 m0[1] = c0[1];
@@ -1553,14 +1561,15 @@ unsafe fn hash_rows_8x_f32_multi<F: crate::field::Field>(
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "neon")]
-unsafe fn hash_rows_8x_f16_multi<F: crate::field::Field>(
+unsafe fn hash_rows_8x_f16_multi<F: crate::field::Field, S: AsRef<[F]>>(
     key: &[u32; 8],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [[[u8; OUT_LEN]; 8]],
 ) {
     assert!(F::BYTES == 16 && 8 + rows.len() * 16 > CHUNK_LEN);
-    assert!(start + out.len() * 8 <= rows[0].len());
+    assert!(slice_start + out.len() * 8 <= rows[0].as_ref().len());
     unsafe {
         let mut st = Rows8State::new(key);
         let zero = vdupq_n_u32(0);
@@ -1568,9 +1577,10 @@ unsafe fn hash_rows_8x_f16_multi<F: crate::field::Field>(
         let rem = rows.len() % 4;
         for (group, dst) in out.iter_mut().enumerate() {
             st.reset();
-            let base = start + group * 8;
-            let (lo0, hi0) = counter_vecs(base as u64);
-            let (lo1, hi1) = counter_vecs((base + 4) as u64);
+            let base = slice_start + group * 8;
+            let leaf_base = leaf_start + group * 8;
+            let (lo0, hi0) = counter_vecs(leaf_base as u64);
+            let (lo1, hi1) = counter_vecs((leaf_base + 4) as u64);
             let mut c0 = [lo0, hi0];
             let mut c1 = [lo1, hi1];
             for q in 0..quads {
@@ -1588,7 +1598,7 @@ unsafe fn hash_rows_8x_f16_multi<F: crate::field::Field>(
                 m1[0] = c1[0];
                 m1[1] = c1[1];
                 for r in 0..rem {
-                    let row = &rows[quads * 4 + r];
+                    let row = rows[quads * 4 + r].as_ref();
                     m0[2 + r * 4..6 + r * 4].copy_from_slice(&load_row_4x_16(row, base));
                     m1[2 + r * 4..6 + r * 4].copy_from_slice(&load_row_4x_16(row, base + 4));
                 }
@@ -1599,10 +1609,11 @@ unsafe fn hash_rows_8x_f16_multi<F: crate::field::Field>(
 }
 
 #[target_feature(enable = "neon")]
-pub unsafe fn hash_rows_8x_direct<F: crate::field::Field>(
+pub unsafe fn hash_rows_8x_direct<F: crate::field::Field, S: AsRef<[F]>>(
     key: &[u32; 8],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [[[u8; OUT_LEN]; 8]],
 ) {
     assert!(F::BYTES == 16 || F::BYTES == 32);
@@ -1611,14 +1622,14 @@ pub unsafe fn hash_rows_8x_direct<F: crate::field::Field>(
     unsafe {
         if F::BYTES == 32 {
             if single {
-                hash_rows_8x_f32_single(key, rows, start, out);
+                hash_rows_8x_f32_single(key, rows, slice_start, leaf_start, out);
             } else {
-                hash_rows_8x_f32_multi(key, rows, start, out);
+                hash_rows_8x_f32_multi(key, rows, slice_start, leaf_start, out);
             }
         } else if single {
-            hash_rows_8x_f16_single(key, rows, start, out);
+            hash_rows_8x_f16_single(key, rows, slice_start, leaf_start, out);
         } else {
-            hash_rows_8x_f16_multi(key, rows, start, out);
+            hash_rows_8x_f16_multi(key, rows, slice_start, leaf_start, out);
         }
     }
 }

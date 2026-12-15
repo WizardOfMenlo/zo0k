@@ -1,7 +1,7 @@
 use super::lane128::{
-    Acc128, KernelHooks, Lane128, Mul128, Mul256, WideAcc256, radix8_8lanes_compact, radix8_8lanes_partial,
-    radix8_8lanes_twiddles, radix8_8lanes_zero_prefix, reduce_256, reduce_lm, square_128, square_256,
-    strided_rows_mut, transpose_butterfly_step_v, transpose_radix8_8lanes_compact,
+    Acc128, KernelHooks, Lane128, Mul128, Mul256, WideAcc256, mul_256_v, radix8_8lanes_compact,
+    radix8_8lanes_partial, radix8_8lanes_twiddles, radix8_8lanes_zero_prefix, reduce_256, reduce_lm,
+    square_128, square_256, strided_rows_mut, transpose_butterfly_step_v, transpose_radix8_8lanes_compact,
     transpose_radix8_8lanes_twiddles, wide_butterfly, wide_copy_scale, wide_radix4, wide_radix8_twiddles,
     wide_radix8_zero_prefix, wide_scale, wide_xor,
 };
@@ -274,6 +274,91 @@ pub(crate) unsafe fn round_coefficients<L: Lane128>(
         }
         assert_eq!(al_r.len(), bh_r.len());
         (c_acc.finish(), q_acc.finish())
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn r1cs_round_first<L: Lane128>(
+    a_low: &[Gf2_256],
+    a_high: &[Gf2_256],
+    b_low: &[Gf2_256],
+    b_high: &[Gf2_256],
+    eq_low: &[Gf2_256],
+    eq_high: &[Gf2_256],
+) -> [Gf2_256; 4] {
+    let len = a_low.len();
+    assert!(a_high.len() == len && b_low.len() == len && b_high.len() == len);
+    assert!(eq_low.len() == len && eq_high.len() == len);
+    unsafe {
+        let mut s_lo = WideAcc256::<L>::zero();
+        let mut s_sl = WideAcc256::<L>::zero();
+        for i in 0..len {
+            let (al0, al1) = load_256::<L>(a_low[i]);
+            let (ah0, ah1) = load_256::<L>(a_high[i]);
+            let (bl0, bl1) = load_256::<L>(b_low[i]);
+            let (bh0, bh1) = load_256::<L>(b_high[i]);
+            let (r20, r21) =
+                mul_256_v::<L>(L::xor(ah0, al0), L::xor(ah1, al1), L::xor(bh0, bl0), L::xor(bh1, bl1));
+            let (el0, el1) = load_256::<L>(eq_low[i]);
+            let (eh0, eh1) = load_256::<L>(eq_high[i]);
+            s_lo.add_product_v(r20, r21, el0, el1);
+            s_sl.add_product_v(r20, r21, L::xor(eh0, el0), L::xor(eh1, el1));
+        }
+        let sum_lo = s_lo.finish();
+        let sum_slope = s_sl.finish();
+        [Gf2_256::ZERO, sum_lo, sum_lo + sum_slope, sum_slope]
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn r1cs_round_general<L: Lane128>(
+    a_low: &[Gf2_256],
+    a_high: &[Gf2_256],
+    b_low: &[Gf2_256],
+    b_high: &[Gf2_256],
+    c_low: &[Gf2_256],
+    c_high: &[Gf2_256],
+    eq_low: &[Gf2_256],
+    eq_high: &[Gf2_256],
+) -> [Gf2_256; 4] {
+    let len = a_low.len();
+    assert!(a_high.len() == len && b_low.len() == len && b_high.len() == len);
+    assert!(c_low.len() == len && c_high.len() == len && eq_low.len() == len && eq_high.len() == len);
+    unsafe {
+        let mut p0_acc = WideAcc256::<L>::zero();
+        let mut p2_acc = WideAcc256::<L>::zero();
+        let mut p3_acc = WideAcc256::<L>::zero();
+        let mut p1t_acc = WideAcc256::<L>::zero();
+        for i in 0..len {
+            let (al0, al1) = load_256::<L>(a_low[i]);
+            let (ah0, ah1) = load_256::<L>(a_high[i]);
+            let (bl0, bl1) = load_256::<L>(b_low[i]);
+            let (bh0, bh1) = load_256::<L>(b_high[i]);
+            let (cl0, cl1) = load_256::<L>(c_low[i]);
+            let (ch0, ch1) = load_256::<L>(c_high[i]);
+            let (el0, el1) = load_256::<L>(eq_low[i]);
+            let (eh0, eh1) = load_256::<L>(eq_high[i]);
+            let (ab0, ab1) = mul_256_v::<L>(al0, al1, bl0, bl1);
+            let (r00, r01) = (L::xor(ab0, cl0), L::xor(ab1, cl1));
+            let (abh0, abh1) = mul_256_v::<L>(ah0, ah1, bh0, bh1);
+            let (r1v0, r1v1) = (L::xor(abh0, ch0), L::xor(abh1, ch1));
+            let (r20, r21) =
+                mul_256_v::<L>(L::xor(ah0, al0), L::xor(ah1, al1), L::xor(bh0, bl0), L::xor(bh1, bl1));
+            let (r10, r11) = (L::xor3(r1v0, r00, r20), L::xor3(r1v1, r01, r21));
+            let (es0, es1) = (L::xor(eh0, el0), L::xor(eh1, el1));
+            p0_acc.add_product_v(r00, r01, el0, el1);
+            p3_acc.add_product_v(r20, r21, es0, es1);
+            p1t_acc.add_product_v(r1v0, r1v1, eh0, eh1);
+            p2_acc.add_product_v(r20, r21, el0, el1);
+            p2_acc.add_product_v(r10, r11, es0, es1);
+        }
+        let p0 = p0_acc.finish();
+        let p2 = p2_acc.finish();
+        let p3 = p3_acc.finish();
+        let p_at_1 = p1t_acc.finish();
+        [p0, p_at_1 + p0 + p2 + p3, p2, p3]
     }
 }
 

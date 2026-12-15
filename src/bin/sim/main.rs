@@ -80,6 +80,8 @@ fn one_off_checks() -> Vec<OneOff> {
         ("isa_lane_methods_match_scalar", fields::lane_methods_match_scalar),
         ("isa_butterfly_tails", isa::butterfly_tails),
         ("isa_verifier_eval_batches", isa::verifier_eval_batches_fixed),
+        ("isa_r1cs_round_kernels", isa::r1cs_round_kernels),
+        ("fused_encode_commit_matches_unfused", isa::fused_encode_commit_matches_unfused),
         ("keccak_streaming_matches_portable", isa::keccak_streaming),
         ("verifier_is_single_threaded", fixed_protocol::verifier_is_single_threaded),
         ("huge_pages_advised", pages::huge_pages_advised),

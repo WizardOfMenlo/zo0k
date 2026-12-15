@@ -1,7 +1,9 @@
 pub use super::gf2::lane128::{LANES_MAX, LaneMethods};
 use super::{CacheProfile, Isa, blake3 as blake3_arch, gf2, keccak as keccak_arch};
+use crate::backend::Cpu;
 use crate::field::{BinaryField, Field};
 use crate::hash::{Blake3, Digest, Domain, Hasher, Keccak256};
+use crate::merkle::MerkleTree;
 use crate::reed_solomon::{self, RsField};
 use std::any::TypeId;
 use std::mem::MaybeUninit;
@@ -38,6 +40,41 @@ pub fn round_coefficients<F: Field>(
 ) -> (F, F) {
     assert!(a_low.len() == a_high.len() && b_low.len() == b_high.len() && a_low.len() == b_low.len());
     gf2::round_coefficients(isa, a_low, a_high, b_low, b_high)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn r1cs_round_first<F: Field>(
+    isa: Isa,
+    a_low: &[F],
+    a_high: &[F],
+    b_low: &[F],
+    b_high: &[F],
+    eq_low: &[F],
+    eq_high: &[F],
+) -> [F; 4] {
+    assert!(a_low.len() == a_high.len() && b_low.len() == b_high.len() && a_low.len() == b_low.len());
+    assert!(eq_low.len() == eq_high.len() && eq_low.len() == a_low.len());
+    gf2::r1cs_round_first(isa, a_low, a_high, b_low, b_high, eq_low, eq_high)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn r1cs_round_general<F: Field>(
+    isa: Isa,
+    a_low: &[F],
+    a_high: &[F],
+    b_low: &[F],
+    b_high: &[F],
+    c_low: &[F],
+    c_high: &[F],
+    eq_low: &[F],
+    eq_high: &[F],
+) -> [F; 4] {
+    assert!(a_low.len() == a_high.len() && b_low.len() == b_high.len() && a_low.len() == b_low.len());
+    assert!(c_low.len() == c_high.len() && eq_low.len() == eq_high.len() && c_low.len() == a_low.len());
+    assert!(eq_low.len() == a_low.len());
+    gf2::r1cs_round_general(isa, a_low, a_high, b_low, b_high, c_low, c_high, eq_low, eq_high)
 }
 
 #[inline]
@@ -193,6 +230,17 @@ pub fn encode_batch<F: RsField, const P: usize>(
     encoded
 }
 
+pub fn encode_and_commit_batch<F: RsField, H: Hasher, const P: usize>(
+    cpu: &Cpu,
+    rows: &[[&[F]; P]],
+    len: usize,
+) -> (Vec<Vec<F>>, MerkleTree) {
+    assert!(!rows.is_empty() && len > 0 && len as u64 <= reed_solomon::MAX_DOMAIN_SIZE);
+    let (encoded, tree) = reed_solomon::encode_and_commit_batch_rs::<F, H, P>(rows, len, cpu);
+    assert_eq!(encoded.len(), rows.len());
+    (encoded, tree)
+}
+
 #[inline]
 pub fn evaluate_at<F: RsField>(isa: Isa, coefficients: &[F], index: usize) -> F {
     assert!(isa.is_supported());
@@ -272,22 +320,52 @@ pub fn hash_equal_len_batch<H: Hasher>(
     H::hash_equal_len_batch(domain, inputs, input_len, out);
 }
 
-fn hash_rows_direct<H: Hasher, F: Field>(
+fn hash_rows_direct<H: Hasher, F: Field, S: AsRef<[F]>>(
     isa: Isa,
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [Digest],
 ) -> usize {
     assert!(!rows.is_empty());
     let done = if is_hasher::<H, Blake3>() {
-        blake3_arch::hash_rows_direct(isa, &LEAF_KEY_WORDS, rows, start, out)
+        blake3_arch::hash_rows_direct(isa, &LEAF_KEY_WORDS, rows, slice_start, leaf_start, out)
     } else if is_hasher::<H, Keccak256>() {
-        keccak_arch::hash_rows_direct(isa, &LEAF_KEY_LANES, rows, start, out)
+        keccak_arch::hash_rows_direct(isa, &LEAF_KEY_LANES, rows, slice_start, leaf_start, out)
     } else {
         0
     };
     assert!(done <= out.len());
     done
+}
+
+pub fn hash_row_slices<H: Hasher, F: Field, S: AsRef<[F]>>(
+    isa: Isa,
+    profile: CacheProfile,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
+    scratch: &mut Vec<u8>,
+    out: &mut [Digest],
+) {
+    assert!(isa.is_supported() && profile.is_valid());
+    assert!(!rows.is_empty() && rows.iter().all(|row| slice_start + out.len() <= row.as_ref().len()));
+    let count = out.len();
+    let done = hash_rows_direct::<H, F, S>(isa, rows, slice_start, leaf_start, out);
+    if done == count {
+        return;
+    }
+    crate::merkle::hash_rows_scratch_with(
+        rows,
+        slice_start + done,
+        leaf_start + done,
+        count - done,
+        profile,
+        isa.hash_lanes(),
+        scratch,
+        &mut out[done..],
+        |inputs, input_len, dst| hash_equal_len_batch::<H>(isa, Domain::MerkleLeaf, inputs, input_len, dst),
+    );
 }
 
 pub fn hash_rows<H: Hasher, F: Field>(
@@ -300,25 +378,11 @@ pub fn hash_rows<H: Hasher, F: Field>(
 ) {
     assert!(isa.is_supported() && profile.is_valid());
     assert!(!rows.is_empty() && rows.iter().all(|row| start + out.len() <= row.len()));
-    let count = out.len();
     if !is_hasher::<H, Blake3>() && !is_hasher::<H, Keccak256>() {
-        H::hash_rows_range(rows, start, count, scratch, out);
+        H::hash_rows_range(rows, start, out.len(), scratch, out);
         return;
     }
-    let done = hash_rows_direct::<H, F>(isa, rows, start, out);
-    if done == count {
-        return;
-    }
-    crate::merkle::hash_rows_scratch_with(
-        rows,
-        start + done,
-        count - done,
-        profile,
-        isa.hash_lanes(),
-        scratch,
-        &mut out[done..],
-        |inputs, input_len, dst| hash_equal_len_batch::<H>(isa, Domain::MerkleLeaf, inputs, input_len, dst),
-    );
+    hash_row_slices::<H, F, Vec<F>>(isa, profile, rows, start, start, scratch, out);
 }
 
 #[inline]

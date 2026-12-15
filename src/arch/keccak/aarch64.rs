@@ -419,15 +419,15 @@ unsafe fn xor2_2x(a: &mut [V; LANES], start: usize, v: [V; 2]) {
 
 #[inline]
 #[target_feature(enable = "neon,sha3")]
-unsafe fn absorb_f32_blocks_2x<F: crate::field::Field>(
+unsafe fn absorb_f32_blocks_2x<F: crate::field::Field, S: AsRef<[F]>>(
     a: &mut [V; LANES],
-    rows: &[Vec<F>],
+    rows: &[S],
     base: usize,
 ) -> (usize, usize) {
     assert!(rows.len() >= 3);
     unsafe {
         for (i, row) in rows.iter().enumerate().take(3) {
-            a[5 + 4 * i..9 + 4 * i].copy_from_slice(&load_row_2x_32(row, base));
+            a[5 + 4 * i..9 + 4 * i].copy_from_slice(&load_row_2x_32(row.as_ref(), base));
         }
         permute_2x(a);
         let mut idx = 3usize;
@@ -443,10 +443,10 @@ unsafe fn absorb_f32_blocks_2x<F: crate::field::Field>(
             }
             let full_rows = if phase == 0 || phase == 3 { 4 } else { 3 };
             for i in 0..full_rows {
-                xor4_2x(a, carry_len + 4 * i, load_row_2x_32(&rows[idx + i], base));
+                xor4_2x(a, carry_len + 4 * i, load_row_2x_32(rows[idx + i].as_ref(), base));
             }
             if phase != 3 {
-                let rv = load_row_2x_32(&rows[idx + full_rows], base);
+                let rv = load_row_2x_32(rows[idx + full_rows].as_ref(), base);
                 let take = phase + 1;
                 for j in 0..take {
                     a[RATE_LANES - take + j] = veorq_u64(a[RATE_LANES - take + j], rv[j]);
@@ -466,26 +466,28 @@ unsafe fn absorb_f32_blocks_2x<F: crate::field::Field>(
 
 #[inline(never)]
 #[target_feature(enable = "neon,sha3")]
-unsafe fn hash_rows_2x_f32<F: crate::field::Field>(
+unsafe fn hash_rows_2x_f32<F: crate::field::Field, S: AsRef<[F]>>(
     key_lanes: &[u64; 4],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [[[u8; OUT_LEN]; 2]],
 ) {
     assert!(F::BYTES == 32 && !rows.is_empty());
-    assert!(start + out.len() * 2 <= rows[0].len());
+    assert!(slice_start + out.len() * 2 <= rows[0].as_ref().len());
     unsafe {
         for (group, dst) in out.iter_mut().enumerate() {
-            let base = start + group * 2;
+            let base = slice_start + group * 2;
+            let leaf_base = leaf_start + group * 2;
             let mut a = [vdupq_n_u64(0); LANES];
             for i in 0..4 {
                 a[i] = vld1q_dup_u64(&key_lanes[i]);
             }
-            a[4] = pair(base as u64, (base + 1) as u64);
+            a[4] = pair(leaf_base as u64, (leaf_base + 1) as u64);
             let (idx, mut pos) =
                 if rows.len() >= 3 { absorb_f32_blocks_2x(&mut a, rows, base) } else { (0, 5) };
             for row in &rows[idx..] {
-                xor4_2x(&mut a, pos, load_row_2x_32(row, base));
+                xor4_2x(&mut a, pos, load_row_2x_32(row.as_ref(), base));
                 pos += 4;
             }
             a[pos] = veorq_u64(a[pos], vdupq_n_u64(0x01));
@@ -497,15 +499,15 @@ unsafe fn hash_rows_2x_f32<F: crate::field::Field>(
 
 #[inline]
 #[target_feature(enable = "neon,sha3")]
-unsafe fn absorb_f16_blocks_2x<F: crate::field::Field>(
+unsafe fn absorb_f16_blocks_2x<F: crate::field::Field, S: AsRef<[F]>>(
     a: &mut [V; LANES],
-    rows: &[Vec<F>],
+    rows: &[S],
     base: usize,
 ) -> (usize, usize) {
     assert!(rows.len() >= 6);
     unsafe {
         for (i, row) in rows.iter().enumerate().take(6) {
-            let rv = load_row_2x_16(row, base);
+            let rv = load_row_2x_16(row.as_ref(), base);
             a[5 + 2 * i] = rv[0];
             a[6 + 2 * i] = rv[1];
         }
@@ -522,10 +524,10 @@ unsafe fn absorb_f16_blocks_2x<F: crate::field::Field>(
                 return (idx, phase);
             }
             for i in 0..8 {
-                xor2_2x(a, phase + 2 * i, load_row_2x_16(&rows[idx + i], base));
+                xor2_2x(a, phase + 2 * i, load_row_2x_16(rows[idx + i].as_ref(), base));
             }
             if phase == 0 {
-                let rv = load_row_2x_16(&rows[idx + 8], base);
+                let rv = load_row_2x_16(rows[idx + 8].as_ref(), base);
                 a[16] = veorq_u64(a[16], rv[0]);
                 carry = rv[1];
             }
@@ -539,26 +541,28 @@ unsafe fn absorb_f16_blocks_2x<F: crate::field::Field>(
 
 #[inline(never)]
 #[target_feature(enable = "neon,sha3")]
-unsafe fn hash_rows_2x_f16<F: crate::field::Field>(
+unsafe fn hash_rows_2x_f16<F: crate::field::Field, S: AsRef<[F]>>(
     key_lanes: &[u64; 4],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [[[u8; OUT_LEN]; 2]],
 ) {
     assert!(F::BYTES == 16 && !rows.is_empty());
-    assert!(start + out.len() * 2 <= rows[0].len());
+    assert!(slice_start + out.len() * 2 <= rows[0].as_ref().len());
     unsafe {
         for (group, dst) in out.iter_mut().enumerate() {
-            let base = start + group * 2;
+            let base = slice_start + group * 2;
+            let leaf_base = leaf_start + group * 2;
             let mut a = [vdupq_n_u64(0); LANES];
             for i in 0..4 {
                 a[i] = vld1q_dup_u64(&key_lanes[i]);
             }
-            a[4] = pair(base as u64, (base + 1) as u64);
+            a[4] = pair(leaf_base as u64, (leaf_base + 1) as u64);
             let (idx, mut pos) =
                 if rows.len() >= 6 { absorb_f16_blocks_2x(&mut a, rows, base) } else { (0, 5) };
             for row in &rows[idx..] {
-                xor2_2x(&mut a, pos, load_row_2x_16(row, base));
+                xor2_2x(&mut a, pos, load_row_2x_16(row.as_ref(), base));
                 pos += 2;
             }
             a[pos] = veorq_u64(a[pos], vdupq_n_u64(0x01));
@@ -569,34 +573,36 @@ unsafe fn hash_rows_2x_f16<F: crate::field::Field>(
 }
 
 #[target_feature(enable = "neon,sha3")]
-pub unsafe fn hash_rows_2x_direct<F: crate::field::Field>(
+pub unsafe fn hash_rows_2x_direct<F: crate::field::Field, S: AsRef<[F]>>(
     key_lanes: &[u64; 4],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [[[u8; OUT_LEN]; 2]],
 ) {
     assert!(F::BYTES == 16 || F::BYTES == 32);
     assert!(!rows.is_empty());
     unsafe {
         if F::BYTES == 32 {
-            hash_rows_2x_f32(key_lanes, rows, start, out);
+            hash_rows_2x_f32(key_lanes, rows, slice_start, leaf_start, out);
         } else {
-            hash_rows_2x_f16(key_lanes, rows, start, out);
+            hash_rows_2x_f16(key_lanes, rows, slice_start, leaf_start, out);
         }
     }
 }
 
 #[inline]
 #[target_feature(enable = "neon,sha3")]
-unsafe fn absorb_f32_blocks_3x<F: crate::field::Field>(
+unsafe fn absorb_f32_blocks_3x<F: crate::field::Field, S: AsRef<[F]>>(
     a: &mut [V; LANES],
     s: &mut [u64; LANES],
-    rows: &[Vec<F>],
+    rows: &[S],
     base: usize,
 ) -> (usize, usize) {
     assert!(rows.len() >= 3);
     unsafe {
         for (i, row) in rows.iter().enumerate().take(3) {
+            let row = row.as_ref();
             a[5 + 4 * i..9 + 4 * i].copy_from_slice(&load_row_2x_32(row, base));
             s[5 + 4 * i..9 + 4 * i].copy_from_slice(&load_row_1x_32(row, base + 2));
         }
@@ -616,12 +622,14 @@ unsafe fn absorb_f32_blocks_3x<F: crate::field::Field>(
             }
             let full_rows = if phase == 0 || phase == 3 { 4 } else { 3 };
             for i in 0..full_rows {
-                xor4_2x(a, carry_len + 4 * i, load_row_2x_32(&rows[idx + i], base));
-                xor4_1x(s, carry_len + 4 * i, load_row_1x_32(&rows[idx + i], base + 2));
+                let row = rows[idx + i].as_ref();
+                xor4_2x(a, carry_len + 4 * i, load_row_2x_32(row, base));
+                xor4_1x(s, carry_len + 4 * i, load_row_1x_32(row, base + 2));
             }
             if phase != 3 {
-                let rv = load_row_2x_32(&rows[idx + full_rows], base);
-                let rs = load_row_1x_32(&rows[idx + full_rows], base + 2);
+                let row = rows[idx + full_rows].as_ref();
+                let rv = load_row_2x_32(row, base);
+                let rs = load_row_1x_32(row, base + 2);
                 let take = phase + 1;
                 for j in 0..take {
                     a[RATE_LANES - take + j] = veorq_u64(a[RATE_LANES - take + j], rv[j]);
@@ -643,28 +651,31 @@ unsafe fn absorb_f32_blocks_3x<F: crate::field::Field>(
 
 #[inline(never)]
 #[target_feature(enable = "neon,sha3")]
-unsafe fn hash_rows_3x_f32<F: crate::field::Field>(
+unsafe fn hash_rows_3x_f32<F: crate::field::Field, S: AsRef<[F]>>(
     key_lanes: &[u64; 4],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [[[u8; OUT_LEN]; 3]],
 ) {
     assert!(F::BYTES == 32 && !rows.is_empty());
-    assert!(start + out.len() * 3 <= rows[0].len());
+    assert!(slice_start + out.len() * 3 <= rows[0].as_ref().len());
     unsafe {
         for (group, dst) in out.iter_mut().enumerate() {
-            let base = start + group * 3;
+            let base = slice_start + group * 3;
+            let leaf_base = leaf_start + group * 3;
             let mut a = [vdupq_n_u64(0); LANES];
             let mut s = [0u64; LANES];
             for i in 0..4 {
                 a[i] = vld1q_dup_u64(&key_lanes[i]);
                 s[i] = key_lanes[i];
             }
-            a[4] = pair(base as u64, (base + 1) as u64);
-            s[4] = (base + 2) as u64;
+            a[4] = pair(leaf_base as u64, (leaf_base + 1) as u64);
+            s[4] = (leaf_base + 2) as u64;
             let (idx, mut pos) =
                 if rows.len() >= 3 { absorb_f32_blocks_3x(&mut a, &mut s, rows, base) } else { (0, 5) };
             for row in &rows[idx..] {
+                let row = row.as_ref();
                 xor4_2x(&mut a, pos, load_row_2x_32(row, base));
                 xor4_1x(&mut s, pos, load_row_1x_32(row, base + 2));
                 pos += 4;
@@ -680,15 +691,16 @@ unsafe fn hash_rows_3x_f32<F: crate::field::Field>(
 
 #[inline]
 #[target_feature(enable = "neon,sha3")]
-unsafe fn absorb_f16_blocks_3x<F: crate::field::Field>(
+unsafe fn absorb_f16_blocks_3x<F: crate::field::Field, S: AsRef<[F]>>(
     a: &mut [V; LANES],
     s: &mut [u64; LANES],
-    rows: &[Vec<F>],
+    rows: &[S],
     base: usize,
 ) -> (usize, usize) {
     assert!(rows.len() >= 6);
     unsafe {
         for (i, row) in rows.iter().enumerate().take(6) {
+            let row = row.as_ref();
             let rv = load_row_2x_16(row, base);
             let rs = load_row_1x_16(row, base + 2);
             a[5 + 2 * i] = rv[0];
@@ -711,15 +723,17 @@ unsafe fn absorb_f16_blocks_3x<F: crate::field::Field>(
                 return (idx, phase);
             }
             for i in 0..8 {
-                let rv = load_row_2x_16(&rows[idx + i], base);
-                let rs = load_row_1x_16(&rows[idx + i], base + 2);
+                let row = rows[idx + i].as_ref();
+                let rv = load_row_2x_16(row, base);
+                let rs = load_row_1x_16(row, base + 2);
                 xor2_2x(a, phase + 2 * i, rv);
                 s[phase + 2 * i] ^= rs[0];
                 s[phase + 2 * i + 1] ^= rs[1];
             }
             if phase == 0 {
-                let rv = load_row_2x_16(&rows[idx + 8], base);
-                let rs = load_row_1x_16(&rows[idx + 8], base + 2);
+                let row = rows[idx + 8].as_ref();
+                let rv = load_row_2x_16(row, base);
+                let rs = load_row_1x_16(row, base + 2);
                 a[16] = veorq_u64(a[16], rv[0]);
                 s[16] ^= rs[0];
                 carry_v = rv[1];
@@ -735,28 +749,31 @@ unsafe fn absorb_f16_blocks_3x<F: crate::field::Field>(
 
 #[inline(never)]
 #[target_feature(enable = "neon,sha3")]
-unsafe fn hash_rows_3x_f16<F: crate::field::Field>(
+unsafe fn hash_rows_3x_f16<F: crate::field::Field, S: AsRef<[F]>>(
     key_lanes: &[u64; 4],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [[[u8; OUT_LEN]; 3]],
 ) {
     assert!(F::BYTES == 16 && !rows.is_empty());
-    assert!(start + out.len() * 3 <= rows[0].len());
+    assert!(slice_start + out.len() * 3 <= rows[0].as_ref().len());
     unsafe {
         for (group, dst) in out.iter_mut().enumerate() {
-            let base = start + group * 3;
+            let base = slice_start + group * 3;
+            let leaf_base = leaf_start + group * 3;
             let mut a = [vdupq_n_u64(0); LANES];
             let mut s = [0u64; LANES];
             for i in 0..4 {
                 a[i] = vld1q_dup_u64(&key_lanes[i]);
                 s[i] = key_lanes[i];
             }
-            a[4] = pair(base as u64, (base + 1) as u64);
-            s[4] = (base + 2) as u64;
+            a[4] = pair(leaf_base as u64, (leaf_base + 1) as u64);
+            s[4] = (leaf_base + 2) as u64;
             let (idx, mut pos) =
                 if rows.len() >= 6 { absorb_f16_blocks_3x(&mut a, &mut s, rows, base) } else { (0, 5) };
             for row in &rows[idx..] {
+                let row = row.as_ref();
                 let rv = load_row_2x_16(row, base);
                 let rs = load_row_1x_16(row, base + 2);
                 xor2_2x(&mut a, pos, rv);
@@ -774,19 +791,20 @@ unsafe fn hash_rows_3x_f16<F: crate::field::Field>(
 }
 
 #[target_feature(enable = "neon,sha3")]
-pub unsafe fn hash_rows_3x_direct<F: crate::field::Field>(
+pub unsafe fn hash_rows_3x_direct<F: crate::field::Field, S: AsRef<[F]>>(
     key_lanes: &[u64; 4],
-    rows: &[Vec<F>],
-    start: usize,
+    rows: &[S],
+    slice_start: usize,
+    leaf_start: usize,
     out: &mut [[[u8; OUT_LEN]; 3]],
 ) {
     assert!(F::BYTES == 16 || F::BYTES == 32);
     assert!(!rows.is_empty());
     unsafe {
         if F::BYTES == 32 {
-            hash_rows_3x_f32(key_lanes, rows, start, out);
+            hash_rows_3x_f32(key_lanes, rows, slice_start, leaf_start, out);
         } else {
-            hash_rows_3x_f16(key_lanes, rows, start, out);
+            hash_rows_3x_f16(key_lanes, rows, slice_start, leaf_start, out);
         }
     }
 }

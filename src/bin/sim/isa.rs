@@ -7,6 +7,7 @@ use zo0k::arch::{CacheProfile, Isa, kernels};
 use zo0k::field::BinaryField;
 use zo0k::hash::{Digest, Domain};
 use zo0k::merkle::leaf_digest;
+use zo0k::oracle::Oracle;
 use zo0k::{Blake3, Cpu, Field, Gf2_128, Gf2_256, Hasher, Keccak256, RsField};
 
 const KERNEL_LEN_MAX: usize = 150;
@@ -1315,5 +1316,145 @@ pub fn keccak_streaming() -> Result<(), String> {
         }
     }
     assert!(lens.len() == 12 && splits.len() == 5);
+    Ok(())
+}
+
+fn r1cs_rounds_for_field<F: Field>(prng: &mut Prng, len: usize) -> Result<(), String> {
+    let (a_lo, a_hi): (Vec<F>, Vec<F>) = (uniforms(prng, len), uniforms(prng, len));
+    let (b_lo, b_hi): (Vec<F>, Vec<F>) = (uniforms(prng, len), uniforms(prng, len));
+    let (c_lo, c_hi): (Vec<F>, Vec<F>) = (uniforms(prng, len), uniforms(prng, len));
+    let (e_lo, e_hi): (Vec<F>, Vec<F>) = (uniforms(prng, len), uniforms(prng, len));
+    let (mut s_lo, mut s_sl) = (F::ZERO, F::ZERO);
+    let mut expected_gen = [F::ZERO; 4];
+    for i in 0..len {
+        let da = a_hi[i] - a_lo[i];
+        let db = b_hi[i] - b_lo[i];
+        let r2 = da * db;
+        let es = e_hi[i] - e_lo[i];
+        s_lo += r2 * e_lo[i];
+        s_sl += r2 * es;
+        let r0 = a_lo[i] * b_lo[i] - c_lo[i];
+        let r_at_1 = a_hi[i] * b_hi[i] - c_hi[i];
+        let r1 = r_at_1 - r0 - r2;
+        let p0 = r0 * e_lo[i];
+        let p3 = r2 * es;
+        let p_at_1 = r_at_1 * e_hi[i];
+        let p2 = r2 * e_lo[i] + r1 * es;
+        expected_gen[0] += p0;
+        expected_gen[1] += p_at_1 - p0 - p2 - p3;
+        expected_gen[2] += p2;
+        expected_gen[3] += p3;
+    }
+    let expected_first = [F::ZERO, -s_lo, s_lo - s_sl, s_sl];
+    for &isa in Isa::available() {
+        let got_first = kernels::r1cs_round_first(isa, &a_lo, &a_hi, &b_lo, &b_hi, &e_lo, &e_hi);
+        ensure(got_first == expected_first, || label::<F>("r1cs_round_first", len, isa))?;
+        let got_gen =
+            kernels::r1cs_round_general(isa, &a_lo, &a_hi, &b_lo, &b_hi, &c_lo, &c_hi, &e_lo, &e_hi);
+        ensure(got_gen == expected_gen, || label::<F>("r1cs_round_general", len, isa))?;
+    }
+    assert!(a_lo.len() == len && e_hi.len() == len);
+    Ok(())
+}
+
+pub fn r1cs_round_kernels() -> Result<(), String> {
+    let mut prng = Prng::new(0x5eed_0036);
+    let lens: Vec<usize> = (0..=40).chain([63, 64, 65, 161, 769]).collect();
+    for &len in &lens {
+        r1cs_rounds_for_field::<Gf2_128>(&mut prng, len)?;
+        r1cs_rounds_for_field::<Gf2_256>(&mut prng, len)?;
+    }
+    assert!(lens.len() == 46 && *lens.last().expect("non-empty") == 769);
+    Ok(())
+}
+
+fn hash_row_slices_for<F: Field, H: Hasher>(prng: &mut Prng) -> Result<(), String> {
+    let row_counts = [1usize, 2, 5, 16, 17];
+    let counts = [1usize, 7, 8, 9, 15, 25];
+    for &num_rows in &row_counts {
+        let rows: Vec<Vec<F>> = (0..num_rows).map(|_| uniforms(prng, 64)).collect();
+        let prefix = prng.range(1, 13);
+        let sub_slices: Vec<&[F]> = rows.iter().map(|row| &row[prefix..]).collect();
+        let leaf_offset = prng.range(17, 5000);
+        for &count in &counts {
+            let slice_start = prng.range(0, 12);
+            let mut expected = vec![[0u8; 32]; count];
+            for (i, dst) in expected.iter_mut().enumerate() {
+                let col = sub_slices.iter().map(|s| s[slice_start + i]);
+                *dst = leaf_digest::<H, F>(leaf_offset + i, col);
+            }
+            let mut scratch = Vec::new();
+            let mut got = vec![[0u8; 32]; count];
+            for &isa in Isa::available() {
+                kernels::hash_row_slices::<H, F, &[F]>(
+                    isa,
+                    CacheProfile::detect(),
+                    &sub_slices,
+                    slice_start,
+                    leaf_offset,
+                    &mut scratch,
+                    &mut got,
+                );
+                ensure(got == expected, || {
+                    format!(
+                        "{}/{}: hash_row_slices ({num_rows}x{count} off {slice_start}->{leaf_offset}) on {}",
+                        F::NAME,
+                        H::NAME,
+                        isa.name()
+                    )
+                })?;
+            }
+        }
+    }
+    assert!(row_counts.len() == 5 && counts.len() == 6);
+    Ok(())
+}
+
+fn fused_commit_agrees<F: RsField, H: Hasher>(
+    prng: &mut Prng,
+    shape: (usize, usize, usize),
+    profile: CacheProfile,
+) -> Result<(), String> {
+    let (rows_count, count, len) = shape;
+    assert!(rows_count >= 1 && count >= 2 && count < len);
+    let rows: Vec<Vec<F>> = (0..rows_count).map(|_| uniforms(prng, count)).collect();
+    let parts: Vec<[&[F]; 2]> = rows.iter().map(|row| [&row[..count / 2], &row[count / 2..]]).collect();
+    let cpu = Cpu::new(Isa::detect(), profile).expect("detected isa and valid profile");
+    let expected_rows = kernels::encode_batch(cpu.isa(), profile, &parts, len);
+    let expected_root = Oracle::commit::<H>(&cpu, expected_rows.clone()).root();
+    let (fused_rows, fused_tree) = kernels::encode_and_commit_batch::<F, H, 2>(&cpu, &parts, len);
+    ensure(fused_rows == expected_rows && fused_tree.root() == expected_root, || {
+        format!("{}/{}: fused commit {rows_count}x{count}->{len} on {}", F::NAME, H::NAME, profile.name)
+    })?;
+    let (serial_rows, serial_tree) =
+        zo0k::parallel::with_single_thread(|| kernels::encode_and_commit_batch::<F, H, 2>(&cpu, &parts, len));
+    ensure(serial_rows == expected_rows && serial_tree.root() == expected_root, || {
+        format!("{}/{}: serial fused commit {rows_count}x{count}->{len}", F::NAME, H::NAME)
+    })
+}
+
+pub fn fused_encode_commit_matches_unfused() -> Result<(), String> {
+    let mut prng = Prng::new(0x5eed_0037);
+    hash_row_slices_for::<Gf2_128, Blake3>(&mut prng)?;
+    hash_row_slices_for::<Gf2_128, Keccak256>(&mut prng)?;
+    hash_row_slices_for::<Gf2_256, Blake3>(&mut prng)?;
+    hash_row_slices_for::<Gf2_256, Keccak256>(&mut prng)?;
+    let fused_profile = small_profiles()[0];
+    let fused_shapes = [(4, 32768, 65536), (5, 32768 + 73, 65536 + 777), (4, 32768 + 19, 98304 + 13)];
+    assert!(fused_profile.fft_use_fused64::<Gf2_128>(32768));
+    assert!(fused_profile.fft_use_fused64::<Gf2_256>(32768));
+    for shape in fused_shapes {
+        fused_commit_agrees::<Gf2_256, Blake3>(&mut prng, shape, fused_profile)?;
+        fused_commit_agrees::<Gf2_128, Keccak256>(&mut prng, shape, fused_profile)?;
+    }
+    let radix8_profile = CacheProfile::APPLE_SILICON;
+    assert!(!radix8_profile.fft_use_fused64::<Gf2_256>(32768));
+    let radix8_shapes = [(4, 4096, 8192), (5, 4096 + 37, 12288 + 519), (16, 32768 + 17, 65536 + 777)];
+    for shape in radix8_shapes {
+        fused_commit_agrees::<Gf2_256, Blake3>(&mut prng, shape, radix8_profile)?;
+        if shape.0 <= 5 {
+            fused_commit_agrees::<Gf2_128, Keccak256>(&mut prng, shape, radix8_profile)?;
+        }
+    }
     Ok(())
 }
